@@ -192,6 +192,8 @@ impl Query {
 pub struct Record {
     /// Owner name in lower case.
     pub owner: Name,
+    /// Where the owner name is in the message.
+    pub owner_at: usize,
     /// Record type.
     pub rtype: u16,
     /// Class, or the UDP size in an EDNS record.
@@ -229,13 +231,15 @@ impl<'a> Records<'a> {
     }
 
     fn read(&mut self) -> Result<Record, Error> {
-        let (owner, at) = Name::parse(self.message, self.at)?;
+        let owner_at = self.at;
+        let (owner, at) = Name::parse(self.message, owner_at)?;
         let start = at + 10;
         let length = usize::from(u16_at(self.message, at + 8)?);
         slice(self.message, start, length)?;
         self.at = start + length;
         Ok(Record {
             owner,
+            owner_at,
             rtype: u16_at(self.message, at)?,
             class: u16_at(self.message, at + 2)?,
             ttl: u32_at(self.message, at + 4)?,

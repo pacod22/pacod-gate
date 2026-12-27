@@ -228,6 +228,10 @@ version = "0.1.0"
 [[package]]
 name = "pacod-gate-resolver"
 version = "0.1.0"
+dependencies = [
+ "pacod-gate-sys",
+ "pacod-gate-wire",
+]
 
 [[package]]
 name = "pacod-gate-sys"

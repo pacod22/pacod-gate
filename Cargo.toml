@@ -12,6 +12,8 @@ repository = "https://github.com/pacod22/pacod-gate"
 publish = false
 
 [workspace.dependencies]
+pacod-gate-sys = { path = "crates/sys" }
+pacod-gate-wire = { path = "crates/wire" }
 # Pinned exactly: PLAN.md, "Technology choices".
 domain = { version = "=0.13.1", default-features = false, features = ["std"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }

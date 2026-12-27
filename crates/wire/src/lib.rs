@@ -4,9 +4,11 @@
 //! message, which is at most 65,535 bytes.
 #![forbid(unsafe_code)]
 
+mod build;
 mod message;
 mod name;
 
+pub use build::{Builder, MAX_CHAIN, Rebuilt, rebuild};
 pub use message::{Edns, Header, Query, Question, Record, Records, patch, qtype, rcode};
 pub use name::{MAX_NAME, Name};
 
@@ -26,6 +28,10 @@ pub enum Error {
     NotAQuery,
     /// An operation other than a standard query.
     Opcode,
+    /// The answer does not belong to the question.
+    Mismatch,
+    /// The output buffer is full.
+    Space,
     /// The sections are not those of a query, or there is more than one EDNS record.
     Format,
 }

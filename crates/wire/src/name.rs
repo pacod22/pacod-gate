@@ -22,6 +22,14 @@ impl Name {
     /// Each pointer must lead to a place before the part that contains it, and what it leads to must
     /// end before that part. So a name can neither loop nor cover the record it belongs to.
     pub fn parse(message: &[u8], at: usize) -> Result<(Name, usize), Error> {
+        let (mut name, after) = Name::parse_spelled(message, at)?;
+        // A length byte is at most 63, below every letter, so it stays as it is.
+        name.bytes.make_ascii_lowercase();
+        Ok((name, after))
+    }
+
+    /// Like [`Name::parse`], but keeps upper case. Only for copying a name, never for comparing it.
+    pub(crate) fn parse_spelled(message: &[u8], at: usize) -> Result<(Name, usize), Error> {
         let mut name = Name { length: 0, bytes: [0; MAX_NAME] };
         let mut filled = 0;
         let mut position = at;
@@ -38,8 +46,6 @@ impl Name {
                     }
                     let target = name.bytes.get_mut(filled..filled + label.len()).ok_or(Error::Name)?;
                     target.copy_from_slice(label);
-                    // The length byte is at most 63, below every letter, so it stays as it is.
-                    target.make_ascii_lowercase();
                     filled += label.len();
                     position += label.len();
                     if length == 0 {
