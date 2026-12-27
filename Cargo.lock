@@ -236,6 +236,9 @@ dependencies = [
 [[package]]
 name = "pacod-gate-sys"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "pacod-gate-urlmatch"

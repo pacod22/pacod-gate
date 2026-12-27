@@ -128,8 +128,7 @@ impl Cache {
         let answer = out.get_mut(..entry.answer)?;
         part.read(start + (ENTRY_HEADER + entry.key) as u64, answer);
         let stale = age >= entry.ttl;
-        // In the last quarter before it is overwritten: move it to the front.
-        if !stale && part.head - start > part.ring.len() as u64 / 4 * 3 {
+        if !stale && part.is_endangered(slot.0, start) {
             part.write(slot, hash, &entry, key, answer);
         }
         Some(Hit { length: entry.answer, age, stale })
@@ -195,6 +194,15 @@ impl Part {
             self.read(start + ENTRY_HEADER as u64, stored_key);
             (stored_key == key).then_some(((bucket, way), entry))
         })
+    }
+
+    /// Whether an entry in use should move to the front: soon the ring overwrites it, or newer
+    /// entries fill its bucket. The second applies only after a quarter of the ring, so that eight
+    /// popular names in one bucket do not push each other around with every query.
+    fn is_endangered(&self, bucket: usize, start: u64) -> bool {
+        let (passed, quarter) = (self.head - start, self.ring.len() as u64 / 4);
+        let newer = self.index[bucket].iter().filter(|slot| slot.position > start + 1).count();
+        passed > quarter * 3 || (passed > quarter && newer >= WAYS / 2)
     }
 
     fn write(&mut self, slot: (usize, usize), hash: u64, entry: &Entry, key: &[u8], answer: &[u8]) {
