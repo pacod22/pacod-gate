@@ -23,6 +23,7 @@ pacod-gate-sys = { path = "crates/sys" }
 pacod-gate-wire = { path = "crates/wire" }
 # Pinned exactly: PLAN.md, "Technology choices".
 domain = { version = "=0.13.1", default-features = false, features = ["ring", "std", "unstable-validator"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # The types in the interface of `h2`; `hyper` uses the same ones.
 bytes = "1"
 h2 = "0.4.21"
@@ -34,9 +35,8 @@ memmap2 = "0.9.12"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "std", "syntax"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-# Only in tests, for own signatures.
 ring = "0.17"
-# Only in tests, for certificates that are made anew each time.
+# For the first certificate of the API, and in tests.
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 seccompiler = "0.5.0"

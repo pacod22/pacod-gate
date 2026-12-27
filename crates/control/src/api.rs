@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper::{Request, Response, header};
-use pacod_gate_config::MAX_CONFIG;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
@@ -21,6 +20,7 @@ use tokio::time::timeout;
 use crate::answers::Failure;
 use crate::call::Call;
 use crate::io::Io;
+use crate::login::Caller;
 use crate::service::Service;
 
 /// Connections at the same time. Each one needs a thread while its call runs.
@@ -68,28 +68,42 @@ pub fn serve(listener: StdListener, service: Arc<Service>) -> io::Result<Infalli
 async fn answer(service: Arc<Service>, request: Request<Incoming>) -> Response<Answer> {
     match start(service, request).await {
         Ok(response) => response,
-        Err(failure) => {
-            let text = serde_json::to_vec(&failure).unwrap_or_default();
-            respond(failure.status, "application/json", Answer { first: Some(text.into()), rest: None })
-        }
+        Err(failure) => failed(&failure),
     }
+}
+
+pub(crate) fn failed(failure: &Failure) -> Response<Answer> {
+    respond(failure.status, "application/json", Answer::new(serde_json::to_vec(failure).unwrap_or_default()))
 }
 
 async fn start(service: Arc<Service>, request: Request<Incoming>) -> Result<Response<Answer>, Failure> {
     let address = request.uri().path_and_query().map_or("/", |address| address.as_str());
     let call = Call::parse(request.method().as_str(), address)?;
+    carry_out(service, Caller::Local, call, request.into_body(), || true).await
+}
+
+/// Reads the body and carries the call out. The answer ends as soon as `goes_on` says no;
+/// it is asked before each part, and dropped when the call has ended.
+pub(crate) async fn carry_out(
+    service: Arc<Service>,
+    caller: Caller,
+    call: Call,
+    body: Incoming,
+    goes_on: impl Fn() -> bool + Send + 'static,
+) -> Result<Response<Answer>, Failure> {
     let kind = match call {
         Call::Config => "application/toml",
         Call::Metrics => "text/plain; version=0.0.4",
         Call::Queries(_) => "application/x-ndjson",
         _ => "application/json",
     };
-    let body = timeout(RECEIVE, collect(request.into_body(), MAX_CONFIG));
+    let body = timeout(RECEIVE, collect(body, call.longest_body()));
     let body = body.await.map_err(|_| Failure::new(408, "the request did not arrive completely"))??;
     // Holds the thread back when the client reads slowly.
     let (sender, mut parts) = mpsc::channel::<Bytes>(4);
     let running = tokio::task::spawn_blocking(move || {
-        service.call(call, &body, &mut |part| sender.blocking_send(part.into()).is_ok())
+        let mut send = |part: Vec<u8>| goes_on() && sender.blocking_send(part.into()).is_ok();
+        service.call(&caller, call, &body, &mut send)
     });
     // An error comes before the first part, or cuts the answer off.
     if let Some(first) = parts.recv().await {
@@ -102,7 +116,7 @@ async fn start(service: Arc<Service>, request: Request<Incoming>) -> Result<Resp
     }
 }
 
-fn respond(status: u16, kind: &'static str, answer: Answer) -> Response<Answer> {
+pub(crate) fn respond(status: u16, kind: &'static str, answer: Answer) -> Response<Answer> {
     let mut response = Response::new(answer);
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(kind));
@@ -110,7 +124,7 @@ fn respond(status: u16, kind: &'static str, answer: Answer) -> Response<Answer> 
 }
 
 /// Reads a body, but no more than `limit` bytes.
-async fn collect(mut body: Incoming, limit: usize) -> Result<Vec<u8>, Failure> {
+pub(crate) async fn collect(mut body: Incoming, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut content = Vec::new();
     while let Some(frame) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
         let frame = frame.map_err(|error| Failure::new(400, error))?;
@@ -124,9 +138,15 @@ async fn collect(mut body: Incoming, limit: usize) -> Result<Vec<u8>, Failure> {
 }
 
 /// The body of an answer: parts as they come.
-struct Answer {
+pub(crate) struct Answer {
     first: Option<Bytes>,
     rest: Option<mpsc::Receiver<Bytes>>,
+}
+
+impl Answer {
+    pub(crate) fn new(content: Vec<u8>) -> Answer {
+        Answer { first: Some(content.into()), rest: None }
+    }
 }
 
 impl Body for Answer {
@@ -145,10 +165,18 @@ impl Body for Answer {
             }
         }
     }
+
+    /// The length, if everything is there already.
+    fn size_hint(&self) -> SizeHint {
+        match (&self.first, &self.rest) {
+            (first, None) => SizeHint::with_exact(first.as_ref().map_or(0, |first| first.len() as u64)),
+            _ => SizeHint::default(),
+        }
+    }
 }
 
 /// The clock of `tokio` for `hyper`.
-struct Timer;
+pub(crate) struct Timer;
 
 struct Sleep(Pin<Box<tokio::time::Sleep>>);
 

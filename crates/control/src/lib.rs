@@ -9,6 +9,7 @@ mod detect;
 mod fetch;
 mod io;
 mod link;
+mod login;
 mod net;
 mod send;
 mod service;
@@ -17,10 +18,11 @@ mod tail;
 mod time;
 mod update;
 mod watch;
+mod web;
 
 pub use alert::{Event, Message};
 pub use answers::{
-    Explained, ExplainedStep, Failure, Line, ListStatus, Reason, ReceiverState, Status, Tested, printable,
+    Explained, ExplainedStep, Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status, Tested, printable,
 };
 pub use api::{request, serve};
 pub use call::{Call, MAX_LINES, Search};
@@ -29,8 +31,11 @@ pub use fetch::Marks;
 pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
 };
+pub use login::{Account, Caller, Role};
 pub use send::send_messages;
 pub use service::{APPROVED, Service};
 pub use store::{Applied, Checked, Error, KEPT, RolledBack, Store};
 pub use time::parts as date;
 pub use update::{Attempts, Copy, Outcome, Updated, Updater, fetch_list, now, parse_list};
+#[cfg(fuzzing)]
+pub use web::fuzz_web;

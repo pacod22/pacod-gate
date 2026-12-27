@@ -72,3 +72,32 @@ The new program has encrypted servers, protection, alerts for a list, a receiver
 The first run (5 rounds of 5 seconds) was above the limit: for stored answers a mean of −17.1 %, and −5.7 % with the query log to syslog; medians −26 % and −16 %. The old program alone was between 175,899 and 371,117 there, so other load on the machine had a large part in it. Forwarded queries: +4.3 % and −5.1 % (means).
 
 Cause: the cost is in `dns` itself, 9 to 12 % more CPU for each stored answer. `control` is not the cause: without it, the result is the same.
+
+## Login and HTTPS (6.1)
+
+27 December 2026, arm64 container on a Mac, not the target device. `control`, idle after 25 seconds:
+
+| `control` | RSS | Private |
+| --- | --- | --- |
+| Before (5.4) | 2,852 kB | 116 kB |
+| Without `server.api` | 3,264 kB | 144 kB |
+| With `server.api` | 3,904 kB | 180 kB |
+| After two logins | 4,344 kB | 216 kB |
+
+The limit is 8 MB when idle. While a password is checked, the peak is 23,184 kB: Argon2id needs 19 MB for a moment, for one login at a time.
+
+The program has 5,641,408 bytes (before: 5,379,264).
+
+### Budget for the program size
+
+The limit is 6 MB for all roles, read strictly as 6,000,000 bytes. 358,592 bytes are left. These are targets and no measurements; each work package reports what it really used.
+
+| Part | Bytes |
+| --- | --- |
+| Single sign-on (6.2) | 40,000 |
+| Audit log (6.3) | 15,000 |
+| Web UI, compressed (6.4; PLAN.md allows 150 KB) | 80,000 |
+| Import (6.5) | 25,000 |
+| App passwords, network overview, backup, messages (6.6 to 6.9) | 50,000 |
+| DHCP (7) | 50,000 |
+| URL gateway (8) and signed bundles (9) | 90,000 |

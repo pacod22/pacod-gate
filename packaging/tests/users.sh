@@ -21,6 +21,7 @@ umask 077
 cat > /root/config.toml <<'C'
 [server]
 listen = ["127.0.0.1:53"]
+api = ["127.0.0.1:8443"]
 [[upstream]]
 url = "udp://192.0.2.53"
 [[rule]]
@@ -49,5 +50,11 @@ for path in $root/new $root/versions/new $root/lists/new $root/control/new; do
 	as_dns touch "$path" 2>/dev/null && fail "dns can write $path"
 done
 as_dns sh -c "echo > $root/versions/00000001/config.toml" 2>/dev/null && fail "dns can change a version"
+pacod-gate user code admin --role administrator > /dev/null || fail "no code for the first user"
+[ -s $root/control/tls/key.pem ] || fail "the API has no key"
+echo '[]' | setpriv --reuid pacod-gate --regid pacod-gate --clear-groups tee $root/control/users.json > /dev/null
+for path in $root/control/tls/key.pem $root/control/users.json; do
+	as_dns cat "$path" > /dev/null 2>&1 && fail "dns can read $path"
+done
 as_dns touch $root/log/allowed || fail "dns cannot write its log"
 echo "users: everything as expected"

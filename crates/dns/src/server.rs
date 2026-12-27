@@ -27,13 +27,13 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use crate::answer::{self, Transport};
-use crate::certificate::Certificate;
 use crate::clients::{Clients, Identity};
 use crate::guard::{Guard, Objection, Special};
 use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
 use crate::network::Network;
 use crate::{doh, doq, stream};
+use pacod_gate_resolver::certificate::Certificate;
 
 /// Longest answer that is stored; see the cache.
 const STORED: usize = 4096;

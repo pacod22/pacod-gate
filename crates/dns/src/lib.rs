@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 
 mod answer;
-mod certificate;
 mod clients;
 mod doh;
 mod doq;
@@ -13,11 +12,11 @@ mod network;
 mod server;
 mod stream;
 
-pub use certificate::Certificate;
 pub use doh::from_address;
 pub use guard::{Guard, Objection, Special, Specials};
 pub use judge::Step;
 pub use network::Network;
+pub use pacod_gate_resolver::certificate::Certificate;
 pub use server::{Encrypted, Explanation, Handle, Server, Settings};
 
 #[cfg(test)]

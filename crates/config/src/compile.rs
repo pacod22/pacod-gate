@@ -75,6 +75,16 @@ impl Config {
             time_servers: self.server.time_servers.iter().map(time_server).collect::<Result<_, _>>()?,
         };
         let announce = self.encrypted()?;
+        if self.server.api_names.len() > 16 {
+            return Err(Problem::new("server.api_names", "at most 16 names are possible"));
+        }
+        for text in &self.server.api_names {
+            // Compared with what browsers send, so in the same form.
+            let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte);
+            if name(text).is_err() || text.is_empty() || text.ends_with('.') || !text.bytes().all(plain) {
+                return Err(Problem::new("server.api_names", "a name has small letters, digits, - and . only"));
+            }
+        }
         let protection = &self.protection;
         // They are compared one by one for each answer.
         for (place, count) in [
@@ -111,14 +121,19 @@ impl Config {
     fn encrypted(&self) -> Result<Option<Name>, Problem> {
         let encrypted = &self.encrypted;
         // All of them use TCP except DNS over QUIC. DNS without encryption uses both.
-        let tcp = [("server.listen", &self.server.listen), ("tls", &encrypted.tls), ("https", &encrypted.https)];
-        let udp = [("server.listen", &self.server.listen), ("quic", &encrypted.quic)];
+        let tcp = [
+            ("server.listen", &self.server.listen),
+            ("server.api", &self.server.api),
+            ("encrypted.tls", &encrypted.tls),
+            ("encrypted.https", &encrypted.https),
+        ];
+        let udp = [("server.listen", &self.server.listen), ("encrypted.quic", &encrypted.quic)];
         for lists in [&tcp[..], &udp] {
             for (number, (place, addresses)) in lists.iter().enumerate() {
                 for (other, others) in &lists[..number] {
                     if addresses.iter().any(|address| others.iter().any(|other| overlap(*address, *other))) {
                         let what = format!("an address with this port is already used by {other}");
-                        return Err(Problem::new(format!("encrypted.{place}"), what));
+                        return Err(Problem::new(*place, what));
                     }
                 }
             }

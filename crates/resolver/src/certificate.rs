@@ -1,4 +1,4 @@
-//! The certificate for encrypted DNS. It is replaced while the server runs.
+//! The certificate of a server, for encrypted DNS or the API. It is replaced while the server runs.
 
 use std::fmt;
 use std::fs;
@@ -7,16 +7,18 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use pacod_gate_resolver::tls;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
-/// Names of the files in their directory.
-const CERTIFICATE: &str = "certificate.pem";
-const KEY: &str = "key.pem";
+use crate::tls;
+
+/// The name of the file with the certificate in its directory.
+pub const CERTIFICATE: &str = "certificate.pem";
+/// The name of the file with the private key.
+pub const KEY: &str = "key.pem";
 /// Longest file in bytes.
 const LONGEST: u64 = 256 << 10;
 
@@ -81,7 +83,7 @@ impl Certificate {
             let wrong = |what: String| format!("{}: {what}", path.display());
             let mut content = Vec::new();
             let file = fs::File::open(&path).map_err(|error| {
-                let hint = " (it must be a file, not a link to another directory, that the DNS process can read)";
+                let hint = " (it must be a file, not a link to another directory, that this process can read)";
                 wrong(format!("{error}{hint}"))
             })?;
             file.take(LONGEST + 1).read_to_end(&mut content).map_err(|error| wrong(error.to_string()))?;
@@ -105,6 +107,11 @@ impl Certificate {
         self.seen().problem.clone()
     }
 
+    /// The certificate itself, without those of the authorities.
+    pub fn content(&self) -> Option<Vec<u8>> {
+        self.current()?.cert.first().map(|certificate| certificate.to_vec())
+    }
+
     /// Whether there is a certificate, perhaps an older one.
     pub fn is_loaded(&self) -> bool {
         self.current().is_some()
@@ -119,7 +126,7 @@ impl Certificate {
     }
 
     /// TLS for a server that speaks this protocol.
-    pub(crate) fn server(self: &Arc<Self>, protocol: &[u8]) -> Result<ServerConfig, rustls::Error> {
+    pub fn server(self: &Arc<Self>, protocol: &[u8]) -> Result<ServerConfig, rustls::Error> {
         let config = ServerConfig::builder_with_provider(tls::provider()).with_safe_default_protocol_versions()?;
         let mut config = config.with_no_client_auth().with_cert_resolver(self.clone());
         config.alpn_protocols = vec![protocol.to_vec()];

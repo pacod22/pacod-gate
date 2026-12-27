@@ -215,11 +215,14 @@ pub struct Failure {
     pub status: u16,
     /// What went wrong.
     pub error: String,
+    /// Seconds until another attempt makes sense.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait: Option<i64>,
 }
 
 impl Failure {
     pub(crate) fn new(status: u16, error: impl fmt::Display) -> Failure {
-        Failure { status, error: error.to_string() }
+        Failure { status, error: error.to_string(), wait: None }
     }
 }
 
@@ -230,3 +233,14 @@ impl fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+/// A code with which somebody chooses a password.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Invited {
+    /// Counts once, for 15 minutes.
+    pub code: String,
+    /// Where to enter it.
+    pub addresses: Vec<String>,
+    /// SHA-256 of the certificate, as browsers show it.
+    pub fingerprint: String,
+}

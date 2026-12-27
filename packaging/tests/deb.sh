@@ -43,6 +43,7 @@ apt-get install -y -qq pacod-gate > /tmp/install 2>&1 || { cat /tmp/install; fai
 systemctl is-enabled --quiet pacod-gate-control pacod-gate-dns || fail "the services are not enabled"
 start_provider
 check_installed
+check_api systemctl restart pacod-gate-control
 firewall() { systemctl "$1" pacod-gate-firewall; }
 check_firewall firewall
 systemctl is-enabled --quiet pacod-gate-firewall || fail "the rules are missing after a restart"

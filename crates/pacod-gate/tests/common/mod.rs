@@ -142,6 +142,13 @@ impl World {
         Store::new(self.place.join("state"))
     }
 
+    /// Writes a file and returns its path.
+    pub fn file(&self, name: &str, content: &str) -> String {
+        let file = self.place.join(name);
+        fs::write(&file, content).expect("written");
+        file.to_str().expect("UTF-8").into()
+    }
+
     pub fn page(&self, path: &str, content: Vec<u8>) {
         self.pages.lock().expect("no panic").insert(path.into(), content);
     }

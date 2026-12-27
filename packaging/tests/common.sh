@@ -62,6 +62,23 @@ check_installed() {
 	if pacod-gate status | grep 'protect'; then fail "a protection is missing"; fi
 }
 
+# The API on a port that only the administrator could use otherwise. "$@" restarts control.
+check_api() {
+	sed 's/^\[server\]$/&\napi = ["127.0.0.1:443"]/' /root/pacod-gate-test.toml > /root/pacod-gate-api.toml
+	pacod-gate apply /root/pacod-gate-api.toml || fail "apply with server.api"
+	# Once without a restart, under all protections, and once after it.
+	for _ in 1 2; do
+		until_ok "a code for the first user" pacod-gate user code admin --role administrator
+		until_ok "the API refuses strangers" refuses_strangers
+		"$@" || fail "restart of control"
+	done
+	[ -z "$(find /var/lib/pacod-gate -user root)" ] || fail "files of root in /var/lib/pacod-gate"
+}
+refuses_strangers() {
+	printf 'GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
+		openssl s_client -quiet -connect 127.0.0.1:443 2> /dev/null | grep -q '^HTTP/1.1 401'
+}
+
 # The rules for the firewall, for an interface that does not exist. "$@" starts or stops their service.
 has_rules() { nft list table inet pacod_gate > /dev/null 2>&1; }
 check_firewall() {

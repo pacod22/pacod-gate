@@ -46,6 +46,7 @@ start_provider
 rc-service pacod-gate-control start; rc-service pacod-gate-dns start
 rc-update --quiet add pacod-gate-control default; rc-update --quiet add pacod-gate-dns default
 check_installed
+check_api rc-service pacod-gate-control restart
 firewall() { rc-service pacod-gate-firewall "$1"; }
 check_firewall firewall
 grep -q 'rc-update add pacod-gate-firewall' /tmp/last || fail "nobody says that the rules are missing after a restart"

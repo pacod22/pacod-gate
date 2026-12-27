@@ -127,6 +127,11 @@ impl Store {
         self.root.join("dns").join("socket")
     }
 
+    /// Certificate and key of the API over HTTPS. Only for `control`.
+    pub fn api_tls(&self) -> PathBuf {
+        self.root.join("control").join("tls")
+    }
+
     /// The socket of the API.
     pub fn api_socket(&self) -> PathBuf {
         self.root.join("control").join("socket")

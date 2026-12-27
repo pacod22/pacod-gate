@@ -8,6 +8,8 @@ command="/usr/bin/pacod-gate"
 # control_args="--allow-missing-protection" in /etc/conf.d/pacod-gate-control.
 command_args="control ${control_args}"
 command_user="pacod-gate:pacod-gate"
+# For server.api on port 443.
+capabilities="^cap_net_bind_service"
 no_new_privs="yes"
 umask="0027"
 respawn_delay=5

@@ -6,8 +6,9 @@ use std::net::IpAddr;
 
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
-    Activated, Applied, Call, Checked, Explained, Failure, Finding, Line, MAX_LINES, MAX_PAUSE, Outcome, RolledBack,
-    Search, Service, Status, Store, Tested, Updated, date, is_running, printable, request,
+    Account, Activated, Applied, Call, Caller, Checked, Explained, Failure, Finding, Invited, Line, MAX_LINES,
+    MAX_PAUSE, Outcome, Role, RolledBack, Search, Service, Status, Store, Tested, Updated, date, is_running, printable,
+    request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -41,6 +42,13 @@ impl Command {
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
             ("status", []) => Command::Call(Call::Status),
+            ("user", ["list"]) => Command::Call(Call::Users),
+            ("user", ["remove", name]) => Command::Call(Call::RemoveUser { name: name.to_string() }),
+            ("user", ["code", name, options @ ..]) => {
+                let mut options = Options::parse(options, &[])?;
+                let role = options.read("--role", Role::parse)?;
+                options.end(Call::Invite { name: name.to_string(), role })?
+            }
             ("findings", []) => Command::Call(Call::Findings),
             ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
@@ -258,6 +266,29 @@ fn show(service: &Service, call: &Call) -> Finished {
             say(&show_status(&status))
         }
         Call::Queries(_) => show_queries(service, call),
+        Call::Users => {
+            let users: Vec<Account> = ask(service, call, Vec::new())?;
+            let line = |user: &Account| {
+                let ready = if user.ready { "" } else { ", without password" };
+                format!("{}: {}{ready}\n", printable(&user.name), user.role.word())
+            };
+            let text: String = users.iter().map(line).collect();
+            let none = "there is no user yet; use: pacod-gate user code <name> --role administrator\n";
+            say(if users.is_empty() { none } else { &text })
+        }
+        Call::RemoveUser { name } => {
+            let () = ask(service, call, Vec::new())?;
+            say(&format!("user {name} is removed and logged out\n"))
+        }
+        Call::Invite { name, .. } => {
+            let invited: Invited = ask(service, call, Vec::new())?;
+            say(&format!(
+                "code for {name}: {}\nIt counts once, for 15 minutes, at {}\nThe certificate must have this SHA-256 fingerprint:\n{}\n",
+                invited.code,
+                invited.addresses.join(" or "),
+                invited.fingerprint
+            ))
+        }
         // The command line has no command for the others.
         _ => Err("this call has no command".into()),
     }
@@ -267,7 +298,7 @@ fn show(service: &Service, call: &Call) -> Finished {
 fn send(service: &Service, call: &Call, body: Vec<u8>, out: &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), Failure> {
     match request(&service.store().api_socket(), call, body.clone(), out) {
         Some(result) => result,
-        None => service.call(call.clone(), &body, out),
+        None => service.call(&Caller::Local, call.clone(), &body, out),
     }
 }
 

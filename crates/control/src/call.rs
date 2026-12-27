@@ -3,12 +3,13 @@
 use std::fmt::Write;
 use std::net::IpAddr;
 
-use pacod_gate_config::{query_type, type_name};
+use pacod_gate_config::{MAX_CONFIG, query_type, type_name};
 use pacod_gate_qlog::Status;
 use pacod_gate_wire::Name;
 
 use crate::answers::Failure;
 use crate::link::MAX_PAUSE;
+use crate::login::{Caller, Role};
 
 /// Longest path with its parameters.
 const MAX_PATH: usize = 4096;
@@ -53,6 +54,20 @@ pub enum Call {
     Queries(Search),
     /// `GET /v1/findings`: what looks suspicious in the whole query log.
     Findings,
+    /// `GET /v1/users`
+    Users,
+    /// `POST /v1/users/code`: a code with which this user chooses a password.
+    Invite {
+        /// The name.
+        name: String,
+        /// What the user may do. Without it, as before.
+        role: Option<Role>,
+    },
+    /// `DELETE /v1/users`
+    RemoveUser {
+        /// The name.
+        name: String,
+    },
     /// `GET /v1/status`
     Status,
     /// `POST /v1/alerts/test`: sends a message to every receiver.
@@ -121,6 +136,11 @@ impl Call {
                 follow: parameters.flag("follow")?,
             }),
             ("GET", "/v1/findings") => Call::Findings,
+            ("GET", "/v1/users") => Call::Users,
+            ("DELETE", "/v1/users") => Call::RemoveUser { name: parameters.needed("name")? },
+            ("POST", "/v1/users/code") => {
+                Call::Invite { name: parameters.needed("name")?, role: parameters.read("role", Role::parse)? }
+            }
             ("GET", "/v1/status") => Call::Status,
             ("POST", "/v1/alerts/test") => Call::TestAlert,
             ("GET", "/v1/statistics") => {
@@ -130,6 +150,7 @@ impl Call {
             ("GET", "/metrics") => Call::Metrics,
             (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
+            | (_, "/v1/users" | "/v1/users/code")
             | (_, "/metrics") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
@@ -139,6 +160,35 @@ impl Call {
             Some((name, _)) => Err(Failure::new(400, format!("unknown parameter {name:?}"))),
             None => Ok(call),
         }
+    }
+
+    /// Whether somebody may do this. Every call is named, so that a new one cannot be forgotten.
+    pub fn permit(&self, caller: &Caller) -> Result<(), Failure> {
+        let (needed, only_recent) = match self {
+            Call::Status | Call::Statistics { .. } | Call::Metrics => (Role::Viewer, false),
+            Call::Explain { .. } | Call::Queries(_) | Call::Findings => (Role::Viewer, false),
+            Call::Pause { .. } | Call::Update { .. } | Call::TestAlert => (Role::Operator, false),
+            // It contains addresses of lists and webhooks. Whoever changes it decides where this
+            // gateway connects to.
+            Call::Config | Call::Check | Call::Apply | Call::Rollback => (Role::Administrator, false),
+            Call::Users => (Role::Administrator, false),
+            Call::Invite { .. } | Call::RemoveUser { .. } => (Role::Administrator, true),
+        };
+        match caller {
+            Caller::Local => Ok(()),
+            Caller::User { role, .. } if *role < needed => {
+                Err(Failure::new(403, format!("this needs the role {}", needed.word())))
+            }
+            Caller::User { recent: false, .. } if only_recent => {
+                Err(Failure::new(403, "this needs a new login, not older than five minutes"))
+            }
+            Caller::User { .. } => Ok(()),
+        }
+    }
+
+    /// Most bytes of the body. Only calls with a configuration have one.
+    pub(crate) fn longest_body(&self) -> usize {
+        if matches!(self, Call::Check | Call::Apply) { MAX_CONFIG } else { 0 }
     }
 
     /// Method, path and parameters for this call.
@@ -177,6 +227,18 @@ impl Call {
                 method
             }
             Call::Findings => out.path("GET", "/v1/findings"),
+            Call::Users => out.path("GET", "/v1/users"),
+            Call::Invite { name, role } => {
+                let method = out.path("POST", "/v1/users/code");
+                out.add("name", name);
+                out.option("role", role.map(Role::word));
+                method
+            }
+            Call::RemoveUser { name } => {
+                let method = out.path("DELETE", "/v1/users");
+                out.add("name", name);
+                method
+            }
             Call::Status => out.path("GET", "/v1/status"),
             Call::TestAlert => out.path("POST", "/v1/alerts/test"),
             Call::Statistics { count } => {

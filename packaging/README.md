@@ -37,6 +37,24 @@ Containers: `container/compose.yaml`.
 
 Then copy the example (`/usr/share/doc/pacod-gate/examples/` or `/usr/share/pacod-gate/`), change it, and activate it with `pacod-gate apply <file>`.
 
+## Access from the network
+
+Without `server.api`, only the command line on the machine itself can change anything. To log in from elsewhere:
+
+1. Add the address, and the names that people use, under `[server]`:
+
+   ```toml
+   api = ["192.168.1.2:443"]
+   api_names = ["gate.home.arpa"]
+   ```
+
+2. `pacod-gate apply <file>`. If the API cannot be opened, `pacod-gate status` says why.
+3. `pacod-gate user code <name> --role administrator` shows a code that counts once, for 15 minutes, and the fingerprint of the certificate. With the code, the user sets a password and the second factor.
+
+A lost password or phone is replaced the same way, with a new code. An own certificate goes into `/var/lib/pacod-gate/control/tls` as `certificate.pem` and `key.pem`, readable for the user `pacod-gate`. A renewed one is used within seconds.
+
+In a container with the network of the host, use a port from 1024 on, for example 8443: the container of `control` has no right to open lower ones.
+
 ## Port 53 on Ubuntu
 
 `systemd-resolved` uses port 53 on 127.0.0.53. An address such as `0.0.0.0:53` in `server.listen` is then refused. Enter the address of the machine instead, for example `192.168.1.2:53`.

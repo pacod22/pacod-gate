@@ -47,6 +47,11 @@ pub struct Config {
 pub struct Server {
     /// Addresses with ports to listen on.
     pub listen: Vec<SocketAddr>,
+    /// Addresses with ports for the API over HTTPS. Without an entry, only the command line on this
+    /// machine can use it.
+    pub api: Vec<SocketAddr>,
+    /// Names under which people reach it. Its address always works.
+    pub api_names: Vec<String>,
     /// Networks that may ask. Without an entry: all private networks.
     pub clients: Vec<String>,
     /// The answer to blocked queries.
@@ -71,6 +76,8 @@ impl Default for Server {
     fn default() -> Server {
         Server {
             listen: vec![([0, 0, 0, 0], 53).into(), ([0u16; 8], 53).into()],
+            api: Vec::new(),
+            api_names: Vec::new(),
             clients: Vec::new(),
             block_answer: "null".into(),
             block_address: Vec::new(),

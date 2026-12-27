@@ -105,10 +105,21 @@ fn mistakes_are_found_and_named() {
         ("[server]\ntime_servers = [\"*.a\"]".into(), "server.time_servers"),
         ("[encrypted]\ntls = [\"0.0.0.0:853\"]".into(), "encrypted.name: the name in the certificate is needed"),
         ("[encrypted]\nannounce = false\ntls = [\"192.0.2.1:53\"]".into(), "encrypted.tls: an address with this port"),
+        (
+            "[server]\napi = [\"0.0.0.0:53\"]".into(),
+            "server.api: an address with this port is already used by server.listen",
+        ),
+        (
+            "[server]\napi = [\"192.0.2.1:443\"]\n[encrypted]\nannounce = false\nhttps = [\"0.0.0.0:443\"]".into(),
+            "encrypted.https: an address with this port is already used by server.api",
+        ),
+        ("[server]\napi_names = [\"Gate.example\"]".into(), "server.api_names: a name has small letters"),
+        ("[server]\napi_names = [\"gate.example:443\"]".into(), "server.api_names: a name has small letters"),
+        ("[server]\napi_names = [\"\"]".into(), "server.api_names: a name has small letters"),
         ("[encrypted]\nannounce = false\nquic = [\"[::1]:53\"]".into(), "encrypted.quic: an address with this port"),
         (
             "[encrypted]\nannounce = false\ntls = [\"192.0.2.1:853\"]\nhttps = [\"192.0.2.1:853\"]".into(),
-            "encrypted.https: an address with this port is already used by tls",
+            "encrypted.https: an address with this port is already used by encrypted.tls",
         ),
         ("[protection]\nprivate_names = [\"*.a\"]".into(), "protection.private_names"),
         ("[protection]\nblock_networks = [\"1.2.3.4/8\"]".into(), "protection.block_networks: the address has bits"),

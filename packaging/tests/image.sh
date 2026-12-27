@@ -30,6 +30,7 @@ docker run -d --name "$name-net" --sysctl net.ipv4.ip_unprivileged_port_start=10
 docker run -i --rm --network "container:$name-net" -v "$name:/var/lib/pacod-gate" "$1" apply - <<'C' || fail "apply"
 [server]
 listen = ["127.0.0.1:53"]
+api = ["127.0.0.1:8443"]
 [[upstream]]
 url = "udp://192.0.2.53"
 [[rule]]
@@ -47,6 +48,8 @@ for image in "$1" "$2"; do
 	status=$(docker exec "$name-control" /usr/bin/pacod-gate status)
 	echo "$status" | grep -q 'dns: running' || fail "dns and control do not find each other: $status"
 	if echo "$status" | grep protect; then fail "a protection is missing"; fi
+	if echo "$status" | grep server.api; then fail "the API is not open"; fi
+	docker exec "$name-control" /usr/bin/pacod-gate user code admin --role administrator > /dev/null || fail "no code"
 	docker rm -f "$name-control" "$name-dns" > /dev/null
 done
 clean

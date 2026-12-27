@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use pacod_gate_config::{Config, FirewallRules, MAX_RULES, Severity, type_name};
@@ -13,12 +13,14 @@ use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
 use crate::alert::Condition;
-use crate::answers::{Failure, Line, ListStatus, Reason, ReceiverState, Status};
+use crate::answers::{Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status};
 use crate::call::{Call, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::link::{LinkError, Request, State, Top, UpstreamState};
+use crate::login::{Caller, Role, fingerprint};
 use crate::store::{Error, Store};
 use crate::update::{Attempts, Updater};
+use crate::web::Entrance;
 
 /// How often a live view looks for new queries.
 const LOOK: Duration = Duration::from_secs(1);
@@ -43,6 +45,10 @@ pub struct Service {
     store: Store,
     program: PathBuf,
     unprotected: Vec<String>,
+    /// The way in for people elsewhere in the network, while it is open.
+    entrance: Mutex<Option<Arc<Entrance>>>,
+    /// Why it is not open, or what is wrong with its certificate.
+    closed: Mutex<Option<String>>,
     /// How the receivers of alerts are doing.
     pub(crate) receivers: Mutex<Vec<ReceiverState>>,
 }
@@ -73,12 +79,46 @@ impl From<LinkError> for Failure {
 impl Service {
     /// `program` is this program; it is started again to load lists.
     pub fn new(store: Store, program: PathBuf) -> Service {
-        Service { store, program, unprotected: Vec::new(), receivers: Mutex::default() }
+        Service {
+            store,
+            program,
+            unprotected: Vec::new(),
+            entrance: Mutex::default(),
+            closed: Mutex::default(),
+            receivers: Mutex::default(),
+        }
     }
 
     /// Notes which protections the process of this service lacks, for `status`.
     pub fn lacks(self, unprotected: Vec<String>) -> Service {
         Service { unprotected, ..self }
+    }
+
+    /// Opens or closes the way in.
+    pub(crate) fn open_to(&self, entrance: Option<Arc<Entrance>>, problem: Option<String>) {
+        *self.entrance.lock().unwrap_or_else(PoisonError::into_inner) = entrance;
+        self.closed_because(problem);
+    }
+
+    pub(crate) fn closed_because(&self, problem: Option<String>) {
+        let mut closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(problem) = problem.as_ref().filter(|problem| Some(*problem) != closed.as_ref()) {
+            eprintln!("pacod-gate control: server.api: {problem}");
+        }
+        *closed = problem;
+    }
+
+    fn entrance(&self) -> Result<Arc<Entrance>, Failure> {
+        let entrance = self.entrance.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let what = "users need the running process control with an address in server.api; see status";
+        entrance.ok_or_else(|| Failure::new(503, what))
+    }
+
+    fn invite(&self, name: &str, role: Option<Role>) -> Result<Invited, Failure> {
+        let entrance = self.entrance()?;
+        let code = entrance.logins.invite(name, role).map_err(|error| Failure::new(422, error))?;
+        let certificate = entrance.certificate.content().unwrap_or_default();
+        Ok(Invited { code, addresses: entrance.places(), fingerprint: fingerprint(&certificate) })
     }
 
     /// This program.
@@ -98,7 +138,8 @@ impl Service {
 
     /// Carries out a call. May take long. The answer is one JSON value; for `Queries` one in each
     /// line, and for `Config` and `Metrics` text. Nothing is sent before an error.
-    pub fn call(&self, call: Call, body: &[u8], out: Out) -> Result<(), Failure> {
+    pub fn call(&self, caller: &Caller, call: Call, body: &[u8], out: Out) -> Result<(), Failure> {
+        call.permit(caller)?;
         let text = || str::from_utf8(body).map_err(|_| Failure::new(400, "the configuration is not UTF-8 text"));
         let link = self.store.link();
         match call {
@@ -115,6 +156,12 @@ impl Service {
             Call::Queries(search) => self.queries(&search, out),
             Call::Findings => json(&self.findings()?, out),
             Call::Status => json(&self.status()?, out),
+            Call::Users => json(&self.entrance()?.logins.accounts(), out),
+            Call::Invite { name, role } => json(&self.invite(&name, role)?, out),
+            Call::RemoveUser { name } => {
+                self.entrance()?.logins.remove(&name).map_err(|error| Failure::new(404, error))?;
+                json(&(), out)
+            }
             Call::TestAlert => json(&self.test_alert()?, out),
             Call::Statistics { count } => json(&link.ask::<Top>(&Request::Top { count })?, out),
             Call::Metrics => {
@@ -179,6 +226,9 @@ impl Service {
         }
         for what in &self.unprotected {
             add("control-unprotected", what, Warning, false, format!("control runs without {what}"));
+        }
+        if let Some(problem) = &*self.closed.lock().unwrap_or_else(PoisonError::into_inner) {
+            add("api", "", Error, false, format!("server.api: {problem}"));
         }
         if updates.failures > 0 {
             let text = format!("the last {} attempts to load all lists have failed", updates.failures);

@@ -44,6 +44,11 @@ Commands:
                 for a router
   firewall activate | remove
                 show these rules, ask, and use them on this machine; or remove them
+  user code <name> [--role viewer|operator|administrator]
+                make a code with which somebody sets password and second factor in the browser;
+                a new user needs a role
+  user list | remove <name>
+                show who can log in; or remove somebody and end the sessions
   test-alert    send a message to every receiver of alerts, to see whether it arrives
 
 Commands use the control process if it is running, and do the work themselves if not.
@@ -145,6 +150,9 @@ fn control(store: Store, consent: bool) -> Finished {
     std::thread::Builder::new().name("lists".into()).spawn(move || update(&planned))?;
     let watching = service.clone();
     std::thread::Builder::new().name("alerts".into()).spawn(move || watching.watch())?;
+    // Whatever is wrong with it, lists, alerts and the command line go on.
+    let web = service.clone();
+    std::thread::Builder::new().name("web".into()).spawn(move || web.serve_web())?;
     eprintln!("pacod-gate control: started");
     match serve(socket, service)? {}
 }
