@@ -9,13 +9,14 @@
 //! | 2 | a client: address (16). It gets the next number, from 1 |
 //! | 3 | a query: see below |
 //! | 4 | queries that were not stored one by one: their number |
+//! | 5 | the version of the configuration for all queries that follow; 0 before the first one |
 //!
 //! A query consists of numbers of variable length: milliseconds since the start of the hour, client,
 //! name, type, status and response code (`status * 16 + code`), kind of the cause, number of the
 //! cause if there is one, and duration in units of 0.1 milliseconds. Client and name 0 are unknown.
 
 use std::hash::Hasher;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::net::{IpAddr, Ipv6Addr};
 
 use pacod_gate_wire::Name;
@@ -55,7 +56,8 @@ impl Status {
     }
 }
 
-/// Why it happened. The numbers are those of the configuration, counted from 0.
+/// Why it happened. The numbers are those of one version of the configuration, counted from 0.
+/// Redirections after the last own one belong to the filtered search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// Nothing special.
@@ -114,6 +116,8 @@ pub struct Record {
     pub rcode: u8,
     /// Why.
     pub cause: Cause,
+    /// The version of the configuration that `cause` refers to.
+    pub version: u64,
     /// How long it took, in microseconds.
     pub micros: u32,
 }
@@ -158,66 +162,102 @@ impl<'a> Parts<'a> {
 
 /// Reads a file that began at `hour`, in milliseconds since 1970, and calls `found` for each query
 /// until it returns false. Returns how many queries were not stored one by one.
+pub fn read_file(file: impl Read + Seek, hour: i64, found: impl FnMut(Record) -> bool) -> io::Result<u64> {
+    let mut reader = Reader::new(file, hour)?;
+    reader.read(found)?;
+    Ok(reader.skipped)
+}
+
+/// Reads a file that may still grow.
 ///
 /// A file ends with its last sound block: after a power failure, the last one can be incomplete.
-pub fn read_file(file: impl Read, hour: i64, mut found: impl FnMut(Record) -> bool) -> io::Result<u64> {
-    let mut file = io::BufReader::with_capacity(64 << 10, file);
-    let mut start = [0; 16];
-    file.read_exact(&mut start)?;
-    if !start.starts_with(MAGIC) || start[8..12] != VERSION.to_le_bytes() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "it is not a query log of this version"));
+pub struct Reader<F> {
+    file: io::BufReader<F>,
+    hour: i64,
+    /// Start of the next block.
+    position: u64,
+    version: u64,
+    names: Vec<Box<[u8]>>,
+    clients: Vec<IpAddr>,
+    skipped: u64,
+}
+
+impl<F: Read + Seek> Reader<F> {
+    /// `hour` is when the file began, in milliseconds since 1970.
+    pub fn new(file: F, hour: i64) -> io::Result<Reader<F>> {
+        let mut file = io::BufReader::with_capacity(64 << 10, file);
+        let mut start = [0; 16];
+        file.read_exact(&mut start)?;
+        if !start.starts_with(MAGIC) || start[8..12] != VERSION.to_le_bytes() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "it is not a query log of this version"));
+        }
+        let (names, clients) = (Vec::new(), Vec::new());
+        Ok(Reader { file, hour, position: 16, version: 0, names, clients, skipped: 0 })
     }
-    let (mut names, mut clients) = (Vec::<Box<[u8]>>::new(), Vec::<IpAddr>::new());
-    let mut skipped = 0u64;
-    let mut content = Vec::new();
-    loop {
-        let mut head = [0; 8];
-        if file.read_exact(&mut head).is_err() {
-            return Ok(skipped);
-        }
-        let [a, b, c, d, sum @ ..] = head;
-        let length = u32::from_le_bytes([a, b, c, d]) as usize;
-        if length > MAX_BLOCK {
-            return Ok(skipped);
-        }
-        content.clear();
-        let read = file.by_ref().take(length as u64).read_to_end(&mut content)?;
-        let sound = read == length && (cfg!(fuzzing) || checksum(&content) == u32::from_le_bytes(sum));
-        let mut parts = Parts(&content);
-        while sound && !parts.0.is_empty() {
-            let mut next = || {
-                match parts.bytes(1)?[0] {
-                    1 => {
-                        let length = parts.bytes(1)?[0];
-                        names.push(parts.bytes(length.into())?.into());
+
+    /// Calls `found` for each query until it returns false, and stops at the end. Can be called again
+    /// when more was written, but not after `found` has returned false.
+    pub fn read(&mut self, mut found: impl FnMut(Record) -> bool) -> io::Result<()> {
+        self.file.seek(io::SeekFrom::Start(self.position))?;
+        let mut content = Vec::new();
+        loop {
+            let mut head = [0; 8];
+            if self.file.read_exact(&mut head).is_err() {
+                return Ok(());
+            }
+            let [a, b, c, d, sum @ ..] = head;
+            let length = u32::from_le_bytes([a, b, c, d]) as usize;
+            if length > MAX_BLOCK {
+                return Ok(());
+            }
+            content.clear();
+            let read = self.file.by_ref().take(length as u64).read_to_end(&mut content)?;
+            if read != length || !cfg!(fuzzing) && checksum(&content) != u32::from_le_bytes(sum) {
+                return Ok(());
+            }
+            self.position += 8 + length as u64;
+            let mut parts = Parts(&content);
+            while !parts.0.is_empty() {
+                match self.part(&mut parts) {
+                    None => return Ok(()),
+                    Some(Some(record)) => {
+                        if !found(record) {
+                            return Ok(());
+                        }
                     }
-                    2 => {
-                        let address: [u8; 16] = parts.bytes(16)?.try_into().ok()?;
-                        clients.push(IpAddr::from(Ipv6Addr::from(address)).to_canonical());
-                    }
-                    3 => return Some(Some(query(&mut parts, hour, &names, &clients)?)),
-                    4 => skipped = skipped.saturating_add(parts.number()?),
-                    _ => return None,
+                    Some(None) => {}
                 }
-                Some(None)
-            };
-            match next() {
-                None => return Ok(skipped),
-                Some(Some(record)) => {
-                    if !found(record) {
-                        return Ok(skipped);
-                    }
-                }
-                Some(None) => {}
             }
         }
-        if !sound {
-            return Ok(skipped);
+    }
+
+    /// Queries so far that were not stored one by one.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Reads one part. `None` if it is damaged; only queries have a content for others.
+    #[expect(clippy::option_option, reason = "damaged, and without a query, are different things")]
+    fn part(&mut self, parts: &mut Parts) -> Option<Option<Record>> {
+        match parts.bytes(1)?[0] {
+            1 => {
+                let length = parts.bytes(1)?[0];
+                self.names.push(parts.bytes(length.into())?.into());
+            }
+            2 => {
+                let address: [u8; 16] = parts.bytes(16)?.try_into().ok()?;
+                self.clients.push(IpAddr::from(Ipv6Addr::from(address)).to_canonical());
+            }
+            3 => return Some(Some(query(parts, self.hour, self.version, &self.names, &self.clients)?)),
+            4 => self.skipped = self.skipped.saturating_add(parts.number()?),
+            5 => self.version = parts.number()?,
+            _ => return None,
         }
+        Some(None)
     }
 }
 
-fn query(parts: &mut Parts, hour: i64, names: &[Box<[u8]>], clients: &[IpAddr]) -> Option<Record> {
+fn query(parts: &mut Parts, hour: i64, version: u64, names: &[Box<[u8]>], clients: &[IpAddr]) -> Option<Record> {
     let time = hour.checked_add(i64::try_from(parts.number()?).ok()?)?;
     let client = parts.number()?.checked_sub(1).and_then(|index| clients.get(usize::try_from(index).ok()?)).copied();
     let name = parts.number()?.checked_sub(1).and_then(|index| names.get(usize::try_from(index).ok()?));
@@ -234,6 +274,7 @@ fn query(parts: &mut Parts, hour: i64, names: &[Box<[u8]>], clients: &[IpAddr]) 
         status: *Status::ALL.get(usize::try_from(status >> 4).ok()?)?,
         rcode: (status & 15) as u8,
         cause: Cause::new(kind, number)?,
+        version,
         micros: u32::try_from(parts.number()?).ok()?.saturating_mul(100),
     })
 }

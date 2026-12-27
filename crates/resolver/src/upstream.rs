@@ -76,6 +76,11 @@ impl Upstream {
         }
     }
 
+    /// The servers.
+    pub fn servers(&self) -> impl Iterator<Item = SocketAddr> {
+        self.servers.iter().map(|server| server.address)
+    }
+
     /// Asks one server after another until one gives a usable answer.
     pub async fn ask(&self, ask: &Ask) -> Option<Reply> {
         let end = tokio::time::Instant::now() + TOTAL;

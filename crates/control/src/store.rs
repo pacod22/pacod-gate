@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use pacod_gate_config::{Config, MAX_CONFIG, Problem};
 use pacod_gate_policy::Policy;
+use serde::{Deserialize, Serialize};
+
+use crate::link::{Activated, Link, LinkError};
 
 /// How many versions are kept, the active one included.
 pub const KEPT: usize = 5;
@@ -19,6 +22,8 @@ pub(crate) const MAX_LIST: u64 = 200 << 20;
 /// current                               link to the active version
 /// log/                                  the query log, written by the DNS process
 /// lock                                  held while something changes
+/// dns/socket                            how other processes reach the DNS process
+/// control/socket                        the API
 /// ```
 ///
 /// A version is complete before it gets its name, and never changes afterwards. `current` is
@@ -41,6 +46,8 @@ pub enum Error {
     Busy,
     /// There is no earlier version.
     NoVersion,
+    /// The DNS process does not use the new version, so the old one stays active.
+    Dns(LinkError),
 }
 
 impl fmt::Display for Error {
@@ -51,6 +58,7 @@ impl fmt::Display for Error {
             Error::List(name, what) => write!(f, "list {name}: {what}"),
             Error::Busy => f.write_str("another change is running"),
             Error::NoVersion => f.write_str("there is no earlier version"),
+            Error::Dns(error) => write!(f, "{error}; nothing was changed"),
         }
     }
 }
@@ -58,7 +66,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// What a check has found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Checked {
     /// Different names in the policy.
     pub names: usize,
@@ -69,12 +77,23 @@ pub struct Checked {
 }
 
 /// A new active version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Applied {
     /// Its number.
     pub version: u64,
     /// What the check has found.
     pub checked: Checked,
+    /// The answer of the DNS process; none if it is not running.
+    pub dns: Option<Activated>,
+}
+
+/// An earlier version that is active again.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RolledBack {
+    /// Its number.
+    pub version: u64,
+    /// The answer of the DNS process; none if it is not running.
+    pub dns: Option<Activated>,
 }
 
 impl Store {
@@ -86,6 +105,21 @@ impl Store {
     /// The directory of the query log.
     pub fn log(&self) -> PathBuf {
         self.root.join("log")
+    }
+
+    /// The socket of the DNS process.
+    pub fn dns_socket(&self) -> PathBuf {
+        self.root.join("dns").join("socket")
+    }
+
+    /// The socket of the API.
+    pub fn api_socket(&self) -> PathBuf {
+        self.root.join("control").join("socket")
+    }
+
+    /// The way to the DNS process.
+    pub fn link(&self) -> Link {
+        Link::new(self.dns_socket())
     }
 
     pub(crate) fn lists(&self) -> PathBuf {
@@ -124,8 +158,7 @@ impl Store {
 
     /// Compiles the active configuration again, with the lists as they are now.
     pub(crate) fn reapply(&self) -> Result<Applied, Error> {
-        let text = read_config(&self.active_directory()?.join("config.toml"))?;
-        self.apply(&text)
+        self.apply(&self.text()?)
     }
 
     /// The file of a list as loaded. `name` comes from a checked configuration.
@@ -146,9 +179,17 @@ impl Store {
 
     /// The active configuration, with the policy file that was made from it.
     pub fn load(&self) -> Result<(Config, PathBuf), Error> {
-        let directory = self.active_directory()?;
-        let config = Config::parse(&read_config(&directory.join("config.toml"))?).map_err(Error::Config)?;
-        Ok((config, directory.join("policy")))
+        read_version(&self.active_directory()?)
+    }
+
+    /// The configuration and the policy file of one version.
+    pub fn version(&self, version: u64) -> Result<(Config, PathBuf), Error> {
+        read_version(&self.directory(version))
+    }
+
+    /// The text of the active configuration.
+    pub fn text(&self) -> Result<String, Error> {
+        read_config(&self.active_directory()?.join("config.toml"))
     }
 
     /// Checks a configuration completely, up to a finished policy, without activating it. A list
@@ -159,7 +200,8 @@ impl Store {
         self.compile(text, &place.0, true)
     }
 
-    /// Checks a configuration, stores it as a new version and makes it the active one.
+    /// Checks a configuration, stores it as a new version and makes it the active one. If the DNS
+    /// process is running, it must accept the version first.
     pub fn apply(&self, text: &str) -> Result<Applied, Error> {
         let _lock = self.lock()?;
         let versions = self.root.join("versions");
@@ -172,22 +214,46 @@ impl Store {
         let target = self.directory(version);
         fs::rename(&place.0, &target).map_err(|error| Error::Io(target, error))?;
         sync(&versions)?;
-        self.activate(version)?;
+        let dns = match self.activate(version) {
+            Ok(dns) => dns,
+            Err(error) => {
+                // It was never active, so nobody can want it back.
+                let _ = fs::remove_dir_all(self.directory(version));
+                return Err(error);
+            }
+        };
         self.remove_old()?;
-        Ok(Applied { version, checked })
+        Ok(Applied { version, checked, dns })
     }
 
     /// Makes the version before the active one active again, without loading or compiling anything.
-    /// Returns its number.
-    pub fn rollback(&self) -> Result<u64, Error> {
+    pub fn rollback(&self) -> Result<RolledBack, Error> {
         let _lock = self.lock()?;
         let active = self.active()?.ok_or(Error::NoVersion)?;
         let mut earlier = self.versions()?.into_iter().rev().filter(|version| *version < active);
         // One that was damaged on the disk is of no use.
         let sound = |version: &u64| Policy::open(&self.directory(*version).join("policy")).is_ok();
         let version = earlier.find(sound).ok_or(Error::NoVersion)?;
-        self.activate(version)?;
-        Ok(version)
+        let dns = self.activate(version)?;
+        Ok(RolledBack { version, dns })
+    }
+
+    /// Makes the DNS process use the active version if it uses another one. This can happen if a
+    /// process or the power failed in the middle of a change. Returns whether it was necessary.
+    pub fn align(&self) -> Result<bool, Error> {
+        let _lock = self.lock()?;
+        let Some(active) = self.active()? else { return Ok(false) };
+        let link = self.link();
+        let state: crate::link::State = match link.ask(&crate::link::Request::State) {
+            Ok(state) => state,
+            Err(LinkError::NotRunning) => return Ok(false),
+            Err(error) => return Err(Error::Dns(error)),
+        };
+        if state.version == active {
+            return Ok(false);
+        }
+        link.activate(active).map_err(Error::Dns)?;
+        Ok(true)
     }
 
     /// The number of the active version.
@@ -260,7 +326,9 @@ impl Store {
         Ok(Checked { names: policy.names(), bytes, warnings })
     }
 
-    fn activate(&self, version: u64) -> Result<(), Error> {
+    /// Asks the DNS process first, so that a version which it refuses is never the active one.
+    fn activate(&self, version: u64) -> Result<Option<Activated>, Error> {
+        let dns = self.link().activate(version).map_err(Error::Dns)?;
         let next = self.root.join("current.new");
         let wrong = |error| Error::Io(next.clone(), error);
         // Left behind if the power failed at this point before.
@@ -270,7 +338,8 @@ impl Store {
         }
         std::os::unix::fs::symlink(format!("versions/{version:08}"), &next).map_err(wrong)?;
         fs::rename(&next, self.current()).map_err(wrong)?;
-        sync(&self.root)
+        sync(&self.root)?;
+        Ok(dns)
     }
 
     /// Removes the oldest versions, but never the active one, and what an interrupted change left.
@@ -308,6 +377,11 @@ pub(crate) fn lock(directory: &Path) -> Result<File, Error> {
         Err(TryLockError::WouldBlock) => Err(Error::Busy),
         Err(TryLockError::Error(error)) => Err(Error::Io(path, error)),
     }
+}
+
+fn read_version(directory: &Path) -> Result<(Config, PathBuf), Error> {
+    let config = Config::parse(&read_config(&directory.join("config.toml"))?).map_err(Error::Config)?;
+    Ok((config, directory.join("policy")))
 }
 
 /// Reads a configuration file, but no more than allowed.

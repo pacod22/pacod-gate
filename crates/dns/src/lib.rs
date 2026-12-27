@@ -8,8 +8,9 @@ mod limit;
 mod network;
 mod server;
 
+pub use judge::Step;
 pub use network::Network;
-pub use server::{Server, Settings};
+pub use server::{Explanation, Handle, Server, Settings};
 
 #[cfg(test)]
 #[global_allocator]

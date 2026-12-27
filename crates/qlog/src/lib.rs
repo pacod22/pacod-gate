@@ -5,7 +5,7 @@ mod format;
 mod log;
 mod top;
 
-pub use format::{Cause, Record, Status, read_file};
+pub use format::{Cause, Reader, Record, Status, read_file};
 pub use log::{Counters, Entry, Level, Log, Settings, files};
 pub use top::Top;
 

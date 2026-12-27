@@ -1,0 +1,376 @@
+//! The role `dns`: the server, and the socket through which `control` changes and questions it.
+
+use std::cell::RefCell;
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::net::UnixListener as StdListener;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pacod_gate_config::{Config, type_name};
+use pacod_gate_control::{
+    Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top, listen,
+};
+use pacod_gate_dns::{Handle, Network, Server, Settings, Step};
+use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
+use pacod_gate_qlog::{self as qlog, Level, Log, Status};
+use pacod_gate_wire::{Header, Name, Question, Records, qtype};
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::LocalSet;
+use tokio::time::timeout;
+
+use crate::Finished;
+
+/// Connections at the same time.
+const CONNECTIONS: usize = 16;
+/// How long the other side may take to send its message or to take the answer.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// A version of the configuration, ready for use.
+struct Prepared {
+    config: Config,
+    settings: Settings,
+    level: Level,
+}
+
+fn prepare(store: &Store, version: u64) -> Result<Prepared, Box<dyn std::error::Error>> {
+    let (config, policy) = store.version(version)?;
+    let found = config.settings()?;
+    let mut settings = Settings {
+        listen: config.server.listen.clone(),
+        upstream: found.upstream,
+        cache: config.server.cache_mb as usize * (1 << 20),
+        rate: config.server.rate,
+        version,
+        policy: Some(Arc::new(Policy::open(&policy)?)),
+        ..Settings::default()
+    };
+    if config.server.workers > 0 {
+        settings.workers = config.server.workers as usize;
+    }
+    if !found.clients.is_empty() {
+        let networks = found.clients.iter().map(|network| Network::new(network.address, network.prefix));
+        settings.clients = networks.collect::<Option<_>>().ok_or("a network has a wrong prefix")?;
+    }
+    Ok(Prepared { config, settings, level: found.log })
+}
+
+/// Runs until an error.
+pub fn run(store: Store) -> Finished {
+    let version = store.active()?.ok_or("there is no configuration yet; use: pacod-gate apply <file>")?;
+    let Prepared { config, mut settings, level } = prepare(&store, version)?;
+    // Before the server: a second process must not take part of the queries.
+    let socket = listen(&store.dns_socket())?;
+    let directory = store.log();
+    fs::create_dir_all(&directory)?;
+    let limit = u64::from(config.log.max_mb) << 20;
+    let log = Arc::new(Log::start(qlog::Settings { directory, level, days: config.log.days, limit })?);
+    settings.log = Some(log.clone());
+    let server = Server::start(&settings)?;
+    for address in server.addresses() {
+        eprintln!("pacod-gate dns: listening on {address}");
+    }
+    let role = Role {
+        store,
+        handle: server.handle(),
+        log,
+        started: Fixed::new(&config),
+        now: RefCell::new(Fixed::new(&config)),
+        groups: RefCell::new(groups(&config)),
+        paused: RefCell::default(),
+        start: Instant::now(),
+    };
+    let (sender, failed) = oneshot::channel();
+    std::thread::Builder::new().name("wait".into()).spawn(move || sender.send(server.wait()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    LocalSet::new().block_on(&runtime, async move {
+        tokio::select! {
+            result = failed => Ok(result.map_err(|_| "a thread has stopped")??),
+            result = serve(socket, Rc::new(role)) => result,
+        }
+    })
+}
+
+/// What cannot change while the server runs.
+#[derive(PartialEq, Eq)]
+struct Fixed {
+    listen: Vec<SocketAddr>,
+    workers: u32,
+    cache: u32,
+}
+
+impl Fixed {
+    fn new(config: &Config) -> Fixed {
+        let server = &config.server;
+        Fixed { listen: server.listen.clone(), workers: server.workers, cache: server.cache_mb }
+    }
+
+    /// The names of the settings that are different.
+    fn differences(&self, other: &Fixed) -> Vec<String> {
+        let same = [
+            ("server.listen", self.listen == other.listen),
+            ("server.workers", self.workers == other.workers),
+            ("server.cache_mb", self.cache == other.cache),
+        ];
+        same.iter().filter(|(_, same)| !same).map(|(name, _)| name.to_string()).collect()
+    }
+}
+
+fn groups(config: &Config) -> Vec<String> {
+    config.group_names().into_iter().map(String::from).collect()
+}
+
+struct Role {
+    store: Store,
+    handle: Handle,
+    log: Arc<Log>,
+    started: Fixed,
+    /// The same settings in the version in use.
+    now: RefCell<Fixed>,
+    /// The names of the groups in the version in use, by their numbers.
+    groups: RefCell<Vec<String>>,
+    /// By name, because a group can have another number in the next version.
+    paused: RefCell<Vec<(String, Instant)>>,
+    start: Instant,
+}
+
+async fn serve(socket: StdListener, role: Rc<Role>) -> Finished {
+    socket.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(socket)?;
+    let places = Arc::new(Semaphore::new(CONNECTIONS));
+    loop {
+        let place = places.clone().acquire_owned().await?;
+        let Ok((stream, _)) = listener.accept().await else {
+            // For example too many open files.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let role = role.clone();
+        tokio::task::spawn_local(async move {
+            let _place = place;
+            // Errors concern only the other side, and it notices them itself.
+            let _ = role.connection(stream).await;
+        });
+    }
+}
+
+/// The answer to any message, or what went wrong.
+fn reply(result: Result<impl Serialize, impl ToString>) -> Vec<u8> {
+    let result = result.map_err(|error| error.to_string());
+    serde_json::to_vec(&result).unwrap_or_default()
+}
+
+impl Role {
+    async fn connection(&self, mut stream: UnixStream) -> std::io::Result<()> {
+        let mut line = Vec::new();
+        let limited = (&mut stream).take(MAX_REQUEST as u64 + 1);
+        timeout(PATIENCE, BufReader::new(limited).read_until(b'\n', &mut line)).await??;
+        let answer = match Request::parse(&line) {
+            Ok(request) => self.answer(request).await,
+            Err(error) => reply(Err::<(), _>(error)),
+        };
+        timeout(PATIENCE, stream.write_all(&answer)).await?
+    }
+
+    async fn answer(&self, request: Request) -> Vec<u8> {
+        match request {
+            Request::Activate { version } => reply(self.activate(version)),
+            Request::Pause { group, minutes } => reply(self.pause(group, minutes)),
+            Request::State => reply(Ok::<_, String>(self.state())),
+            Request::Explain { name, qtype, client } => reply(self.explain(&name, qtype, client).await),
+            Request::Flush => {
+                let log = self.log.clone();
+                let flushed = tokio::task::spawn_blocking(move || log.flush(PATIENCE));
+                reply(flushed.await)
+            }
+            Request::Top { count } => {
+                let [names, blocked, clients] = self.log.top(count.min(200));
+                reply(Ok::<_, String>(Top { names, blocked, clients }))
+            }
+        }
+    }
+
+    /// Everything is read and checked before anything changes.
+    fn activate(&self, version: u64) -> Result<Activated, Box<dyn std::error::Error>> {
+        let Prepared { config, mut settings, level } = prepare(&self.store, version)?;
+        self.groups.replace(groups(&config));
+        settings.paused = self.paused_numbers();
+        self.handle.activate(&settings);
+        self.log.configure(level, config.log.days, u64::from(config.log.max_mb) << 20);
+        self.now.replace(Fixed::new(&config));
+        eprintln!("pacod-gate dns: uses version {version}");
+        Ok(Activated { restart: self.restart() })
+    }
+
+    fn restart(&self) -> Vec<String> {
+        self.started.differences(&self.now.borrow())
+    }
+
+    /// The groups that are paused now, by their numbers in the version in use.
+    fn paused_numbers(&self) -> Vec<(u8, Instant)> {
+        let groups = self.groups.borrow();
+        let mut paused = self.paused.borrow_mut();
+        paused.retain(|(_, until)| *until > Instant::now());
+        let number = |name: &String| groups.iter().position(|group| group == name)?.try_into().ok();
+        paused.iter().filter_map(|(name, until)| Some((number(name)?, *until))).collect()
+    }
+
+    fn pause(&self, group: Option<String>, minutes: u32) -> Result<Vec<String>, String> {
+        if minutes > MAX_PAUSE {
+            return Err(format!("a pause lasts at most {MAX_PAUSE} minutes"));
+        }
+        let names: Vec<String> = match group {
+            Some(group) if !self.groups.borrow().contains(&group) => {
+                return Err(format!("there is no group {group:?}"));
+            }
+            Some(group) => vec![group],
+            // What was closed on purpose is opened only by name. An end applies to all.
+            None => {
+                let policy = self.handle.policy();
+                let strict = |number: usize| policy.as_ref().is_none_or(|policy| policy.is_strict(number as u8));
+                let groups = self.groups.borrow();
+                let groups = groups.iter().enumerate().filter(|(number, _)| minutes == 0 || !strict(*number));
+                groups.map(|(_, name)| name.clone()).collect()
+            }
+        };
+        let mut paused = self.paused.borrow_mut();
+        paused.retain(|(name, _)| !names.contains(name));
+        if minutes > 0 {
+            let until = Instant::now() + Duration::from_secs(u64::from(minutes) * 60);
+            paused.extend(names.iter().map(|name| (name.clone(), until)));
+        }
+        drop(paused);
+        self.handle.pause(self.paused_numbers());
+        Ok(names)
+    }
+
+    fn state(&self) -> State {
+        let counters = self.log.counters();
+        let now = Instant::now();
+        let left = |until: &Instant| until.saturating_duration_since(now).as_secs();
+        let paused = self.paused.borrow();
+        let paused = paused.iter().filter(|(_, until)| *until > now);
+        State {
+            version: self.handle.version(),
+            names: self.handle.policy().map_or(0, |policy| policy.names()),
+            uptime: self.start.elapsed().as_secs(),
+            queries: Status::ALL.iter().map(|status| status.word().to_string()).zip(counters.status).collect(),
+            skipped: counters.skipped,
+            failing: counters.failing,
+            paused: paused.map(|(name, until)| (name.clone(), left(until))).collect(),
+            restart: self.restart(),
+        }
+    }
+
+    async fn explain(
+        &self,
+        name: &str,
+        qtype: u16,
+        client: std::net::IpAddr,
+    ) -> Result<Explained, Box<dyn std::error::Error>> {
+        let name = Name::from_text(name).map_err(|_| "this is not a name")?;
+        let found = self.handle.explain(&name, qtype, client).await?;
+        // The version that the server has really used, even if there is a new one by now.
+        let (config, _) = self.store.version(found.version)?;
+        let group =
+            config.group_names().get(usize::from(found.group)).map_or_else(String::new, |name| name.to_string());
+        let by = match found.by {
+            Recognised::Network => "network",
+            Recognised::Interface => "interface",
+            Recognised::Mac => "mac",
+            Recognised::Host => "host",
+            Recognised::Default => "default",
+        };
+        let header = Header::parse(&found.answer).ok();
+        Ok(Explained {
+            version: found.version,
+            name: name.to_string(),
+            qtype: type_name(qtype),
+            client: client.to_string(),
+            mac: found.mac.map(|mac| mac.map(|byte| format!("{byte:02x}")).join(":")),
+            permitted: found.permitted,
+            steps: found.steps.iter().map(|found| step(found, &config, &group)).collect(),
+            group,
+            recognised_by: by.into(),
+            paused: found.paused,
+            status: found.status.word().into(),
+            reason: Reason::new(found.cause, Some(&config)),
+            code: header.map(|header| header.rcode()),
+            answer: records(&found.answer),
+        })
+    }
+}
+
+fn cause(cause: Cause) -> qlog::Cause {
+    match cause {
+        Cause::Rule(number) => qlog::Cause::Rule(number),
+        Cause::List(number) => qlog::Cause::List(number),
+        Cause::Default => qlog::Cause::Default,
+    }
+}
+
+fn step(step: &Step, config: &Config, group: &str) -> ExplainedStep {
+    let zone = |zone: Option<u32>| zone.map_or(qlog::Cause::None, qlog::Cause::Zone);
+    let mut decided = None;
+    let (result, why) = match &step.route {
+        Route::Missing(number) => ("missing", zone(*number)),
+        Route::Local { zone: number, .. } => ("local", zone(*number)),
+        Route::Forward { zone, .. } => ("forwarded", qlog::Cause::Zone(*zone)),
+        Route::Redirect { number, .. } => ("redirected", qlog::Cause::Redirect(*number)),
+        Route::Decided(decision) => {
+            decided = Some(decision.cause);
+            (if decision.action == Action::Block { "blocked" } else { "allowed" }, cause(decision.cause))
+        }
+    };
+    let used = config.group.iter().find(|other| other.name == group).map(|group| &group.lists[..]).unwrap_or(&[]);
+    let mut also = Vec::new();
+    for (rule, what) in [(step.matches.allow, "allows"), (step.matches.block, "blocks")] {
+        if let Some(rule) = rule.filter(|rule| decided != Some(Cause::Rule(*rule))) {
+            also.push(format!("{} {what}", Reason::new(qlog::Cause::Rule(rule), Some(config))));
+        }
+    }
+    let mut entry = None;
+    for (number, name) in &step.matches.lists {
+        if decided == Some(Cause::List(*number)) {
+            entry = Some(name.to_string());
+        } else if let Some(list) = config.list.get(*number as usize) {
+            let what = if !used.contains(&list.name) {
+                "is not used by this group".to_string()
+            } else {
+                format!("{}s", list.action)
+            };
+            also.push(format!("list {} contains {name} and {what}", list.name));
+        }
+    }
+    ExplainedStep {
+        name: step.name.to_string(),
+        result: result.into(),
+        reason: Reason::new(why, Some(config)),
+        entry,
+        also,
+        overruled: step.overruled,
+    }
+}
+
+/// The records of an answer as text.
+fn records(message: &[u8]) -> Vec<String> {
+    let (Ok(header), Ok(question)) = (Header::parse(message), Question::parse(message)) else { return Vec::new() };
+    let records = Records::new(message, question.end, header.counts[1].into()).flatten();
+    let text = |record: pacod_gate_wire::Record| {
+        let data = &message[record.data.clone()];
+        let text = match (record.rtype, data.len()) {
+            (qtype::A, 4) => data.first_chunk::<4>().map(|data| Ipv4Addr::from(*data).to_string()),
+            (qtype::AAAA, 16) => data.first_chunk::<16>().map(|data| Ipv6Addr::from(*data).to_string()),
+            (qtype::CNAME | 2 | 12, _) => {
+                Name::parse(message, record.data.start).ok().map(|(name, _)| name.to_string())
+            }
+            _ => None,
+        };
+        format!("{} {}", type_name(record.rtype), text.unwrap_or_else(|| format!("({} bytes)", data.len())))
+    };
+    records.map(text).collect()
+}

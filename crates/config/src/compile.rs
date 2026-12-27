@@ -85,6 +85,8 @@ impl Config {
         let mut compiler = self.groups()?;
         self.rules(&mut compiler)?;
         self.local(&mut compiler)?;
+        // Last, so that the numbers of own redirections are those of the configuration.
+        self.safe_search(&mut compiler)?;
         Ok(compiler)
     }
 
@@ -172,33 +174,19 @@ impl Config {
             for client in &group.clients {
                 add_client(compiler, client, number).map_err(|what| wrong(&format!("client {client:?}: {what}")))?;
             }
-            let mask = mask([usize::from(number)]);
-            if group.safe_search {
-                compiler.add_safe_search(mask, SafeSearch::Search);
-            }
-            match group.youtube.as_deref() {
-                None => {}
-                Some("strict") => compiler.add_safe_search(mask, SafeSearch::YoutubeStrict),
-                Some("moderate") => compiler.add_safe_search(mask, SafeSearch::YoutubeModerate),
-                Some(_) => return Err(wrong("youtube must be strict or moderate")),
-            }
         }
         compiler.ok_or_else(|| Problem::new("group", "there is no group"))
     }
 
     /// The set of groups with these names; all without names.
     fn mask(&self, names: Option<&Vec<String>>) -> Result<Mask, String> {
-        let known: Vec<&str> = self.ordered().map(|group| group.name.as_str()).collect();
-        let implicit = !known.contains(&"default");
-        let count = known.len() + usize::from(implicit);
-        let Some(names) = names else { return Ok(mask(0..count)) };
+        let known = self.group_names();
+        let Some(names) = names else { return Ok(mask(0..known.len())) };
         if names.is_empty() {
             return Err("the list of groups is empty; leave it out for all groups".into());
         }
-        let number = |name: &String| match known.iter().position(|known| known == name) {
-            Some(index) => Ok(index + usize::from(implicit)),
-            None if name == "default" => Ok(0),
-            None => Err(format!("there is no group {name:?}")),
+        let number = |name: &String| {
+            known.iter().position(|known| known == name).ok_or_else(|| format!("there is no group {name:?}"))
         };
         Ok(mask(names.iter().map(number).collect::<Result<Vec<_>, _>>()?))
     }
@@ -240,6 +228,34 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    fn safe_search(&self, compiler: &mut Compiler) -> Result<(), Problem> {
+        for (number, group) in self.group_names().into_iter().enumerate() {
+            let Some(group) = self.group.iter().find(|other| other.name == group) else { continue };
+            let mask = mask([number]);
+            if group.safe_search {
+                compiler.add_safe_search(mask, SafeSearch::Search);
+            }
+            match group.youtube.as_deref() {
+                None => {}
+                Some("strict") => compiler.add_safe_search(mask, SafeSearch::YoutubeStrict),
+                Some("moderate") => compiler.add_safe_search(mask, SafeSearch::YoutubeModerate),
+                Some(_) => {
+                    return Err(Problem::new(format!("group {}", group.name), "youtube must be strict or moderate"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The names of all groups. A group has the same number here as in the policy.
+    pub fn group_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.ordered().map(|group| group.name.as_str()).collect();
+        if names.first() != Some(&"default") {
+            names.insert(0, "default");
+        }
+        names
     }
 
     fn local(&self, compiler: &mut Compiler) -> Result<(), Problem> {

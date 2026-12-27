@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{Fake, exchange, records, request, upstream};
-use pacod_gate_dns::{Server, Settings};
+use pacod_gate_dns::{Network, Server, Settings};
 use pacod_gate_policy::{
     Action, BlockAnswer, Compiler, Group, Policy, RecordData, Rule, SafeSearch, Target, Types, Zone,
 };
+use pacod_gate_qlog::{Cause, Level, Log, Status, files, read_file};
 use pacod_gate_wire::{Builder, HEADER, Header, Name, Query, qtype};
 
 const OPEN: Group = Group { allow: 0, block: 1, default: Action::Allow, answer: BlockAnswer::Null };
@@ -35,15 +36,18 @@ fn policy(group: Group, fill: impl FnOnce(&mut Compiler)) -> Arc<Policy> {
     Arc::new(policy)
 }
 
-fn start(upstream: &Fake, policy: Option<Arc<Policy>>) -> Server {
-    Server::start(&Settings {
+fn settings(upstream: &Fake, policy: Option<Arc<Policy>>) -> Settings {
+    Settings {
         listen: vec!["127.0.0.1:0".parse().expect("an address")],
         upstream: vec![upstream.address],
         rate: 0,
         policy,
         ..Settings::default()
-    })
-    .expect("the server starts")
+    }
+}
+
+fn start(upstream: &Fake, policy: Option<Arc<Policy>>) -> Server {
+    Server::start(&settings(upstream, policy)).expect("the server starts")
 }
 
 fn ask(server: &Server, text: &str, qtype: u16) -> Vec<u8> {
@@ -338,10 +342,10 @@ fn a_zone_that_also_exists_on_the_internet_shows_its_public_side() {
     assert_eq!(content(&ask(&server, "app.corp.example", 1)).1[0].1, "198.51.100.1");
     assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.1");
     // Other groups: the public answer in the cache is not theirs.
-    server.activate(make(0b01));
+    server.handle().activate(&settings(&public, Some(make(0b01))));
     assert_eq!(content(&ask(&server, "app.corp.example", 1)).1[0].1, "192.0.2.4");
     assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.2");
-    server.activate(make(0b10));
+    server.handle().activate(&settings(&public, Some(make(0b10))));
     assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.1");
 }
 
@@ -375,7 +379,6 @@ fn the_order_of_decisions() {
 /// Work package 3.3: the log says what happened and why.
 #[test]
 fn the_log_names_status_and_cause() {
-    use pacod_gate_qlog::{Cause, Level, Log, Status, files, read_file};
     let fake = addresses(1);
     let directory = std::env::temp_dir().join(format!("pacod-gate-dns-log-{}", std::process::id()));
     std::fs::create_dir(&directory).expect("a new directory");
@@ -442,4 +445,158 @@ fn the_log_names_status_and_cause() {
         ("failing.example", Status::Failed, 2, Cause::Default),
     ];
     assert_eq!(found, expected.map(|(name, status, rcode, cause)| (name.to_string(), status, rcode, cause)));
+}
+
+/// Work package 3.4: an explanation says what really happens, also during a pause.
+#[test]
+fn an_explanation_agrees_with_answer_and_log() {
+    let fake = addresses(1);
+    let directory = std::env::temp_dir().join(format!("pacod-gate-dns-explain-{}", std::process::id()));
+    std::fs::create_dir(&directory).expect("a new directory");
+    let log = pacod_gate_qlog::Settings { directory: directory.clone(), level: Level::Full, days: 1, limit: 1 << 20 };
+    let log = Arc::new(Log::start(log).expect("started"));
+    let filled = policy(Group { allow: 0b10, ..OPEN }, |compiler| {
+        compiler.add_group(OPEN).expect("room");
+        compiler.add_zone(zone("corp.example", 1));
+        compiler.add_zone(zone("hidden.example", 0b10));
+        compiler.add_zone(Zone { forward: Some(fake.address), ..zone("far.example", 1) });
+        record(compiler, "a.corp.example", "A", "192.0.2.1");
+        record(compiler, "alias.example", "CNAME", "listed.example");
+        compiler.add_redirect(&name("old.example"), true, ALL, Target::Name(name("new.example")));
+        compiler.add_redirect(&name("bad.example"), true, ALL, Target::Name(name("listed.example")));
+        let rule = |action| Rule { groups: ALL, action, answer: None };
+        compiler.add_rule(&name("ruled.example"), true, rule(Action::Block));
+        compiler.add_rule(&name("to-listed--example.mine"), false, rule(Action::Allow));
+        compiler.add_regex("^ads[0-9]", Types::all(), false, rule(Action::Block));
+        compiler.add(0, &name("listed.example"), true);
+        compiler.add(1, &name("good.listed.example"), true);
+    });
+    let mut settings = Settings { version: 3, workers: 1, log: Some(log.clone()), ..settings(&fake, Some(filled)) };
+    let server = Server::start(&settings).expect("the server starts");
+    let handle = server.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    let explain = |text: &str, qtype| {
+        runtime.block_on(handle.explain(&name(text), qtype, [127, 0, 0, 1].into())).expect("explained")
+    };
+    let names = [
+        "www.example",
+        "a.corp.example",
+        "x.corp.example",
+        "x.hidden.example",
+        "x.far.example",
+        "to-a--corp--example.far.example",
+        "to-a--corp--example.example",
+        "alias.example",
+        "old.example",
+        "bad.example",
+        "x.ruled.example",
+        "ads1.example",
+        "x.listed.example",
+        "x.good.listed.example",
+        "to-listed--example.example",
+        "to-listed--example.mine",
+        "nas",
+    ];
+    let mut expected = Vec::new();
+    for paused in [false, true] {
+        if paused {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            settings.paused = vec![(0, until)];
+            handle.activate(&settings);
+        }
+        for text in names {
+            for qtype in [1, 28, 65] {
+                // The first answer comes from outside, the second one and the explanation from the cache.
+                ask(&server, text, qtype);
+                let real = ask(&server, text, qtype);
+                let explained = explain(text, qtype);
+                assert_eq!(content(&explained.answer), content(&real), "{text} {qtype}");
+                assert_eq!(explained.steps[0].name, name(text));
+                assert_eq!((explained.version, explained.paused, explained.permitted), (3, paused, true));
+                expected.push((text.to_string(), qtype, explained.status, explained.cause, 3));
+            }
+        }
+    }
+    // What blocks a name behind a CNAME record, and what does not count.
+    settings.paused.clear();
+    handle.activate(&settings);
+    let step = |text| explain(text, 1).steps.pop().expect("a step");
+    let last = step("to-listed--example.example");
+    assert_eq!((last.name, last.overruled), (name("listed.example"), false));
+    assert_eq!(last.matches.lists, [(0, name("listed.example"))]);
+    assert!(step("to-listed--example.mine").overruled);
+    assert_eq!(step("x.good.listed.example").matches.lists.len(), 2, "also what is overruled");
+    let stranger = runtime.block_on(handle.explain(&name("www.example"), 1, [198, 51, 100, 9].into()));
+    assert!(!stranger.expect("explained").permitted);
+
+    drop((server, settings, log));
+    let mut found = Vec::new();
+    for (hour, path) in files(&directory).expect("readable") {
+        read_file(std::fs::File::open(path).expect("there"), hour, |record| {
+            let text = record.name.expect("a name").to_string();
+            found.push((text, record.qtype, record.status, record.cause, record.version));
+            true
+        })
+        .expect("sound");
+    }
+    std::fs::remove_dir_all(&directory).expect("removed");
+    let second: Vec<_> = found.into_iter().skip(1).step_by(2).collect();
+    assert_eq!(second, expected);
+}
+
+/// A pause ends by itself, concerns one group, and opens no zone.
+#[test]
+fn a_pause_lifts_only_blocking() {
+    use std::time::{Duration, Instant};
+    let fake = addresses(1);
+    let filled = policy(OPEN, |compiler| {
+        compiler.add_group(OPEN).expect("room");
+        compiler.add_zone(zone("hidden.example", 0b10));
+        compiler.add(0, &name("listed.example"), true);
+        compiler.add_redirect(&name("old.example"), true, ALL, Target::Address(Some([192, 0, 2, 7].into()), None));
+    });
+    let server = start(&fake, Some(filled));
+    let get = |text| content(&ask(&server, text, 1));
+    let blocked = (0, vec![(1, "0.0.0.0".to_string())]);
+    let far = Instant::now() + Duration::from_secs(600);
+    assert_eq!(get("listed.example"), blocked);
+    server.handle().pause(vec![(1, far)]);
+    assert_eq!(get("listed.example"), blocked, "another group");
+    server.handle().pause(vec![(0, far)]);
+    for text in ["listed.example", "to-listed--example.example"] {
+        assert_eq!(get(text).1.last().expect("an answer").1, "198.51.100.1", "{text}");
+    }
+    assert_eq!(get("x.hidden.example"), (3, vec![]));
+    assert_eq!(get("nas"), (3, vec![]));
+    assert_eq!(get("old.example").1[0].1, "192.0.2.7");
+    server.handle().pause(vec![(0, Instant::now() + Duration::from_millis(100))]);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(get("listed.example"), blocked, "over");
+}
+
+#[test]
+fn servers_networks_and_limit_change_without_a_restart() {
+    let (one, two) = (addresses(1), addresses(2));
+    let server = start(&one, None);
+    let handle = server.handle();
+    let get = || content(&ask(&server, "www.example", 1)).1[0].1.clone();
+    assert_eq!(get(), "198.51.100.1");
+    handle.activate(&settings(&one, None));
+    assert_eq!((get().as_str(), one.udp.load(Ordering::SeqCst)), ("198.51.100.1", 1), "the cache stays");
+    handle.activate(&settings(&two, None));
+    assert_eq!(get(), "198.51.100.2", "the cache was filled by the other server");
+
+    let silent = |server: &Server| {
+        let socket = common::client(server);
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(300))).expect("set");
+        socket.send(&request("www.example", 1, None)).expect("sent");
+        socket.recv(&mut [0; 600]).is_err()
+    };
+    assert!(!silent(&server));
+    let only = Network::new([192, 0, 2, 0].into(), 24).expect("valid");
+    handle.activate(&Settings { clients: vec![only], ..settings(&two, None) });
+    assert!(silent(&server), "this client may not ask any more");
+    handle.activate(&Settings { rate: 1, workers: 1, ..settings(&two, None) });
+    let answered = (0..12).filter(|_| !silent(&server)).count();
+    assert!((1..12).contains(&answered), "{answered}");
 }

@@ -110,32 +110,39 @@ pub(crate) fn mac(text: &str) -> Option<[u8; 6]> {
     parts.next().is_none().then_some(mac)
 }
 
+const TYPES: [(&str, u16); 21] = [
+    ("A", 1),
+    ("NS", 2),
+    ("CNAME", 5),
+    ("SOA", 6),
+    ("PTR", 12),
+    ("MX", 15),
+    ("TXT", 16),
+    ("AAAA", 28),
+    ("SRV", 33),
+    ("NAPTR", 35),
+    ("DNAME", 39),
+    ("DS", 43),
+    ("SSHFP", 44),
+    ("RRSIG", 46),
+    ("NSEC", 47),
+    ("DNSKEY", 48),
+    ("TLSA", 52),
+    ("SVCB", 64),
+    ("HTTPS", 65),
+    ("ANY", 255),
+    ("CAA", 257),
+];
+
+/// The name of a query type, or for example `TYPE65`.
+pub fn type_name(number: u16) -> String {
+    let known = TYPES.iter().find(|(_, known)| *known == number);
+    known.map_or_else(|| format!("TYPE{number}"), |(name, _)| name.to_string())
+}
+
 /// A query type by its name or as `TYPE65`.
-pub(crate) fn query_type(text: &str) -> Option<u16> {
-    const NAMES: [(&str, u16); 21] = [
-        ("A", 1),
-        ("NS", 2),
-        ("CNAME", 5),
-        ("SOA", 6),
-        ("PTR", 12),
-        ("MX", 15),
-        ("TXT", 16),
-        ("AAAA", 28),
-        ("SRV", 33),
-        ("NAPTR", 35),
-        ("DNAME", 39),
-        ("DS", 43),
-        ("SSHFP", 44),
-        ("RRSIG", 46),
-        ("NSEC", 47),
-        ("DNSKEY", 48),
-        ("TLSA", 52),
-        ("SVCB", 64),
-        ("HTTPS", 65),
-        ("ANY", 255),
-        ("CAA", 257),
-    ];
-    NAMES.iter().find(|(name, _)| *name == text).map(|(_, number)| *number).or_else(|| {
+pub fn query_type(text: &str) -> Option<u16> {
+    TYPES.iter().find(|(name, _)| *name == text).map(|(_, number)| *number).or_else(|| {
         let digits = text.strip_prefix("TYPE").filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))?;
         digits.parse().ok()
     })

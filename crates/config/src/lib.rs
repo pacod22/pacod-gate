@@ -13,7 +13,7 @@ pub use compile::Settings;
 pub use protect::Protected;
 pub use schedule::Schedule;
 pub use schema::{Config, Group, List, Log, Record, Redirect, Rule, Server, Updates, Upstream, Zone};
-pub use text::Network;
+pub use text::{Network, query_type, type_name};
 
 use std::fmt;
 
@@ -21,7 +21,7 @@ use std::fmt;
 pub const MAX_CONFIG: usize = 4 << 20;
 
 /// Why a configuration is not used. Never quotes the file, which could contain a secret by mistake.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
 pub struct Problem {
     /// The place: a line of the file, or an entry such as `rule 3`.
     pub place: String,

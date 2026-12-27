@@ -13,7 +13,7 @@ mod zone;
 
 pub use address::is_public;
 pub use compile::{CompileError, Compiler};
-pub use file::{Error, Lists, LocalRecord, Policy};
+pub use file::{Error, Lists, LocalRecord, Matches, Policy, Recognised};
 pub use model::{Action, BlockAnswer, Cause, Client, Decision, Group, Rule, Types};
 pub use record::RecordData;
 pub use safesearch::SafeSearch;

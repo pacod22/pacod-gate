@@ -17,8 +17,12 @@ pacod-gate-control.workspace = true
 pacod-gate-dns.workspace = true
 pacod-gate-policy.workspace = true
 pacod-gate-qlog.workspace = true
+pacod-gate-sys.workspace = true
+pacod-gate-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-pacod-gate-wire.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

@@ -9,7 +9,7 @@ use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pacod_gate_policy::{Action, Cause, Policy, Route, Target};
+use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route, Target};
 use pacod_gate_qlog::{self as qlog, Log, Status};
 use pacod_gate_resolver::forward::Forwarder;
 use pacod_gate_resolver::upstream::{Ask, Reply, Upstream};
@@ -24,7 +24,7 @@ use tokio::time::timeout;
 
 use crate::answer::{self, Transport};
 use crate::clients::{Clients, Identity};
-use crate::judge::{Finding, Judge};
+use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
 use crate::network::Network;
 
@@ -61,8 +61,12 @@ pub struct Settings {
     pub rate: u32,
     /// Number of threads.
     pub workers: usize,
+    /// The version of the configuration that all this comes from.
+    pub version: u64,
     /// What is blocked. Without a policy, nothing is.
     pub policy: Option<Arc<Policy>>,
+    /// Groups for which nothing is blocked until this moment.
+    pub paused: Vec<(u8, Instant)>,
     /// Where queries are noted.
     pub log: Option<Arc<Log>>,
 }
@@ -77,9 +81,42 @@ impl Default for Settings {
             cache: 4 << 20,
             rate: 1000,
             workers: cores.min(2),
+            version: 0,
             policy: None,
+            paused: Vec::new(),
             log: None,
         }
+    }
+}
+
+/// What can change while the server runs. It is replaced as a whole, so that no query is answered
+/// with parts of two configurations.
+#[derive(Clone)]
+struct Active {
+    version: u64,
+    policy: Option<Arc<Policy>>,
+    clients: Vec<Network>,
+    rate: u32,
+    paused: Vec<(u8, Instant)>,
+}
+
+impl Active {
+    fn new(settings: &Settings) -> Arc<Active> {
+        Arc::new(Active {
+            version: settings.version,
+            policy: settings.policy.clone(),
+            clients: settings.clients.clone(),
+            rate: settings.rate,
+            paused: settings.paused.clone(),
+        })
+    }
+
+    fn is_client(&self, address: IpAddr) -> bool {
+        self.clients.iter().any(|network| network.contains(address))
+    }
+
+    fn is_paused(&self, group: u8) -> bool {
+        self.paused.iter().any(|(paused, until)| *paused == group && Instant::now() < *until)
     }
 }
 
@@ -87,18 +124,122 @@ impl Default for Settings {
 pub struct Server {
     addresses: Vec<SocketAddr>,
     stop: Option<watch::Sender<()>>,
-    policy: watch::Sender<Option<Arc<Policy>>>,
+    handle: Handle,
     threads: Vec<JoinHandle<io::Result<()>>>,
+}
+
+/// Changes and questions a running server, from any thread.
+#[derive(Clone)]
+pub struct Handle {
+    active: watch::Sender<Arc<Active>>,
+    forwarder: Arc<Forwarder>,
+}
+
+/// How the server comes to its answer for one client.
+#[derive(Clone, Debug)]
+pub struct Explanation {
+    /// The version of the configuration.
+    pub version: u64,
+    /// The client may ask. Otherwise there is nothing else to say.
+    pub permitted: bool,
+    /// Its MAC address, if the system knows it.
+    pub mac: Option<[u8; 6]>,
+    /// Its group.
+    pub group: u8,
+    /// How it was recognised.
+    pub by: Recognised,
+    /// Nothing is blocked for this group at the moment.
+    pub paused: bool,
+    /// All names that were judged, in this order.
+    pub steps: Vec<Step>,
+    /// What the log would say.
+    pub status: Status,
+    /// The cause that the log would name.
+    pub cause: qlog::Cause,
+    /// The answer. Empty if there is none.
+    pub answer: Vec<u8>,
+}
+
+impl Handle {
+    /// Uses other settings from the next query on. Queries in progress are not disturbed. Addresses
+    /// to listen on, memory and threads stay as they are, and the log too.
+    pub fn activate(&self, settings: &Settings) {
+        self.forwarder.replace(&settings.upstream);
+        self.active.send_replace(Active::new(settings));
+    }
+
+    /// Stops blocking for these groups until the given moments, and for no others.
+    pub fn pause(&self, paused: Vec<(u8, Instant)>) {
+        self.active.send_modify(|active| *active = Arc::new(Active { paused, ..Active::clone(active) }));
+    }
+
+    /// The version in use.
+    pub fn version(&self) -> u64 {
+        self.active.borrow().version
+    }
+
+    /// The policy in use.
+    pub fn policy(&self) -> Option<Arc<Policy>> {
+        self.active.borrow().policy.clone()
+    }
+
+    /// Answers a question exactly like one from this client, but notes every step instead of logging
+    /// it. Must run inside `tokio`, with one thread.
+    pub async fn explain(&self, name: &Name, qtype: u16, client: IpAddr) -> io::Result<Explanation> {
+        let explained = Explained::default();
+        let worker = Worker::new(self.forwarder.clone(), self.active.subscribe(), Neighbours::open()?, None);
+        let worker = Worker { explained: Some(explained), ..worker };
+        let interface = worker.known.borrow_mut().lookup().interface(client).unwrap_or(0);
+        let from = worker.identify(client, interface);
+        let active = worker.active();
+        let recognised = active.policy.as_ref().map(|policy| policy.recognise(&from.client()));
+        let (group, by) = recognised.unwrap_or((pacod_gate_policy::DEFAULT_GROUP, Recognised::Default));
+        let mut explanation = Explanation {
+            version: active.version,
+            permitted: active.is_client(client),
+            mac: from.client().mac,
+            group,
+            by,
+            paused: active.is_paused(group),
+            steps: Vec::new(),
+            status: Status::Failed,
+            cause: qlog::Cause::None,
+            answer: Vec::new(),
+        };
+        if !explanation.permitted {
+            return Ok(explanation);
+        }
+        let mut request = [0; 512];
+        let question = [name.as_bytes(), &qtype.to_be_bytes(), &[0, 1]].concat();
+        let wrong = |error: Error| io::Error::other(format!("{error:?}"));
+        let mut builder = Builder::new(&mut request, 0, 0x0100, &question).map_err(wrong)?;
+        builder.record(3, &Name::ROOT, qtype::OPT, 1232, 0, |_| Ok(())).map_err(wrong)?;
+        let length = builder.finish();
+        let mut out = vec![0; MAX_MESSAGE];
+        let length = match worker.handle(&request[..length], &from, Transport::Tcp, &mut out) {
+            Next::Reply(length) => Some(length),
+            Next::Ignore => None,
+            Next::Ask(ask) => worker.ask(&request[..length], &from, *ask, Transport::Tcp, &mut out).await,
+        };
+        out.truncate(length.unwrap_or(0));
+        explanation.answer = out;
+        if let Some(explained) = worker.explained {
+            explanation.steps = explained.steps.into_inner();
+            let note = explained.note.get();
+            (explanation.status, explanation.cause) = (note.status, note.cause);
+        }
+        Ok(explanation)
+    }
 }
 
 impl Server {
     /// Opens all sockets and starts the threads.
     pub fn start(settings: &Settings) -> io::Result<Server> {
         let forwarder = Arc::new(Forwarder::new(settings.cache, Upstream::new(settings.upstream.iter().copied())));
-        let clients: Arc<[Network]> = settings.clients.clone().into();
         let (stop, stopped) = watch::channel(());
-        let (policy, _) = watch::channel(settings.policy.clone());
-        let mut server = Server { addresses: Vec::new(), stop: Some(stop), policy, threads: Vec::new() };
+        let (active, _) = watch::channel(Active::new(settings));
+        let handle = Handle { active, forwarder };
+        let mut server = Server { addresses: Vec::new(), stop: Some(stop), handle, threads: Vec::new() };
         // With port 0, the first worker finds a free port and the others use the same.
         for &address in &settings.listen {
             server.addresses.push(socket::bind(address)?.local_addr()?);
@@ -107,10 +248,9 @@ impl Server {
             let sockets =
                 server.addresses.iter().map(|&address| Ok((socket::bind(address)?, socket::listen(address)?)));
             let sockets = sockets.collect::<io::Result<Vec<_>>>()?;
-            let (forwarder, clients, stopped) = (forwarder.clone(), clients.clone(), stopped.clone());
-            let (rate, policy) = (settings.rate, server.policy.subscribe());
-            let (neighbours, log) = (Neighbours::open()?, settings.log.clone());
-            let run = move || work(sockets, Worker::new(forwarder, clients, rate, policy, neighbours, log), stopped);
+            let (forwarder, active) = (server.handle.forwarder.clone(), server.handle.active.subscribe());
+            let (neighbours, log, stopped) = (Neighbours::open()?, settings.log.clone(), stopped.clone());
+            let run = move || work(sockets, Worker::new(forwarder, active, neighbours, log), stopped);
             server.threads.push(thread::Builder::new().name(format!("dns-{number}")).spawn(run)?);
         }
         Ok(server)
@@ -121,9 +261,9 @@ impl Server {
         &self.addresses
     }
 
-    /// Uses another policy from the next query on. Queries in progress are not disturbed.
-    pub fn activate(&self, policy: Arc<Policy>) {
-        self.policy.send_replace(Some(policy));
+    /// For changes and questions while the server runs.
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
     }
 
     /// Waits until a thread ends, which happens only after an error.
@@ -170,8 +310,8 @@ fn work(sockets: Sockets, worker: Worker, mut stopped: watch::Receiver<()>) -> i
 
 struct Worker {
     forwarder: Arc<Forwarder>,
-    clients: Arc<[Network]>,
-    policy: RefCell<watch::Receiver<Option<Arc<Policy>>>>,
+    changes: RefCell<watch::Receiver<Arc<Active>>>,
+    active: RefCell<Arc<Active>>,
     limit: RefCell<RateLimit>,
     known: RefCell<Clients<Neighbours>>,
     /// Room for a stored answer before it is adapted to the client.
@@ -183,7 +323,15 @@ struct Worker {
     waiting: Counter,
     connections: Counter,
     log: Option<Arc<Log>>,
+    /// Only in the worker that explains an answer.
+    explained: Option<Explained>,
     start: Instant,
+}
+
+#[derive(Default)]
+struct Explained {
+    steps: RefCell<Vec<Step>>,
+    note: Cell<Note>,
 }
 
 /// What the log says about a query.
@@ -191,12 +339,21 @@ struct Worker {
 struct Note {
     status: Status,
     cause: qlog::Cause,
+    version: u64,
+}
+
+impl Default for Note {
+    fn default() -> Note {
+        Note::failed(0)
+    }
 }
 
 impl Note {
-    const FAILED: Note = Note { status: Status::Failed, cause: qlog::Cause::None };
+    fn failed(version: u64) -> Note {
+        Note { status: Status::Failed, cause: qlog::Cause::None, version }
+    }
 
-    fn new(route: &Route) -> Note {
+    fn new(route: &Route, version: u64) -> Note {
         let zone = |zone: Option<u32>| zone.map_or(qlog::Cause::None, qlog::Cause::Zone);
         let (status, cause) = match route {
             Route::Missing(number) | Route::Local { zone: number, .. } => (Status::Local, zone(*number)),
@@ -207,7 +364,7 @@ impl Note {
                 (status, Note::cause(decision.cause))
             }
         };
-        Note { status, cause }
+        Note { status, cause, version }
     }
 
     fn cause(cause: Cause) -> qlog::Cause {
@@ -229,17 +386,16 @@ enum Next {
 impl Worker {
     fn new(
         forwarder: Arc<Forwarder>,
-        clients: Arc<[Network]>,
-        rate: u32,
-        policy: watch::Receiver<Option<Arc<Policy>>>,
+        mut changes: watch::Receiver<Arc<Active>>,
         neighbours: Neighbours,
         log: Option<Arc<Log>>,
     ) -> Worker {
+        let active = changes.borrow_and_update().clone();
         Worker {
             forwarder,
-            clients,
-            policy: RefCell::new(policy),
-            limit: RefCell::new(RateLimit::new(rate)),
+            limit: RefCell::new(RateLimit::new(active.rate)),
+            changes: RefCell::new(changes),
+            active: RefCell::new(active),
             known: RefCell::new(Clients::new(neighbours)),
             stored: RefCell::new(Box::new([0; STORED])),
             joined: RefCell::new(vec![0; MAX_MESSAGE]),
@@ -247,6 +403,7 @@ impl Worker {
             waiting: Counter::new(WAITING, WAITING_PER_CLIENT),
             connections: Counter::new(CONNECTIONS, CONNECTIONS_PER_CLIENT),
             log,
+            explained: None,
             start: Instant::now(),
         }
     }
@@ -267,9 +424,10 @@ impl Worker {
                     continue;
                 }
             }
+            let active = self.active();
             for (request, peer) in requests.messages() {
                 // Before anything else: strangers cause no kernel request and no place in a table.
-                if !self.is_client(peer.remote.ip()) {
+                if !active.is_client(peer.remote.ip()) {
                     continue;
                 }
                 let from = self.identify(peer.remote.ip(), peer.interface);
@@ -311,7 +469,7 @@ impl Worker {
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     let address = peer.ip();
-                    if !self.is_client(address) {
+                    if !self.active().is_client(address) {
                         continue;
                     }
                     // The system does not say through which interface a connection came. The way back
@@ -380,7 +538,7 @@ impl Worker {
             (1, _) => {}
             _ => return reply(answer::empty(request, &query, rcode::REFUSED, out)),
         }
-        let mut note = Note::FAILED;
+        let mut note = Note::default();
         let next = self.resolve(request, &query, from, transport, &[], &mut note, out);
         if !matches!(next, Next::Ask(_)) {
             self.log(&query, from, &note, &next, None, out);
@@ -390,6 +548,9 @@ impl Worker {
 
     /// Notes an answered query. Queries that are no proper questions, or too many, are not noted.
     fn log(&self, query: &Query, from: &Identity, note: &Note, next: &Next, start: Option<Instant>, out: &[u8]) {
+        if let Some(explained) = &self.explained {
+            explained.note.set(*note);
+        }
         let Some(log) = &self.log else { return };
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64);
         log.add(&qlog::Entry {
@@ -400,6 +561,7 @@ impl Worker {
             status: note.status,
             rcode: if matches!(next, Next::Reply(_)) { out[3] & 15 } else { rcode::NOERROR },
             cause: note.cause,
+            version: note.version,
             micros: start.map_or(0, |start| start.elapsed().as_micros() as u32),
         });
     }
@@ -420,7 +582,11 @@ impl Worker {
     ) -> Next {
         let reply = |length: Option<usize>| length.map_or(Next::Ignore, Next::Reply);
         let failed = |out: &mut [u8]| reply(answer::empty(request, query, rcode::SERVFAIL, out));
-        let judge = self.judge(from);
+        let (judge, version) = self.judge(from);
+        if let Some(steps) = judge.steps {
+            // Only the last attempt leads to the answer.
+            steps.borrow_mut().clear();
+        }
         let qtype = query.question.qtype;
         let mut name = query.question.name;
         let (mut stored, mut joined) = (self.stored.borrow_mut(), self.joined.borrow_mut());
@@ -428,19 +594,19 @@ impl Worker {
         let Ok(mut builder) = Builder::new(&mut joined[..], query.header.id, 0x8000, question) else {
             return failed(out);
         };
-        *note = Note::FAILED;
+        *note = Note::failed(version);
         let mut code = rcode::NOERROR;
         let mut redirected = false;
         for step in 0.. {
             // A circle, or a chain that no client would follow.
             if step == MAX_CHAIN {
-                *note = Note::FAILED;
+                *note = Note::failed(version);
                 return failed(out);
             }
             let route = judge.route(&name, qtype, !redirected);
             // The first step says why; a later one only if it blocks.
             if step == 0 {
-                *note = Note::new(&route);
+                *note = Note::new(&route, version);
             }
             let source = match &route {
                 Route::Missing(_) => {
@@ -450,7 +616,7 @@ impl Worker {
                 Route::Decided(decision) if decision.action == Action::Block => {
                     // A strict group allows a name, not the one it leads to.
                     if step == 0 || decision.cause != Cause::Default {
-                        *note = Note::new(&route);
+                        *note = Note::new(&route, version);
                         return reply(answer::blocked(request, query, decision.answer, out));
                     }
                     Some(0)
@@ -524,7 +690,7 @@ impl Worker {
                     break;
                 }
                 Finding::Blocked(blocked) => {
-                    *note = Note { status: Status::Blocked, cause: Note::cause(blocked.cause) };
+                    *note = Note { status: Status::Blocked, cause: Note::cause(blocked.cause), version };
                     return reply(answer::blocked(request, query, blocked.answer, out));
                 }
                 Finding::Missing(target) => {
@@ -580,7 +746,7 @@ impl Worker {
     ) -> Option<usize> {
         let start = Instant::now();
         let query = Query::parse(request).ok()?;
-        let mut note = Note::FAILED;
+        let mut note = Note::default();
         let mut given = Vec::new();
         let mut ask = first;
         while given.len() < ASKED {
@@ -595,7 +761,7 @@ impl Worker {
             return if let Next::Reply(length) = next { Some(length) } else { None };
         }
         let length = answer::empty(request, &query, rcode::SERVFAIL, out)?;
-        self.log(&query, from, &Note::FAILED, &Next::Reply(length), Some(start), out);
+        self.log(&query, from, &Note::failed(note.version), &Next::Reply(length), Some(start), out);
         Some(length)
     }
 
@@ -608,15 +774,24 @@ impl Worker {
         self.known.borrow_mut().identify(address, interface, self.now())
     }
 
-    fn judge(&self, from: &Identity) -> Judge {
-        // Copies a pointer; the lock behind it is held only for that moment.
-        let policy = self.policy.borrow().borrow().clone();
+    /// The policy for a client, and its version.
+    fn judge(&self, from: &Identity) -> (Judge<'_>, u64) {
+        let active = self.active();
+        let policy = active.policy.clone();
         let group = policy.as_ref().map_or(0, |policy| policy.group(&from.client()));
-        Judge { policy, group }
+        let steps = self.explained.as_ref().map(|explained| &explained.steps);
+        (Judge { policy, group, paused: active.is_paused(group), steps }, active.version)
     }
 
-    fn is_client(&self, address: IpAddr) -> bool {
-        self.clients.iter().any(|network| network.contains(address))
+    /// The settings in use. Without a change this is only a comparison of numbers.
+    fn active(&self) -> Arc<Active> {
+        let mut changes = self.changes.borrow_mut();
+        if changes.has_changed().unwrap_or(false) {
+            let active = changes.borrow_and_update().clone();
+            self.limit.borrow_mut().set(active.rate);
+            self.active.replace(active);
+        }
+        self.active.borrow().clone()
     }
 }
 
@@ -741,14 +916,9 @@ mod tests {
         let directory = std::env::temp_dir().join("pacod-gate-log-that-does-not-exist");
         let log = Log::start(qlog::Settings { directory, level: qlog::Level::Full, days: 1, limit: 1 << 20 });
         let log = log.expect("started");
-        let worker = Worker::new(
-            forwarder,
-            Network::private().into(),
-            0,
-            watch::channel(Some(policy())).1,
-            Neighbours::open().expect("a connection"),
-            Some(Arc::new(log)),
-        );
+        let settings = Settings { rate: 0, policy: Some(policy()), ..Settings::default() };
+        let (changes, receiver) = watch::channel(Active::new(&settings));
+        let worker = Worker::new(forwarder, receiver, Neighbours::open().expect("a connection"), Some(Arc::new(log)));
         let request = query("www.example.com");
         let blocked = ["www.bad.example", "ad7.example", "a.old.example", "alias.example", "x.home.arpa"].map(query);
         let mut out = [0; SEND];
@@ -769,6 +939,16 @@ mod tests {
                     let next = worker.handle(blocked, from, Transport::Udp, &mut out);
                     assert!(matches!(next, Next::Reply(_)));
                 }
+            }
+        });
+        assert_eq!(count, 0);
+        // During a pause of another group, the time is compared for each query.
+        let until = Instant::now() + Duration::from_secs(600);
+        changes.send_replace(Active::new(&Settings { paused: vec![(1, until)], ..settings }));
+        worker.active();
+        let count = allocations(|| {
+            for request in blocked.iter().chain([&request]) {
+                assert!(matches!(worker.handle(request, from, Transport::Udp, &mut out), Next::Reply(_)));
             }
         });
         assert_eq!(count, 0);

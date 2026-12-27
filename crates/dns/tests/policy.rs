@@ -33,14 +33,17 @@ fn policy(fill: impl FnOnce(&mut Compiler), group: Group) -> Arc<Policy> {
 }
 
 fn start(upstream: &common::Fake, policy: Arc<Policy>) -> Server {
-    Server::start(&Settings {
+    Server::start(&settings(upstream, policy)).expect("the server starts")
+}
+
+fn settings(upstream: &common::Fake, policy: Arc<Policy>) -> Settings {
+    Settings {
         listen: vec!["127.0.0.1:0".parse().expect("an address")],
         upstream: vec![upstream.address],
         rate: 0,
         policy: Some(policy),
         ..Settings::default()
-    })
-    .expect("the server starts")
+    }
 }
 
 fn addresses() -> common::Fake {
@@ -187,14 +190,14 @@ fn a_hundred_reloads_under_load_lose_no_query() {
             })
             .collect();
         for number in 0..100 {
-            server.activate(policies[(number + 1) % 2].clone());
+            server.handle().activate(&settings(&fake, policies[(number + 1) % 2].clone()));
             std::thread::sleep(Duration::from_millis(5));
         }
         done.store(true, Ordering::SeqCst);
         let total: u32 = clients.into_iter().map(|client| client.join().expect("no error")).sum();
         assert!(total >= 4000, "{total} queries");
     });
-    server.activate(policies[1].clone());
+    server.handle().activate(&settings(&fake, policies[1].clone()));
     assert_eq!(content(&ask(&server, "bad.example", qtype::A, false)).0, 3, "the last policy is in use");
 }
 

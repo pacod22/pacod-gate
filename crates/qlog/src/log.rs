@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,7 +20,7 @@ const BUFFER: usize = 512 << 10;
 const FLUSH: Duration = Duration::from_secs(5);
 const HOUR: i64 = 3_600_000;
 /// Bytes of a query in the buffer without its name.
-const FIXED: usize = 38;
+const FIXED: usize = 46;
 /// Different names and clients that one file can hold. They need memory while it is written.
 const MAX_NAMES: usize = 100_000;
 const MAX_CLIENTS: usize = 10_000;
@@ -99,6 +99,8 @@ pub struct Entry<'a> {
     pub rcode: u8,
     /// Why.
     pub cause: Cause,
+    /// The version of the configuration that `cause` refers to.
+    pub version: u64,
     /// How long it took, in microseconds.
     pub micros: u32,
 }
@@ -116,8 +118,12 @@ pub struct Counters {
 
 struct Shared {
     level: AtomicU8,
+    days: AtomicU32,
+    limit: AtomicU64,
     buffer: Mutex<Buffer>,
     wake: Condvar,
+    /// Somebody waits until everything so far is in the file.
+    written: Condvar,
     status: [AtomicU64; 6],
     skipped: AtomicU64,
     failing: AtomicBool,
@@ -129,6 +135,10 @@ struct Buffer {
     /// Queries that found no room since the last time it was emptied.
     skipped: u64,
     stop: bool,
+    flush: bool,
+    /// How often the buffer was emptied, and how often its content has been dealt with completely.
+    taken: u64,
+    done: u64,
 }
 
 /// Collects queries and writes them with a thread of its own.
@@ -142,15 +152,25 @@ impl Log {
     pub fn start(settings: Settings) -> io::Result<Log> {
         let shared = Arc::new(Shared {
             level: AtomicU8::new(settings.level as u8),
-            buffer: Mutex::new(Buffer { bytes: Vec::with_capacity(BUFFER), skipped: 0, stop: false }),
+            days: AtomicU32::new(settings.days),
+            limit: AtomicU64::new(settings.limit),
+            buffer: Mutex::new(Buffer {
+                bytes: Vec::with_capacity(BUFFER),
+                skipped: 0,
+                stop: false,
+                flush: false,
+                taken: 0,
+                done: 0,
+            }),
             wake: Condvar::new(),
+            written: Condvar::new(),
             status: Default::default(),
             skipped: AtomicU64::new(0),
             failing: AtomicBool::new(false),
             tops: Mutex::new([Top::new(TOP), Top::new(TOP), Top::new(TOP)]),
         });
         let writer = shared.clone();
-        let thread = thread::Builder::new().name("log".into()).spawn(move || write(&writer, settings))?;
+        let thread = thread::Builder::new().name("log".into()).spawn(move || write(&writer, settings.directory))?;
         Ok(Log { shared, thread: Some(thread) })
     }
 
@@ -183,6 +203,7 @@ impl Log {
         fixed[32..36].copy_from_slice(&entry.micros.to_le_bytes());
         // A name has at most 255 bytes. The last byte is spare.
         fixed[36] = name.len() as u8;
+        fixed[38..].copy_from_slice(&entry.version.to_le_bytes());
         let mut buffer = lock(&self.shared.buffer);
         if buffer.bytes.len() + FIXED + name.len() > BUFFER {
             buffer.skipped += 1;
@@ -196,9 +217,23 @@ impl Log {
         }
     }
 
-    /// Changes how much is stored, from the next query on.
-    pub fn set_level(&self, level: Level) {
+    /// Changes how much is stored, from the next query on, and how long and how much is kept, from
+    /// the next file on.
+    pub fn configure(&self, level: Level, days: u32, limit: u64) {
         self.shared.level.store(level as u8, Ordering::Relaxed);
+        self.shared.days.store(days, Ordering::Relaxed);
+        self.shared.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Waits until everything noted so far is in the file, but at most `longest`.
+    pub fn flush(&self, longest: Duration) {
+        let mut buffer = lock(&self.shared.buffer);
+        buffer.flush = true;
+        // What the thread is writing now was taken before.
+        let wanted = buffer.taken + 1;
+        self.shared.wake.notify_one();
+        let wait = self.shared.written.wait_timeout_while(buffer, longest, |buffer| buffer.done < wanted);
+        drop(wait);
     }
 
     /// The numbers so far.
@@ -272,12 +307,14 @@ struct Current {
     hour: i64,
     file: File,
     size: u64,
+    version: u64,
     names: HashMap<u64, u32>,
     clients: HashMap<u128, u32>,
 }
 
-struct Writer {
-    settings: Settings,
+struct Writer<'a> {
+    shared: &'a Shared,
+    directory: PathBuf,
     current: Option<Current>,
     hasher: RandomState,
     /// Queries that are missing and not noted in a file yet.
@@ -286,18 +323,20 @@ struct Writer {
     lost: u64,
 }
 
-fn write(shared: &Shared, settings: Settings) {
-    let mut writer = Writer { settings, current: None, hasher: RandomState::new(), skipped: 0, lost: 0 };
+fn write(shared: &Shared, directory: PathBuf) {
+    let mut writer = Writer { shared, directory, current: None, hasher: RandomState::new(), skipped: 0, lost: 0 };
     let mut bytes = Vec::with_capacity(BUFFER);
     // Files of the last run may have become too old in the meantime.
     let _ = writer.clean(i64::MAX);
     loop {
         let stop = {
             let mut buffer = lock(&shared.buffer);
-            if !buffer.stop && buffer.bytes.len() < BUFFER / 2 {
+            if !buffer.stop && !buffer.flush && buffer.bytes.len() < BUFFER / 2 {
                 buffer = shared.wake.wait_timeout(buffer, FLUSH).unwrap_or_else(PoisonError::into_inner).0;
             }
             std::mem::swap(&mut buffer.bytes, &mut bytes);
+            buffer.flush = false;
+            buffer.taken += 1;
             writer.skipped += buffer.skipped;
             shared.skipped.fetch_add(std::mem::take(&mut buffer.skipped), Ordering::Relaxed);
             buffer.stop
@@ -320,6 +359,8 @@ fn write(shared: &Shared, settings: Settings) {
             shared.failing.store(result.is_err(), Ordering::Release);
         }
         bytes.clear();
+        lock(&shared.buffer).done += 1;
+        shared.written.notify_all();
         if stop {
             return;
         }
@@ -357,7 +398,7 @@ fn count(bytes: &[u8], tops: &Mutex<[Top; 3]>) {
     }
 }
 
-impl Writer {
+impl Writer<'_> {
     /// Writes one block with the queries of one hour and removes them from `bytes`.
     fn write(&mut self, bytes: &mut &[u8]) -> io::Result<()> {
         let time = |query: &Query| i64::from_le_bytes(*query.fixed.first_chunk().unwrap_or(&[0; 8]));
@@ -365,7 +406,7 @@ impl Writer {
         if self.current.as_ref().is_none_or(|current| current.hour != hour) {
             self.open(hour)?;
         }
-        let limit = self.settings.limit / PART;
+        let limit = self.shared.limit.load(Ordering::Relaxed) / PART;
         let Some(current) = &mut self.current else { return Ok(()) };
         let mut block = vec![0; 8];
         let mut used = 0;
@@ -410,7 +451,7 @@ impl Writer {
         self.current = None;
         self.clean(hour)?;
         for part in 0..10_000 {
-            let path = self.settings.directory.join(format!("{hour}-{part}.log"));
+            let path = self.directory.join(format!("{hour}-{part}.log"));
             let mut file = match OpenOptions::new().write(true).create_new(true).mode(0o640).open(path) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => result?,
@@ -419,7 +460,8 @@ impl Writer {
             start[..8].copy_from_slice(MAGIC);
             start[8..12].copy_from_slice(&VERSION.to_le_bytes());
             file.write_all(&start)?;
-            self.current = Some(Current { hour, file, size: 16, names: HashMap::new(), clients: HashMap::new() });
+            let (names, clients) = (HashMap::new(), HashMap::new());
+            self.current = Some(Current { hour, file, size: 16, version: 0, names, clients });
             return Ok(());
         }
         Err(io::Error::other("too many files for one hour"))
@@ -427,13 +469,14 @@ impl Writer {
 
     /// Removes files that are too old, and the oldest ones until one more hour has room.
     fn clean(&mut self, hour: i64) -> io::Result<()> {
-        let mut files = files(&self.settings.directory)?;
+        let mut files = files(&self.directory)?;
         let newest = files.last().map_or(0, |(hour, _)| *hour);
         let now = if hour == i64::MAX { newest } else { hour * HOUR };
-        let oldest = now - i64::from(self.settings.days) * 24 * HOUR;
+        let oldest = now - i64::from(self.shared.days.load(Ordering::Relaxed)) * 24 * HOUR;
         let sizes = files.iter().map(|(_, path)| fs::metadata(path).map_or(0, |found| found.len()));
         let mut total: u64 = sizes.sum();
-        let room = self.settings.limit - self.settings.limit / PART;
+        let limit = self.shared.limit.load(Ordering::Relaxed);
+        let room = limit - limit / PART;
         files.reverse();
         while let Some((start, path)) = files.pop() {
             if start >= oldest && total <= room {
@@ -481,7 +524,13 @@ impl Current {
                 None => 0,
             };
         }
-        let time = i64::from_le_bytes(*fixed.first_chunk().unwrap_or(&[0; 8]));
+        let long = |at: usize| i64::from_le_bytes(std::array::from_fn(|index| fixed[at + index]));
+        let (time, version) = (long(0), long(38) as u64);
+        if version != self.version {
+            self.version = version;
+            block.push(5);
+            put(block, version);
+        }
         block.push(3);
         put(block, (time - self.hour * HOUR).max(0) as u64);
         put(block, client.into());
@@ -509,7 +558,7 @@ mod tests {
         let name = Name::from_text("a.example").expect("valid");
         let client = [192, 0, 2, 1].into();
         let (status, cause) = (Status::Cached, Cause::None);
-        let entry = Entry { time: 1, client, name: &name, qtype: 1, status, rcode: 0, cause, micros: 1 };
+        let entry = Entry { time: 1, client, name: &name, qtype: 1, status, rcode: 0, cause, version: 1, micros: 1 };
         log.add(&entry);
         // Also when the buffer is full. The writer sleeps for five seconds unless it is half full.
         assert_eq!(allocations(|| (0..1000).for_each(|_| log.add(&entry))), 0);

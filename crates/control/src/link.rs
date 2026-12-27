@@ -1,0 +1,202 @@
+//! Messages to the DNS process over its Unix socket: one line of JSON there, one line back.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::answers::Explained;
+
+/// Longest message to the DNS process, in bytes.
+pub const MAX_REQUEST: usize = 4096;
+/// Longest answer.
+const MAX_REPLY: u64 = 1 << 20;
+/// Longer than the DNS process waits for other servers.
+const WAIT: Duration = Duration::from_secs(30);
+/// Longest pause: a week, in minutes.
+pub const MAX_PAUSE: u32 = 7 * 24 * 60;
+
+/// What the DNS process can be asked.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    /// Use this version of the configuration. The answer is [`Activated`].
+    Activate {
+        /// Its number.
+        version: u64,
+    },
+    /// Stop blocking for some minutes; 0 ends a pause. The answer is the names of the groups.
+    Pause {
+        /// Without it: all groups except strict ones.
+        group: Option<String>,
+        /// How long.
+        minutes: u32,
+    },
+    /// The answer is a [`State`].
+    State,
+    /// The answer is [`Explained`].
+    Explain {
+        /// The name.
+        name: String,
+        /// The number of the query type.
+        qtype: u16,
+        /// Who would ask.
+        client: IpAddr,
+    },
+    /// Write the query log now.
+    Flush,
+    /// The answer is [`Top`].
+    Top {
+        /// The number of entries in each list.
+        count: usize,
+    },
+}
+
+impl Request {
+    /// Reads a message.
+    pub fn parse(line: &[u8]) -> Result<Request, String> {
+        if line.len() > MAX_REQUEST {
+            return Err("the message is too long".into());
+        }
+        serde_json::from_slice(line).map_err(|error| error.to_string())
+    }
+}
+
+/// The answer to [`Request::Activate`].
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Activated {
+    /// Settings that are used only after a restart of the DNS process.
+    pub restart: Vec<String>,
+}
+
+/// How the DNS process is doing. Contains nothing about clients.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct State {
+    /// The version of the configuration in use.
+    pub version: u64,
+    /// Different names in its policy.
+    pub names: usize,
+    /// Seconds since the start.
+    pub uptime: u64,
+    /// Queries since the start, by what happened to them.
+    pub queries: BTreeMap<String, u64>,
+    /// Queries that are missing in the log.
+    pub skipped: u64,
+    /// The log cannot be written.
+    pub failing: bool,
+    /// Groups for which nothing is blocked, with the seconds left.
+    pub paused: Vec<(String, u64)>,
+    /// Settings that are used only after a restart.
+    pub restart: Vec<String>,
+}
+
+/// The most frequent names and clients since the start of the DNS process.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Top {
+    /// All names.
+    pub names: Vec<(String, u64)>,
+    /// Blocked names.
+    pub blocked: Vec<(String, u64)>,
+    /// Clients.
+    pub clients: Vec<(String, u64)>,
+}
+
+/// Why there is no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// Nobody listens.
+    NotRunning,
+    /// The other side has refused.
+    Refused(String),
+    /// The connection failed.
+    Broken(String),
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkError::NotRunning => f.write_str("the DNS process is not running"),
+            LinkError::Refused(what) => write!(f, "the DNS process has refused: {what}"),
+            LinkError::Broken(what) => write!(f, "the DNS process does not answer: {what}"),
+        }
+    }
+}
+
+/// The way to the DNS process.
+#[derive(Clone, Debug)]
+pub struct Link {
+    path: PathBuf,
+}
+
+impl Link {
+    /// Uses the socket at this path.
+    pub fn new(path: impl Into<PathBuf>) -> Link {
+        Link { path: path.into() }
+    }
+
+    /// Asks and waits for the answer.
+    pub fn ask<T: DeserializeOwned>(&self, request: &Request) -> Result<T, LinkError> {
+        let broken = |error: io::Error| LinkError::Broken(error.to_string());
+        let mut stream = connect(&self.path).map_err(broken)?.ok_or(LinkError::NotRunning)?;
+        stream.set_read_timeout(Some(WAIT)).and_then(|()| stream.set_write_timeout(Some(WAIT))).map_err(broken)?;
+        let mut line = serde_json::to_vec(request).map_err(|error| broken(error.into()))?;
+        line.push(b'\n');
+        stream.write_all(&line).map_err(broken)?;
+        let mut reply = Vec::new();
+        stream.take(MAX_REPLY).read_to_end(&mut reply).map_err(broken)?;
+        let reply: Result<T, String> = serde_json::from_slice(&reply).map_err(|error| broken(error.into()))?;
+        reply.map_err(LinkError::Refused)
+    }
+
+    /// Makes the DNS process use a version. If it is not running, this is no error: it takes the
+    /// active version when it starts. Then the answer is `None`.
+    pub fn activate(&self, version: u64) -> Result<Option<Activated>, LinkError> {
+        match self.ask(&Request::Activate { version }) {
+            Ok(activated) => Ok(Some(activated)),
+            Err(LinkError::NotRunning) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// How a query is answered.
+    pub fn explain(&self, name: String, qtype: u16, client: IpAddr) -> Result<Explained, LinkError> {
+        self.ask(&Request::Explain { name, qtype, client })
+    }
+}
+
+/// Connects to a socket. `None` if nobody listens there.
+pub(crate) fn connect(path: &Path) -> io::Result<Option<UnixStream>> {
+    match UnixStream::connect(path) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens a socket for the owner of its directory and the group. Replaces one that a stopped process
+/// has left, but not one that is in use.
+pub fn listen(path: &Path) -> io::Result<UnixListener> {
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
+    if let Some(directory) = path.parent() {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o750).create(directory).map_err(named)?;
+    }
+    if connect(path).map_err(named)?.is_some() {
+        return Err(named(io::Error::new(io::ErrorKind::AddrInUse, "another process is running already")));
+    }
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(named(error)),
+        _ => {}
+    }
+    let listener = UnixListener::bind(path).map_err(named)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660)).map_err(named)?;
+    Ok(listener)
+}

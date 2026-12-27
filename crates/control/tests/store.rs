@@ -58,7 +58,7 @@ fn versions_come_and_go() {
     assert!(matches!(store.rollback(), Err(Error::NoVersion)));
     assert_eq!(store.apply(&config("two.example")).expect("applied").version, 2);
     assert!(blocks(&store, "two.example") && !blocks(&store, "one.example"));
-    assert_eq!(store.rollback().expect("possible"), 1);
+    assert_eq!(store.rollback().expect("possible").version, 1);
     assert!(blocks(&store, "one.example"));
     assert_eq!(store.load().expect("sound").0.rule[0].matches, "one.example");
     // After a rollback, a new version gets a new number.
@@ -67,7 +67,7 @@ fn versions_come_and_go() {
         store.apply(&config(&format!("n{number}.example"))).expect("applied");
     }
     assert_eq!(place.versions().len(), KEPT);
-    assert_eq!(store.rollback().expect("possible"), 10);
+    assert_eq!(store.rollback().expect("possible").version, 10);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn an_interrupted_change_does_no_harm() {
     assert_eq!(place.versions(), ["00000001", "00000002", "00000003"]);
     // A damaged version is passed over.
     fs::write(place.0.join("versions/00000002/policy"), "damaged").expect("written");
-    assert_eq!(store.rollback().expect("possible"), 1);
+    assert_eq!(store.rollback().expect("possible").version, 1);
 }
 
 #[test]
@@ -137,4 +137,38 @@ fn only_one_change_at_a_time() {
     assert!(matches!(store.rollback(), Err(Error::Busy)));
     lock.unlock().expect("unlocked");
     store.apply(&config("two.example")).expect("applied");
+}
+
+/// Something that listens in place of the DNS process, and what it was asked.
+fn fake_dns(store: &Store, reply: &'static str) -> std::sync::mpsc::Receiver<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = pacod_gate_control::listen(&store.dns_socket()).expect("a socket");
+    let (sender, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("a connection");
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).expect("a line");
+            stream.write_all(reply.as_bytes()).expect("sent");
+            sender.send(line.trim().to_string()).expect("the test is running");
+        }
+    });
+    asked
+}
+
+/// PLAN.md: a rejected file leaves the current one active.
+#[test]
+fn a_version_that_dns_refuses_never_becomes_active() {
+    let place = Place::new();
+    let store = place.store();
+    store.apply(&config("one.example")).expect("applied");
+    store.apply(&config("two.example")).expect("applied");
+    let asked = fake_dns(&store, "{\"Err\":\"too tired\"}");
+    let error = store.apply(&config("three.example")).expect_err("refused").to_string();
+    assert_eq!(error, "the DNS process has refused: too tired; nothing was changed");
+    assert_eq!(asked.recv().expect("asked"), "{\"command\":\"activate\",\"version\":3}");
+    assert_eq!((store.active().expect("readable"), store.versions().expect("readable")), (Some(2), vec![1, 2]));
+    assert!(store.rollback().is_err());
+    assert_eq!(store.active().expect("readable"), Some(2));
+    assert_eq!(asked.recv().expect("asked"), "{\"command\":\"activate\",\"version\":1}");
 }

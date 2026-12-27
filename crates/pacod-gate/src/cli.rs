@@ -1,0 +1,411 @@
+//! The commands. Each one is a call of the API, carried out by `control` if it is running.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+
+use pacod_gate_config::{MAX_CONFIG, query_type};
+use pacod_gate_control::{
+    Activated, Applied, Call, Checked, Explained, Failure, Line, MAX_LINES, MAX_PAUSE, Outcome, RolledBack, Search,
+    Service, Status, Store, Updated, printable, request,
+};
+use pacod_gate_qlog as qlog;
+use pacod_gate_sys::clock;
+use pacod_gate_wire::Name;
+use serde::de::DeserializeOwned;
+
+use crate::Finished;
+
+/// A command with everything it needs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `check <file>`
+    Check(String),
+    /// `apply <file>`
+    Apply(String),
+    /// Anything without a file.
+    Call(Call),
+}
+
+impl Command {
+    /// `None` is wrong usage.
+    pub fn parse(words: &[&str]) -> Option<Command> {
+        let (command, rest) = words.split_first()?;
+        Some(match (*command, rest) {
+            ("check", [file]) => Command::Check(file.to_string()),
+            ("apply", [file]) => Command::Apply(file.to_string()),
+            ("rollback", []) => Command::Call(Call::Rollback),
+            ("update", []) => Command::Call(Call::Update { confirm: false }),
+            ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
+            ("status", []) => Command::Call(Call::Status),
+            ("pause", [minutes, options @ ..]) => {
+                let mut options = Options::parse(options, &[])?;
+                let minutes = minutes.parse().ok().filter(|minutes| *minutes <= MAX_PAUSE)?;
+                let group = options.take("--group");
+                options.end(Call::Pause { group: group.map(String::from), minutes })?
+            }
+            ("explain", [name, options @ ..]) => {
+                let mut options = Options::parse(options, &[])?;
+                let client = options.take("--client")?.parse().ok()?;
+                let qtype = options.read("--type", |text| query_type(&text.to_ascii_uppercase()))?.unwrap_or(1);
+                options.end(Call::Explain { name: Name::from_text(host(name)).ok()?.into(), qtype, client })?
+            }
+            ("log", options) => {
+                let mut options = Options::parse(options, &["--follow"])?;
+                let all = qlog::Status::ALL;
+                let search = Search {
+                    client: options.read("--client", |text| text.parse::<IpAddr>().ok())?,
+                    name: options.take("--name").map(str::to_ascii_lowercase),
+                    status: options.read("--status", |text| all.into_iter().find(|status| status.word() == text))?,
+                    limit: options
+                        .read("--limit", |text| text.parse().ok().filter(|limit| *limit <= MAX_LINES))?
+                        .unwrap_or(Search::default().limit),
+                    follow: options.take("--follow").is_some(),
+                };
+                options.end(Call::Queries(search))?
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The host of a URL, or the name itself.
+fn host(text: &str) -> &str {
+    let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    host.split_once(':').map_or(host, |(host, _)| host)
+}
+
+/// Options that nobody has asked for yet.
+struct Options<'a>(Vec<(&'a str, &'a str)>);
+
+impl<'a> Options<'a> {
+    /// Each option has a value, except the ones in `flags`.
+    fn parse(words: &[&'a str], flags: &[&str]) -> Option<Options<'a>> {
+        let (mut found, mut words) = (Vec::<(&str, &str)>::new(), words.iter());
+        while let Some(word) = words.next() {
+            if found.iter().any(|(known, _)| known == word) {
+                return None;
+            }
+            found.push((word, if flags.contains(word) { "" } else { words.next()? }));
+        }
+        Some(Options(found))
+    }
+
+    fn take(&mut self, name: &str) -> Option<&'a str> {
+        let index = self.0.iter().position(|(known, _)| *known == name)?;
+        Some(self.0.remove(index).1)
+    }
+
+    /// The outer `None` is a wrong value.
+    #[expect(clippy::option_option, reason = "wrong and missing are different things")]
+    fn read<T>(&mut self, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
+        match self.take(name) {
+            Some(value) => read(value).map(Some),
+            None => Some(None),
+        }
+    }
+
+    fn end(self, call: Call) -> Option<Command> {
+        self.0.is_empty().then_some(Command::Call(call))
+    }
+}
+
+/// Reads a configuration file, or the standard input for `-`.
+fn read(file: &str) -> Result<Vec<u8>, String> {
+    let mut text = Vec::new();
+    let limit = MAX_CONFIG as u64 + 1;
+    let result = if file == "-" {
+        io::stdin().take(limit).read_to_end(&mut text)
+    } else {
+        fs::File::open(file).and_then(|content| content.take(limit).read_to_end(&mut text))
+    };
+    result.map_err(|error| format!("{file}: {error}"))?;
+    if text.len() > MAX_CONFIG {
+        return Err(format!("{file}: the file is larger than 4 MB"));
+    }
+    Ok(text)
+}
+
+/// Carries out a command and writes the result for people.
+pub fn run(command: &Command, store: Store) -> Finished {
+    let service = Service::new(store, std::env::current_exe()?);
+    match command {
+        Command::Check(file) => {
+            let checked: Checked = ask(&service, &Call::Check, read(file)?)?;
+            warn(&checked);
+            let size = checked.bytes.div_ceil(1024);
+            say(&format!("the configuration is correct: {} names, policy of {size} KB\n", checked.names))
+        }
+        Command::Apply(file) => {
+            let applied: Applied = ask(&service, &Call::Apply, read(file)?)?;
+            say(&show_applied(&applied))
+        }
+        Command::Call(call) => show(&service, call),
+    }
+}
+
+fn show(service: &Service, call: &Call) -> Finished {
+    match call {
+        Call::Rollback => {
+            let back: RolledBack = ask(service, call, Vec::new())?;
+            tell_restart(back.dns.as_ref());
+            say(&format!("version {} is active\n", back.version))
+        }
+        Call::Update { .. } => {
+            let updated: Updated = ask(service, call, Vec::new())?;
+            say(&show_updated(&updated))?;
+            let failed = updated.lists.iter().filter(|(_, outcome)| matches!(outcome, Outcome::Failed { .. })).count();
+            if failed > 0 {
+                return Err(format!("{failed} lists could not be loaded; their old copies stay in use").into());
+            }
+            Ok(())
+        }
+        Call::Pause { minutes, .. } => {
+            let groups: Vec<String> = ask(service, call, Vec::new())?;
+            let groups = groups.join(", ");
+            match (groups.is_empty(), minutes) {
+                (true, _) => Err("no group was changed; name a strict group with --group".into()),
+                (_, 0) => say(&format!("blocking is active again for: {groups}\n")),
+                (_, 1) => say(&format!("nothing is blocked for 1 minute for: {groups}\n")),
+                (..) => say(&format!("nothing is blocked for {minutes} minutes for: {groups}\n")),
+            }
+        }
+        Call::Explain { .. } => {
+            let explained: Explained = ask(service, call, Vec::new())?;
+            say(&show_explained(&explained))
+        }
+        Call::Status => {
+            let status: Status = ask(service, call, Vec::new())?;
+            say(&show_status(&status))
+        }
+        Call::Queries(_) => show_queries(service, call),
+        // The command line has no command for the others.
+        _ => Err("this call has no command".into()),
+    }
+}
+
+/// Lets `control` carry out a call, or does it here if `control` is not running.
+fn send(service: &Service, call: &Call, body: Vec<u8>, out: &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), Failure> {
+    match request(&service.store().api_socket(), call, body.clone(), out) {
+        Some(result) => result,
+        None => service.call(call.clone(), &body, out),
+    }
+}
+
+fn ask<T: DeserializeOwned>(service: &Service, call: &Call, body: Vec<u8>) -> Result<T, Box<dyn std::error::Error>> {
+    let mut answer = Vec::new();
+    send(service, call, body, &mut |part| {
+        answer.extend(part);
+        true
+    })?;
+    Ok(serde_json::from_slice(&answer)?)
+}
+
+/// Unlike `print!`, does not panic when the reader has closed the pipe.
+fn say(text: &str) -> Finished {
+    Ok(io::stdout().write_all(text.as_bytes())?)
+}
+
+fn warn(checked: &Checked) {
+    checked.warnings.iter().for_each(|warning| eprintln!("warning: {}", printable(&warning.to_string())));
+}
+
+fn tell_restart(dns: Option<&Activated>) {
+    for what in dns.iter().flat_map(|dns| &dns.restart) {
+        eprintln!("warning: {what} is used only after a restart of dns");
+    }
+}
+
+fn show_applied(applied: &Applied) -> String {
+    warn(&applied.checked);
+    tell_restart(applied.dns.as_ref());
+    format!("version {} is active: {} names\n", applied.version, applied.checked.names)
+}
+
+/// The result of an update, also for the log of `control`.
+pub fn show_updated(updated: &Updated) -> String {
+    let mut text = String::new();
+    for (name, outcome) in &updated.lists {
+        text += &match outcome {
+            Outcome::Unchanged => format!("list {name}: nothing new\n"),
+            Outcome::New(copy) => {
+                format!("list {name}: {} names, {} lines not understood\n", copy.names, copy.ignored)
+            }
+            Outcome::NeedsConfirmation { names, added, removed } => format!(
+                "list {name}: not used, because more than half would change ({added} added, {removed} removed, {names} before); accept it with: pacod-gate update --confirm\n"
+            ),
+            Outcome::Failed { error } => format!("list {name}: {}\n", printable(error)),
+        };
+    }
+    if let Some(applied) = &updated.applied {
+        text += &show_applied(applied);
+    }
+    text
+}
+
+fn show_explained(explained: &Explained) -> String {
+    let mac = explained.mac.as_ref().map_or_else(String::new, |mac| format!(" ({mac})"));
+    let client = format!("client {}{mac}", explained.client);
+    if !explained.permitted {
+        return format!("{client}: it may not ask, so it gets no answer; see server.clients\n");
+    }
+    let by = match explained.recognised_by.as_str() {
+        "default" => "because nothing else applies".to_string(),
+        by => format!("by its {by}"),
+    };
+    let mut text = format!("{client}: group {}, {by}\n", explained.group);
+    if explained.paused {
+        text += "blocking is paused for this group\n";
+    }
+    for (number, step) in (1..).zip(&explained.steps) {
+        let reason = step.reason.to_string();
+        let mut reason = if reason.is_empty() { reason } else { format!(" by {reason}") };
+        if step.reason.kind == "none" && step.result == "missing" {
+            reason = ", because such names stay in the own network".into();
+        }
+        let entry = step.entry.as_ref().filter(|entry| **entry != step.name);
+        let entry = entry.map_or_else(String::new, |entry| format!(", which contains {entry}"));
+        text += &format!("{number}. {}: {}{reason}{entry}\n", step.name, step.result);
+        text.extend(step.also.iter().map(|also| format!("   also: {}\n", printable(also))));
+        if step.overruled {
+            text += "   this does not count, because the first name is allowed on purpose\n";
+        }
+    }
+    let answer = match explained.code {
+        None => "none".to_string(),
+        Some(0) if explained.answer.is_empty() => "no data".to_string(),
+        Some(0) => explained.answer.join(", "),
+        Some(code) => code_name(code),
+    };
+    text + &format!("result for type {}: {}; answer: {answer}\n", explained.qtype, explained.status)
+}
+
+fn code_name(code: u8) -> String {
+    match code {
+        0 => "NOERROR".into(),
+        2 => "SERVFAIL".into(),
+        3 => "NXDOMAIN".into(),
+        4 => "NOTIMP".into(),
+        5 => "REFUSED".into(),
+        code => format!("code {code}"),
+    }
+}
+
+fn show_status(status: &Status) -> String {
+    let mut text = format!("pacod-gate {}\n", status.program);
+    let versions: Vec<String> = status.versions.iter().map(u64::to_string).collect();
+    if let Some(version) = status.version {
+        text += &format!("configuration: version {version} is active; kept: {}\n", versions.join(", "));
+    }
+    if let Some(dns) = &status.dns {
+        let total: u64 = dns.queries.values().sum();
+        text += &format!("dns: running for {} s, {} names, {total} queries\n", dns.uptime, dns.names);
+        for (status, count) in dns.queries.iter().filter(|(_, count)| **count > 0) {
+            text += &format!("  {status}: {count}\n");
+        }
+        if dns.skipped > 0 {
+            text += &format!("  missing in the log: {}\n", dns.skipped);
+        }
+    }
+    for list in &status.lists {
+        text += &match &list.copy {
+            Some(copy) => format!("list {}: {} names, loaded {}\n", list.name, copy.names, time(copy.loaded)),
+            None => format!("list {}: not loaded\n", list.name),
+        };
+    }
+    text.extend(status.messages.iter().map(|message| format!("attention: {}\n", printable(message))));
+    text
+}
+
+fn show_queries(service: &Service, call: &Call) -> Finished {
+    let (mut line, mut result) = (Vec::new(), Ok(()));
+    send(service, call, Vec::new(), &mut |part| {
+        for piece in part.split_inclusive(|byte| *byte == b'\n') {
+            line.extend(piece);
+            if line.ends_with(b"\n") {
+                if line.len() > 1 {
+                    let shown = serde_json::from_slice::<Line>(&line).map_err(Into::into);
+                    result = shown.and_then(|line| say(&show_line(&line)));
+                }
+                line.clear();
+            }
+            if result.is_err() {
+                return false;
+            }
+        }
+        true
+    })?;
+    match result {
+        // The reader has seen enough, as in `pacod-gate log | head`.
+        Err(error)
+            if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn show_line(line: &Line) -> String {
+    let hidden = |text: &Option<String>| text.as_deref().map_or_else(|| "-".to_string(), printable);
+    let reason = line.reason.to_string();
+    let reason = if reason.is_empty() { reason } else { format!(" by {reason}") };
+    let code = if line.code == 0 { String::new() } else { format!(" {}", code_name(line.code)) };
+    let (client, name) = (hidden(&line.client), hidden(&line.name));
+    format!("{} {client} {} {name} {}{reason}{code}\n", time(line.time.div_euclid(1000)), line.qtype, line.status)
+}
+
+/// A moment in seconds since 1970, as local time.
+fn time(moment: i64) -> String {
+    let local = moment.saturating_add(clock::offset(moment));
+    let (days, seconds) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    // Days are counted from 1 March of the year 0, so that the leap day is the last day of a year.
+    let days = days + 719_468;
+    let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_url_leads_to_its_host() {
+        for text in ["a.example", "https://a.example", "http://user@a.example:8080/x?y#z", "a.example/path"] {
+            assert_eq!(host(text), "a.example", "{text}");
+        }
+    }
+
+    #[test]
+    fn dates_are_right() {
+        for (moment, expected) in [
+            (0, "1970-01-01 00:00:00"),
+            (951_782_399, "2000-02-28 23:59:59"),
+            (951_782_400, "2000-02-29 00:00:00"),
+            (1_798_761_599, "2026-12-31 23:59:59"),
+            (4_107_542_400, "2100-03-01 00:00:00"),
+        ] {
+            // The function shows local time.
+            assert_eq!(time(moment - clock::offset(moment)), expected);
+        }
+    }
+
+    #[test]
+    fn nothing_from_outside_controls_the_terminal() {
+        let evil = "\u{1b}[2J\r\n".to_string();
+        let line = Line { client: Some(evil.clone()), name: Some(evil.clone()), ..Line::default() };
+        let shown = show_line(&line);
+        assert!(shown.trim_end_matches('\n').chars().all(|c| !c.is_control()), "{shown:?}");
+        let updated = Updated { lists: vec![("a".into(), Outcome::Failed { error: evil })], applied: None };
+        assert!(!show_updated(&updated).contains('\u{1b}'));
+    }
+}

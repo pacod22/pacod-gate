@@ -162,6 +162,32 @@ struct Found {
     redirect: u32,
 }
 
+/// How a client was recognised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recognised {
+    /// By its address.
+    Network,
+    /// By the interface it is reached through.
+    Interface,
+    /// By its MAC address.
+    Mac,
+    /// By its host name.
+    Host,
+    /// Not at all.
+    Default,
+}
+
+/// Everything in the policy that applies to a public name, also what is overruled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Matches {
+    /// The first own rule that allows it.
+    pub allow: Option<u32>,
+    /// The first own rule that blocks it.
+    pub block: Option<u32>,
+    /// The lists that contain it, each with the entry: the name itself or a parent domain.
+    pub lists: Vec<(u32, Name)>,
+}
+
 /// An own record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalRecord<'a> {
@@ -275,16 +301,28 @@ impl Policy {
     /// with a forged MAC address or name. Then: network with the longest prefix, MAC address, host
     /// name, interface. All others are in [`DEFAULT_GROUP`](crate::DEFAULT_GROUP).
     pub fn group(&self, client: &Client) -> u8 {
+        self.recognise(client).0
+    }
+
+    /// The group of a client, and by what it was recognised.
+    pub fn recognise(&self, client: &Client) -> (u8, Recognised) {
         let address = number(client.address);
-        let network = |strict| self.network(address, strict);
+        let by = |by| move |group| (group, by);
+        let network = |strict| self.network(address, strict).map(by(Recognised::Network));
+        let interface = |strict| self.interface(client.interface.as_ref(), strict).map(by(Recognised::Interface));
         network(true)
-            .or_else(|| self.interface(client.interface.as_ref(), true))
+            .or_else(|| interface(true))
             .or_else(|| network(false))
-            .or_else(|| self.mac(client.mac?))
-            .or_else(|| self.host(client.host?))
-            .or_else(|| self.host_address(address))
-            .or_else(|| self.interface(client.interface.as_ref(), false))
-            .unwrap_or(crate::DEFAULT_GROUP)
+            .or_else(|| self.mac(client.mac?).map(by(Recognised::Mac)))
+            .or_else(|| self.host(client.host?).map(by(Recognised::Host)))
+            .or_else(|| self.host_address(address).map(by(Recognised::Host)))
+            .or_else(|| interface(false))
+            .unwrap_or((crate::DEFAULT_GROUP, Recognised::Default))
+    }
+
+    /// Whether a group blocks everything that nothing allows.
+    pub fn is_strict(&self, group: u8) -> bool {
+        self.groups.get(&self.map, group.into(), GROUP).and_then(|group| u64_at(group, 16)) != Some(0)
     }
 
     fn network(&self, address: u128, strict: bool) -> Option<u8> {
@@ -439,6 +477,31 @@ impl Policy {
     /// read files, and allocates only until the regular expressions have seen some names.
     pub fn decide(&self, group: u8, name: &Name, qtype: u16) -> Decision {
         self.conclude(self.find(name, Some(group)), group, name, qtype)
+    }
+
+    /// Everything that applies to a name, for an explanation. Allocates.
+    pub fn matches(&self, group: u8, name: &Name, qtype: u16) -> Matches {
+        let mut found = self.find(name, Some(group));
+        if self.regexes.count > 0 {
+            self.find_regexes(name, qtype, group, &mut found);
+        }
+        let mut lists: Vec<(u32, Name)> = Vec::new();
+        for (parents, suffix) in name.suffixes().enumerate().filter(|(_, suffix)| suffix[0] != 0) {
+            let Some(set) = self.set(hash(self.key, suffix)) else { continue };
+            let (Some(exact), Some(below), Ok((entry, _))) = (u64_at(set, 0), u64_at(set, 8), Name::parse(suffix, 0))
+            else {
+                continue;
+            };
+            let mut here = if parents == 0 { exact | below } else { below };
+            while let Some(list) = Lists(here).first() {
+                here &= here - 1;
+                if lists.iter().all(|(known, _)| *known != list) {
+                    lists.push((list, entry));
+                }
+            }
+        }
+        lists.sort_unstable_by_key(|(list, _)| *list);
+        Matches { allow: found.allow, block: found.block.map(|(rule, _)| rule), lists }
     }
 
     fn conclude(&self, mut found: Found, group: u8, name: &Name, qtype: u16) -> Decision {

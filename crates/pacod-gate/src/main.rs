@@ -1,16 +1,14 @@
 //! The program `pacod-gate`: every process of the gateway and its command line in one file.
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::io::{self, Read, Write};
+mod cli;
+mod dns;
+
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use pacod_gate_config::{MAX_CONFIG, Problem};
-use pacod_gate_control::{Checked, Outcome, Store, Updated, Updater, fetch_list, now, parse_list};
-use pacod_gate_dns::{Network, Server, Settings};
-use pacod_gate_policy::Policy;
-use pacod_gate_qlog::Log;
+use pacod_gate_control::{Error, Service, Store, fetch_list, listen, now, parse_list, serve};
 
 const STATE: &str = "/var/lib/pacod-gate";
 const USAGE: &str = "\
@@ -28,6 +26,16 @@ Commands:
                 the last 5 versions are kept
   rollback      make the version before the active one active again
   update        load the lists now; with --confirm, also accept a change of more than half
+  explain <name or URL> --client <address> [--type <type>]
+                show how a query is answered, and the rule or list behind it
+  pause <minutes> [--group <name>]
+                stop blocking for a while, 0 ends it; strict groups only by name
+  log [--client <address>] [--name <part>] [--status <status>] [--limit <number>] [--follow]
+                show the latest queries; the status is forwarded, cached, blocked, local,
+                redirected or failed
+  status        show processes, versions, lists and messages
+
+Commands use the control process if it is running, and do the work themselves if not.
 
 Options:
   --state <directory>  where configuration, policy and lists are kept
@@ -48,21 +56,22 @@ fn main() -> ExitCode {
     match *words {
         [Some("-h" | "--help")] => print(USAGE),
         [Some("-V" | "--version")] => print(concat!("pacod-gate ", env!("CARGO_PKG_VERSION"), "\n")),
-        [Some("dns")] => finish("dns", dns(&store)),
-        [Some("control")] => finish("control", control(&store)),
+        [Some("dns")] => finish("dns", dns::run(store)),
+        [Some("control")] => finish("control", control(store)),
         [Some(role @ ("dhcp" | "gateway"))] => {
             eprintln!("pacod-gate {role}: not implemented yet");
             ExitCode::FAILURE
         }
-        [Some("check"), Some(file)] => finish("check", check(&store, file)),
-        [Some("apply"), Some(file)] => finish("apply", apply(&store, file)),
-        [Some("update")] => finish("update", update(&store, false)),
-        [Some("update"), Some("--confirm")] => finish("update", update(&store, true)),
         // Steps of an update, each in its own process.
         [Some("fetch-list")] => child(fetch_list(io::stdin(), io::stdout())),
         [Some("parse-list")] => child(parse_list(io::stdin(), io::stdout())),
-        [Some("rollback")] => finish("rollback", rollback(&store)),
-        _ => usage(),
+        ref words => {
+            let words = words.iter().copied().collect::<Option<Vec<&str>>>().unwrap_or_default();
+            match cli::Command::parse(&words) {
+                Some(command) => finish(words[0], cli::run(&command, store)),
+                None => usage(),
+            }
+        }
     }
 }
 
@@ -83,32 +92,6 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Reads a configuration file, or the standard input for `-`.
-fn read(file: &str) -> Result<String, String> {
-    let mut text = String::new();
-    let limit = MAX_CONFIG as u64 + 1;
-    let result = if file == "-" {
-        io::stdin().take(limit).read_to_string(&mut text)
-    } else {
-        fs::File::open(file).and_then(|content| content.take(limit).read_to_string(&mut text))
-    };
-    result.map(|_| text).map_err(|error| format!("{file}: {error}"))
-}
-
-fn check(store: &Store, file: &str) -> Finished {
-    let checked = store.check(&read(file)?)?;
-    report(&checked);
-    println!("the configuration is correct: {} names, policy of {} KB", checked.names, checked.bytes.div_ceil(1024));
-    Ok(())
-}
-
-fn apply(store: &Store, file: &str) -> Finished {
-    let applied = Updater::new(store, std::env::current_exe()?).apply(&read(file)?)?;
-    report(&applied.checked);
-    println!("version {} is active: {} names", applied.version, applied.checked.names);
-    Ok(())
-}
-
 fn child(result: Result<String, String>) -> ExitCode {
     let (text, code) = match result {
         Ok(text) => (text, ExitCode::SUCCESS),
@@ -118,100 +101,60 @@ fn child(result: Result<String, String>) -> ExitCode {
     code
 }
 
-fn update(store: &Store, confirmed: bool) -> Finished {
-    let updated = Updater::new(store, std::env::current_exe()?).update(confirmed)?;
-    tell(&updated);
-    let failed = updated.lists.iter().filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_))).count();
-    if failed > 0 {
-        Err(format!("{failed} lists could not be loaded; their old copies stay in use").into())
-    } else {
-        Ok(())
-    }
-}
-
-fn tell(updated: &Updated) {
-    for (name, outcome) in &updated.lists {
-        match outcome {
-            Outcome::Unchanged => println!("list {name}: nothing new"),
-            Outcome::New(copy) => println!("list {name}: {} names, {} lines not understood", copy.names, copy.ignored),
-            Outcome::NeedsConfirmation(names, added, removed) => println!(
-                "list {name}: not used, because more than half would change ({added} added, {removed} removed, {names} before); accept it with: pacod-gate update --confirm"
-            ),
-            Outcome::Failed(what) => println!("list {name}: {what}"),
-        }
-    }
-    if let Some(applied) = &updated.applied {
-        report(&applied.checked);
-        println!("version {} is active: {} names", applied.version, applied.checked.names);
-    }
-}
-
-/// Loads lists at the planned times.
-fn control(store: &Store) -> Finished {
-    use std::hash::{BuildHasher, RandomState};
-    let updater = Updater::new(store, std::env::current_exe()?);
-    let random = RandomState::new().hash_one(0);
-    // Fails at once without a configuration, so that the service manager shows it.
-    store.load()?;
+/// Loads lists at the planned times and answers the API.
+fn control(store: Store) -> Finished {
+    // Also without a configuration: the first one can come through the API.
+    let socket = listen(&store.api_socket())?;
+    let service = Arc::new(Service::new(store, std::env::current_exe()?));
+    let planned = service.clone();
+    std::thread::Builder::new().name("lists".into()).spawn(move || update(&planned))?;
     eprintln!("pacod-gate control: started");
+    match serve(socket, service)? {}
+}
+
+/// Loads lists at the planned times, and corrects what an interrupted change has left.
+fn update(service: &Service) {
+    use std::hash::{BuildHasher, RandomState};
+    use std::time::{Duration, Instant};
+    const MINUTE: Duration = Duration::from_secs(60);
+    let (store, updater) = (service.store(), service.updater());
+    let random = RandomState::new().hash_one(0);
+    let mut aligned: Option<Instant> = None;
     loop {
-        match updater.next(now(), random) {
+        if aligned.is_none_or(|last| last.elapsed() >= MINUTE) {
+            aligned = Some(Instant::now());
+            match store.align() {
+                Ok(true) => eprintln!("pacod-gate control: dns uses the active version again"),
+                // Another change is running, and brings `dns` up to date itself.
+                Ok(false) | Err(Error::Busy) => {}
+                Err(error) => eprintln!("pacod-gate control: {error}"),
+            }
+        }
+        let next = match store.active() {
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => updater.next(now(), random),
+            Err(error) => Err(error),
+        };
+        let wait = match next {
             Ok(Some(0)) => match updater.update(false) {
-                Ok(updated) => tell(&updated),
+                Ok(updated) => {
+                    eprint!("{}", cli::show_updated(&updated));
+                    continue;
+                }
                 Err(error) => {
                     eprintln!("pacod-gate control: {error}");
-                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    MINUTE
                 }
             },
             // Looks again at least every minute: a new configuration can have another schedule.
-            Ok(wait) => std::thread::sleep(std::time::Duration::from_secs(wait.unwrap_or(60).clamp(1, 60) as u64)),
+            Ok(wait) => Duration::from_secs(wait.unwrap_or(60).clamp(1, 60) as u64),
             Err(error) => {
                 eprintln!("pacod-gate control: {error}");
-                std::thread::sleep(std::time::Duration::from_secs(60));
+                MINUTE
             }
-        }
+        };
+        std::thread::sleep(wait);
     }
-}
-
-fn rollback(store: &Store) -> Finished {
-    println!("version {} is active", store.rollback()?);
-    Ok(())
-}
-
-fn report(checked: &Checked) {
-    let show = |warning: &Problem| eprintln!("warning: {warning}");
-    checked.warnings.iter().for_each(show);
-}
-
-fn dns(store: &Store) -> Finished {
-    let (config, policy) = store.load()?;
-    let found = config.settings()?;
-    let policy = Policy::open(&policy)?;
-    let directory = store.log();
-    fs::create_dir_all(&directory)?;
-    let (level, days, limit) = (found.log, config.log.days, u64::from(config.log.max_mb) << 20);
-    let log = Log::start(pacod_gate_qlog::Settings { directory, level, days, limit })?;
-    let mut settings = Settings {
-        listen: config.server.listen.clone(),
-        upstream: found.upstream,
-        cache: config.server.cache_mb as usize * (1 << 20),
-        rate: config.server.rate,
-        policy: Some(Arc::new(policy)),
-        log: Some(Arc::new(log)),
-        ..Settings::default()
-    };
-    if config.server.workers > 0 {
-        settings.workers = config.server.workers as usize;
-    }
-    if !found.clients.is_empty() {
-        let networks = found.clients.iter().map(|network| Network::new(network.address, network.prefix));
-        settings.clients = networks.collect::<Option<_>>().ok_or("a network has a wrong prefix")?;
-    }
-    let server = Server::start(&settings)?;
-    for address in server.addresses() {
-        eprintln!("pacod-gate dns: listening on {address}");
-    }
-    Ok(server.wait()?)
 }
 
 /// Unlike `print!`, does not panic when the reader has closed the pipe.

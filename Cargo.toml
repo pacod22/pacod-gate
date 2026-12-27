@@ -23,7 +23,7 @@ pacod-gate-sys = { path = "crates/sys" }
 pacod-gate-wire = { path = "crates/wire" }
 # Pinned exactly: PLAN.md, "Technology choices".
 domain = { version = "=0.13.1", default-features = false, features = ["std"] }
-hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
 libc = "0.2.192"
 memmap2 = "0.9.12"
 proptest = { version = "1.12", default-features = false, features = ["std"] }

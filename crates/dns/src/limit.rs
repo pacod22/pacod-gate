@@ -27,6 +27,11 @@ impl RateLimit {
         RateLimit { rate, slots: vec![[Slot::default(); WAYS]; SETS].into(), hasher: RandomState::new() }
     }
 
+    /// Changes the limit. Clients keep what they have used.
+    pub(crate) fn set(&mut self, rate: u32) {
+        self.rate = rate;
+    }
+
     /// Counts a query at `now` in milliseconds, which must be above 0. Returns whether it is permitted.
     ///
     /// When a set is full, the client that was quiet for longest is forgotten: one that floods

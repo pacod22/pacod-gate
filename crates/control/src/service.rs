@@ -1,0 +1,325 @@
+//! What stands behind the API. The command line uses it directly if `control` is not running.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write;
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use pacod_gate_config::{Config, type_name};
+use pacod_gate_qlog::{Reader, Record, files};
+use serde::Serialize;
+
+use crate::answers::{Failure, Line, ListStatus, Reason, Status};
+use crate::call::{Call, Search};
+use crate::link::{LinkError, Request, State, Top};
+use crate::store::{Error, Store};
+use crate::update::Updater;
+
+/// How often a live view looks for new queries.
+const LOOK: Duration = Duration::from_secs(1);
+/// Configurations that are remembered while log lines are named.
+const REMEMBERED: usize = 16;
+
+/// Takes a part of an answer. Returns false when nobody wants more.
+pub type Out<'a> = &'a mut dyn FnMut(Vec<u8>) -> bool;
+
+/// Carries out calls, one after another or at the same time.
+#[derive(Debug)]
+pub struct Service {
+    store: Store,
+    program: PathBuf,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        let status = match &error {
+            Error::Config(_) => 422,
+            Error::Busy | Error::NoVersion => 409,
+            Error::List(..) | Error::Dns(_) => 502,
+            Error::Io(..) => 500,
+        };
+        Failure::new(status, error)
+    }
+}
+
+impl From<LinkError> for Failure {
+    fn from(error: LinkError) -> Failure {
+        let status = match &error {
+            LinkError::NotRunning => 503,
+            LinkError::Refused(_) => 422,
+            LinkError::Broken(_) => 502,
+        };
+        Failure::new(status, error)
+    }
+}
+
+impl Service {
+    /// `program` is this program; it is started again to load lists.
+    pub fn new(store: Store, program: PathBuf) -> Service {
+        Service { store, program }
+    }
+
+    /// The store behind it.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Loads and applies lists.
+    pub fn updater(&self) -> Updater<'_> {
+        Updater::new(&self.store, &self.program)
+    }
+
+    /// Carries out a call. May take long. The answer is one JSON value; for `Queries` one in each
+    /// line, and for `Config` and `Metrics` text. Nothing is sent before an error.
+    pub fn call(&self, call: Call, body: &[u8], out: Out) -> Result<(), Failure> {
+        let text = || str::from_utf8(body).map_err(|_| Failure::new(400, "the configuration is not UTF-8 text"));
+        let link = self.store.link();
+        match call {
+            Call::Config => {
+                out(self.store.text()?.into_bytes());
+                Ok(())
+            }
+            Call::Check => json(&self.store.check(text()?)?, out),
+            Call::Apply => json(&self.updater().apply(text()?)?, out),
+            Call::Rollback => json(&self.store.rollback()?, out),
+            Call::Update { confirm } => json(&self.updater().update(confirm)?, out),
+            Call::Explain { name, qtype, client } => json(&link.explain(name.to_string(), qtype, client)?, out),
+            Call::Pause { group, minutes } => json(&link.ask::<Vec<String>>(&Request::Pause { group, minutes })?, out),
+            Call::Queries(search) => self.queries(&search, out),
+            Call::Status => json(&self.status()?, out),
+            Call::Statistics { count } => json(&link.ask::<Top>(&Request::Top { count })?, out),
+            Call::Metrics => {
+                out(self.metrics()?.into_bytes());
+                Ok(())
+            }
+        }
+    }
+
+    fn status(&self) -> Result<Status, Failure> {
+        let mut messages = Vec::new();
+        let version = self.store.active()?;
+        let dns: Option<State> = match self.store.link().ask(&Request::State) {
+            Ok(state) => Some(state),
+            Err(error) => {
+                messages.push(error.to_string());
+                None
+            }
+        };
+        let mut lists = Vec::new();
+        if version.is_some() {
+            let (config, _) = self.store.load()?;
+            for list in &config.list {
+                let copy = self.store.copy(&list.name);
+                lists.push(ListStatus { name: list.name.clone(), copy });
+            }
+        } else {
+            messages.push("there is no configuration yet".into());
+        }
+        if let Some(dns) = &dns {
+            if Some(dns.version) != version {
+                messages.push(format!("the DNS process still uses version {}", dns.version));
+            }
+            messages.extend(dns.restart.iter().map(|what| format!("{what} is used only after a restart of dns")));
+            if dns.failing {
+                messages.push("the query log cannot be written".into());
+            }
+            let paused = dns.paused.iter();
+            messages.extend(
+                paused.map(|(group, left)| {
+                    format!("nothing is blocked for group {group}, {} min left", left.div_ceil(60))
+                }),
+            );
+        }
+        let updates = self.updater().attempts();
+        if updates.failures > 0 {
+            messages.push(format!("the last {} attempts to load all lists have failed", updates.failures));
+        }
+        Ok(Status {
+            program: env!("CARGO_PKG_VERSION").into(),
+            version,
+            versions: self.store.versions()?,
+            dns,
+            lists,
+            updates,
+            messages,
+        })
+    }
+
+    /// The format of Prometheus. Contains no name and no client.
+    fn metrics(&self) -> Result<String, Failure> {
+        let status = self.status()?;
+        let mut text = String::new();
+        // Writing into a text cannot fail.
+        let mut metric = |name: &str, kind: &str, help: &str, values: &[(String, String)]| {
+            if !values.is_empty() {
+                let _ = writeln!(text, "# HELP pacod_gate_{name} {help}\n# TYPE pacod_gate_{name} {kind}");
+            }
+            for (labels, value) in values {
+                let _ = writeln!(text, "pacod_gate_{name}{labels} {value}");
+            }
+        };
+        let one = |value: u64| [(String::new(), value.to_string())];
+        metric("dns_up", "gauge", "Whether the DNS process answers.", &one(status.dns.is_some().into()));
+        metric("config_version", "gauge", "Active version of the configuration.", &one(status.version.unwrap_or(0)));
+        if let Some(dns) = &status.dns {
+            let label = |(status, count): (&String, &u64)| (format!("{{status=\"{status}\"}}"), count.to_string());
+            let queries: Vec<_> = dns.queries.iter().map(label).collect();
+            metric("queries_total", "counter", "Answered queries by what happened to them.", &queries);
+            metric("dns_uptime_seconds", "gauge", "Time since the start of the DNS process.", &one(dns.uptime));
+            metric("dns_config_version", "gauge", "Version that the DNS process uses.", &one(dns.version));
+            metric("policy_names", "gauge", "Different names in the policy.", &one(dns.names as u64));
+            metric("paused_groups", "gauge", "Groups for which nothing is blocked.", &one(dns.paused.len() as u64));
+            metric("log_skipped_total", "counter", "Queries that are missing in the log.", &one(dns.skipped));
+            metric("log_failing", "gauge", "Whether the log cannot be written.", &one(dns.failing.into()));
+        }
+        // Names of lists consist of letters, digits, - and _.
+        let copies =
+            status.lists.iter().filter_map(|list| Some((format!("{{list=\"{}\"}}", list.name), list.copy.as_ref()?)));
+        let copies: Vec<_> = copies.collect();
+        let names: Vec<_> = copies.iter().map(|(label, copy)| (label.clone(), copy.names.to_string())).collect();
+        let loaded: Vec<_> = copies.iter().map(|(label, copy)| (label.clone(), copy.loaded.to_string())).collect();
+        metric("list_names", "gauge", "Names on a list.", &names);
+        metric("list_loaded_timestamp_seconds", "gauge", "When the copy of a list was loaded.", &loaded);
+        metric(
+            "list_update_failures",
+            "gauge",
+            "Failed updates since the last success.",
+            &one(status.updates.failures.into()),
+        );
+        Ok(text)
+    }
+
+    fn queries(&self, search: &Search, out: Out) -> Result<(), Failure> {
+        let directory = self.store.log();
+        let broken = |error: io::Error| Failure::new(500, format!("{}: {error}", directory.display()));
+        let flush = || match self.store.link().ask::<()>(&Request::Flush) {
+            // Then the files are complete anyway.
+            Ok(()) | Err(LinkError::NotRunning) => Ok(()),
+            Err(error) => Err(Failure::from(error)),
+        };
+        let list = || match files(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            result => result.map_err(broken),
+        };
+        flush()?;
+        let mut found: VecDeque<Record> = VecDeque::new();
+        let mut last: Option<(PathBuf, Reader<File>)> = None;
+        // The latest file first. The oldest queries of a file are at its start, so it is read to its
+        // end, but only as many lines are kept as are still missing.
+        for (hour, path) in list()?.into_iter().rev() {
+            let missing = search.limit - found.len();
+            if missing == 0 && (last.is_some() || !search.follow) {
+                break;
+            }
+            // Removed because of its age in the meantime, or damaged: the others still count.
+            let Ok(mut reader) = File::open(&path).and_then(|file| Reader::new(file, hour)) else { continue };
+            let mut here = VecDeque::new();
+            let keep = |record: Record| {
+                if missing > 0 && matches(search, &record) {
+                    if here.len() == missing {
+                        here.pop_front();
+                    }
+                    here.push_back(record);
+                }
+                true
+            };
+            reader.read(keep).map_err(broken)?;
+            here.append(&mut found);
+            found = here;
+            last.get_or_insert((path, reader));
+        }
+        let mut names = Names { store: &self.store, known: HashMap::new() };
+        // Also without a line: the reader should know that the search is running.
+        if !out(names.lines(found)) || !search.follow {
+            return Ok(());
+        }
+        loop {
+            std::thread::sleep(LOOK);
+            // The DNS process may be restarting. Its queries show up later.
+            let _ = flush();
+            // Before reading: if there is a later file, the one before it is complete.
+            let files = list()?;
+            let mut new = VecDeque::new();
+            let mut take = |record: Record| {
+                if matches(search, &record) {
+                    new.push_back(record);
+                }
+                true
+            };
+            if let Some((_, reader)) = &mut last {
+                reader.read(&mut take).map_err(broken)?;
+            }
+            let place = last.as_ref().and_then(|(path, _)| files.iter().position(|(_, other)| other == path));
+            let later = match (&last, place) {
+                (None, _) => 0,
+                (Some(_), Some(place)) => place + 1,
+                // It was removed, so all others are later ones.
+                (Some(_), None) => 0,
+            };
+            for (hour, path) in files.into_iter().skip(later) {
+                // Not even its start is written yet: next time.
+                let Ok(mut reader) = File::open(&path).and_then(|file| Reader::new(file, hour)) else { break };
+                reader.read(&mut take).map_err(broken)?;
+                last = Some((path, reader));
+            }
+            let mut lines = names.lines(new);
+            if lines.is_empty() {
+                // Shows whether anybody is still there.
+                lines.push(b'\n');
+            }
+            if !out(lines) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn json(value: &impl Serialize, out: Out) -> Result<(), Failure> {
+    out(serde_json::to_vec(value).map_err(|error| Failure::new(500, error))?);
+    Ok(())
+}
+
+fn matches(search: &Search, record: &Record) -> bool {
+    search.client.is_none_or(|client| record.client == Some(client.to_canonical()))
+        && search.status.is_none_or(|status| record.status == status)
+        && search
+            .name
+            .as_ref()
+            .is_none_or(|text| record.name.as_ref().is_some_and(|name| name.to_string().contains(text.as_str())))
+}
+
+/// Names the causes of log lines with the configuration that was active at that moment.
+struct Names<'a> {
+    store: &'a Store,
+    known: HashMap<u64, Option<Config>>,
+}
+
+impl Names<'_> {
+    fn lines(&mut self, records: impl IntoIterator<Item = Record>) -> Vec<u8> {
+        let mut text = Vec::new();
+        for record in records {
+            if self.known.len() >= REMEMBERED && !self.known.contains_key(&record.version) {
+                self.known.clear();
+            }
+            let load = || self.store.version(record.version).ok().map(|(config, _)| config);
+            let config = self.known.entry(record.version).or_insert_with(load);
+            let line = Line {
+                time: record.time,
+                client: record.client.map(|client| client.to_string()),
+                name: record.name.map(|name| name.to_string()),
+                qtype: type_name(record.qtype),
+                status: record.status.word().into(),
+                code: record.rcode,
+                reason: Reason::new(record.cause, config.as_ref()),
+                micros: record.micros,
+            };
+            // A line of numbers and texts can always be written.
+            if serde_json::to_writer(&mut text, &line).is_ok() {
+                text.push(b'\n');
+            }
+        }
+        text
+    }
+}

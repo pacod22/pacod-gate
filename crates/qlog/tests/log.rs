@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pacod_gate_qlog::{Cause, Entry, Level, Log, Record, Settings, Status, files, read_file};
+use pacod_gate_qlog::{Cause, Entry, Level, Log, Reader, Record, Settings, Status, files, read_file};
 use pacod_gate_wire::Name;
 
 const HOUR: i64 = 3_600_000;
@@ -47,6 +47,7 @@ fn entry<'a>(time: i64, client: &str, name: &'a Name) -> Entry<'a> {
         status: Status::Blocked,
         rcode: 3,
         cause: Cause::List(2),
+        version: 7,
         micros: 1500,
     }
 }
@@ -88,6 +89,7 @@ fn a_query_is_stored_with_everything() {
         status: Status::Blocked,
         rcode: 3,
         cause: Cause::List(2),
+        version: 7,
         micros: 1500,
     };
     assert_eq!(records[0], first);
@@ -209,7 +211,7 @@ fn a_damaged_file_is_read_up_to_the_damage() {
     let whole = fs::read(&files[0].1).expect("read");
     let count = |bytes: &[u8]| {
         let mut count = 0;
-        let result = read_file(bytes, START, |_| {
+        let result = read_file(std::io::Cursor::new(bytes), START, |_| {
             count += 1;
             true
         });
@@ -240,4 +242,57 @@ fn a_disk_that_cannot_be_written_stops_only_the_log() {
     }
     let counters = log.counters();
     assert!(counters.failing && counters.skipped > 0, "{counters:?}");
+}
+
+#[test]
+fn each_query_names_the_version_of_its_configuration() {
+    let place = Place::new();
+    let log = place.log(Level::Full, 1 << 20);
+    let name = name("a.example");
+    let versions = [0, 1, 1, 2, 1, u64::MAX];
+    for version in versions {
+        log.add(&Entry { version, ..entry(START, "192.0.2.1", &name) });
+    }
+    drop(log);
+    let (records, _) = read(&place.0);
+    assert_eq!(records.iter().map(|record| record.version).collect::<Vec<_>>(), versions);
+}
+
+/// The live view reads a file while it grows.
+#[test]
+fn a_reader_continues_where_it_stopped() {
+    let place = Place::new();
+    let log = place.log(Level::Full, 1 << 20);
+    let wait = std::time::Duration::from_secs(20);
+    let mut reader = None;
+    for number in 0..5 {
+        for text in ["same.example".to_string(), format!("n{number}.example")] {
+            log.add(&entry(START + number, "192.0.2.1", &name(&text)));
+        }
+        log.flush(wait);
+        let reader = reader.get_or_insert_with(|| {
+            let (hour, path) = files(&place.0).expect("readable").remove(0);
+            Reader::new(File::open(path).expect("there"), hour).expect("sound")
+        });
+        let mut found = Vec::new();
+        let add = |record: Record| {
+            found.push(record.name.expect("a name").to_string());
+            true
+        };
+        reader.read(add).expect("readable");
+        assert_eq!(found, ["same.example".to_string(), format!("n{number}.example")]);
+    }
+}
+
+#[test]
+fn the_level_changes_at_once() {
+    let place = Place::new();
+    let log = place.log(Level::Full, 1 << 20);
+    let name = name("a.example");
+    log.add(&entry(START, "192.0.2.1", &name));
+    log.configure(Level::Anonymous, 7, 1 << 20);
+    log.add(&entry(START, "192.0.2.1", &name));
+    drop(log);
+    let (records, _) = read(&place.0);
+    assert_eq!(records.iter().map(|record| record.name.is_some()).collect::<Vec<_>>(), [true, false]);
 }

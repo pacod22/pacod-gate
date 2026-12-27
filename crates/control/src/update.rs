@@ -40,16 +40,27 @@ pub struct Copy {
 }
 
 /// What came of one list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
 pub enum Outcome {
     /// The provider has nothing new.
     Unchanged,
     /// There is a new copy.
     New(Copy),
-    /// More than half would change, so somebody must confirm it: names now, added and removed.
-    NeedsConfirmation(u64, u64, u64),
+    /// More than half would change, so somebody must confirm it.
+    NeedsConfirmation {
+        /// Names in the copy in use.
+        names: u64,
+        /// How many would be added.
+        added: u64,
+        /// How many would be removed.
+        removed: u64,
+    },
     /// The old copy stays in use.
-    Failed(String),
+    Failed {
+        /// Why.
+        error: String,
+    },
 }
 
 /// The results of the last attempts.
@@ -62,7 +73,7 @@ pub struct Attempts {
 }
 
 /// What an update has done.
-#[derive(Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Updated {
     /// Each list by its name.
     pub lists: Vec<(String, Outcome)>,
@@ -93,7 +104,7 @@ impl<'a> Updater<'a> {
             let _lock = self.lock()?;
             for list in missing {
                 match self.load(&config, list, false) {
-                    Outcome::Failed(what) => return Err(Error::List(list.name.clone(), what)),
+                    Outcome::Failed { error } => return Err(Error::List(list.name.clone(), error)),
                     _ => continue,
                 }
             }
@@ -112,7 +123,7 @@ impl<'a> Updater<'a> {
         let mut failed = false;
         for list in &config.list {
             let outcome = self.load(&config, list, confirmed);
-            failed |= matches!(outcome, Outcome::Failed(_));
+            failed |= matches!(outcome, Outcome::Failed { .. });
             updated.lists.push((list.name.clone(), outcome));
         }
         // Also after a stop between loading and applying: the policy is older than a copy.
@@ -164,7 +175,7 @@ impl<'a> Updater<'a> {
     }
 
     fn load(&self, config: &Config, list: &List, confirmed: bool) -> Outcome {
-        self.try_load(config, list, confirmed).unwrap_or_else(Outcome::Failed)
+        self.try_load(config, list, confirmed).unwrap_or_else(|error| Outcome::Failed { error })
     }
 
     fn try_load(&self, config: &Config, list: &List, confirmed: bool) -> Result<Outcome, String> {
@@ -203,7 +214,7 @@ impl<'a> Updater<'a> {
                 return Ok(Outcome::Unchanged);
             }
             if !confirmed && (added + removed) * 2 > old.names {
-                return Ok(Outcome::NeedsConfirmation(old.names, added, removed));
+                return Ok(Outcome::NeedsConfirmation { names: old.names, added, removed });
             }
         }
         self.store.replace_list(&list.name, &clean, &copy).map_err(text)?;

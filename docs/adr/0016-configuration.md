@@ -13,6 +13,4 @@
 7. A list that is not loaded yet is a warning for `check` and an error for `apply`: otherwise a new installation would run without protection and not say so.
 8. Each version is a directory with configuration and policy. It is written completely, then renamed; the link `current` is replaced in one step. Five versions are kept.
 
-## Not yet done
-
-Until the socket between `control` and `dns` exists (3.4), `dns` reads a new version only when it starts.
+`dns` uses a new version at once since work package 3.4; see 0019.

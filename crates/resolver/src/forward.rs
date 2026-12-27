@@ -20,7 +20,7 @@ type Waiting = watch::Receiver<Option<Arc<Reply>>>;
 /// Answers questions from the cache or from upstream.
 pub struct Forwarder {
     cache: Cache,
-    upstream: Upstream,
+    upstream: RwLock<Arc<Upstream>>,
     /// Servers for single domains. Entries are only added, so that a number, which is also part of
     /// every key in the cache, never gets another meaning.
     others: RwLock<Vec<(SocketAddr, Arc<Upstream>)>>,
@@ -33,10 +33,21 @@ impl Forwarder {
     pub fn new(cache: usize, upstream: Upstream) -> Forwarder {
         Forwarder {
             cache: Cache::new(cache, STALE),
-            upstream,
+            upstream: RwLock::new(Arc::new(upstream)),
             others: RwLock::default(),
             running: Mutex::new(HashMap::new()),
             start: Instant::now(),
+        }
+    }
+
+    /// Asks other upstream servers from now on. Stored answers are forgotten, because the new servers
+    /// may answer differently on purpose. Does nothing if the servers are the same.
+    pub fn replace(&self, servers: &[SocketAddr]) {
+        let mut upstream = self.upstream.write().unwrap_or_else(PoisonError::into_inner);
+        if !upstream.servers().eq(servers.iter().copied()) {
+            *upstream = Arc::new(Upstream::new(servers.iter().copied()));
+            // While nobody can store an answer; see `ask`.
+            self.cache.clear();
         }
     }
 
@@ -85,8 +96,9 @@ impl Forwarder {
         };
         // Also when this future is dropped halfway.
         let _entry = Entry { running: &self.running, ask };
+        let main = self.upstream.read().unwrap_or_else(PoisonError::into_inner).clone();
         let reply = match usize::from(ask.source).checked_sub(1) {
-            None => self.upstream.ask(&ask).await?,
+            None => main.ask(&ask).await?,
             Some(index) => {
                 let other = self.others.read().unwrap_or_else(PoisonError::into_inner).get(index)?.1.clone();
                 other.ask(&ask).await?
@@ -94,7 +106,11 @@ impl Forwarder {
         };
         let reply = Arc::new(reply);
         if let Some(ttl) = reply.info.ttl {
-            self.cache.put(&key(&ask), self.now(), ttl.min(LONGEST), &reply.message);
+            // An answer of servers that were replaced in the meantime is not kept.
+            let current = self.upstream.read().unwrap_or_else(PoisonError::into_inner);
+            if ask.source != 0 || Arc::ptr_eq(&main, &current) {
+                self.cache.put(&key(&ask), self.now(), ttl.min(LONGEST), &reply.message);
+            }
         }
         sender.send_replace(Some(reply.clone()));
         Some(reply)

@@ -1,12 +1,34 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
-use pacod_gate_policy::{Action, BlockAnswer, Cause, Decision, Policy, Route, stays_local};
+use pacod_gate_policy::{Action, BlockAnswer, Cause, Decision, Matches, Policy, Route, stays_local};
 use pacod_gate_wire::{Header, Name, Question, Records, qtype};
 
+const ALLOWED: Route =
+    Route::Decided(Decision { action: Action::Allow, cause: Cause::Default, answer: BlockAnswer::Null });
+
 /// The policy for one client.
-pub(crate) struct Judge {
+pub(crate) struct Judge<'a> {
     pub(crate) policy: Option<Arc<Policy>>,
     pub(crate) group: u8,
+    /// Nothing is blocked for this group at the moment.
+    pub(crate) paused: bool,
+    /// Where each step is noted, for an explanation.
+    pub(crate) steps: Option<&'a RefCell<Vec<Step>>>,
+}
+
+/// A name that was judged on the way to an answer.
+#[derive(Clone, Debug)]
+pub struct Step {
+    /// The name: the one in the question, or one that it leads to.
+    pub name: Name,
+    /// What the policy says, also while it is paused.
+    pub route: Route,
+    /// Everything that applies to a public name, also what is overruled.
+    pub matches: Matches,
+    /// It is blocked, but this does not count, because a rule or an allowing list names the name
+    /// that leads here.
+    pub overruled: bool,
 }
 
 /// What a CNAME chain in an answer from another server means.
@@ -21,15 +43,28 @@ pub(crate) enum Finding {
     Continue(Name),
 }
 
-impl Judge {
+impl Judge<'_> {
     pub(crate) fn route(&self, name: &Name, qtype: u16, redirect: bool) -> Route {
+        let route = self.policy_route(name, qtype, redirect);
+        if let Some(steps) = self.steps {
+            let matches = match (&route, &self.policy) {
+                (Route::Decided(_), Some(policy)) => policy.matches(self.group, name, qtype),
+                _ => Matches::default(),
+            };
+            steps.borrow_mut().push(Step { name: *name, route, matches, overruled: false });
+        }
+        match route {
+            // Zones, own records and redirections stay as they are: they are no filter.
+            Route::Decided(decision) if self.paused && decision.action == Action::Block => ALLOWED,
+            _ => route,
+        }
+    }
+
+    fn policy_route(&self, name: &Name, qtype: u16, redirect: bool) -> Route {
         match &self.policy {
             Some(policy) => policy.route(self.group, name, qtype, redirect),
             None if stays_local(name, qtype) => Route::Missing(None),
-            None => {
-                let answer = BlockAnswer::Null;
-                Route::Decided(Decision { action: Action::Allow, cause: Cause::Default, answer })
-            }
+            None => ALLOWED,
         }
     }
 
@@ -55,6 +90,11 @@ impl Judge {
                     let blocks = decision.action == Action::Block && decision.cause != Cause::Default;
                     if asked.cause == Cause::Default && blocks {
                         return Finding::Blocked(decision);
+                    }
+                    if let Some(steps) = self.steps.filter(|_| blocks)
+                        && let Some(step) = steps.borrow_mut().last_mut()
+                    {
+                        step.overruled = true;
                     }
                 }
                 // The server of a zone is trusted, but it does not know who may see what.
