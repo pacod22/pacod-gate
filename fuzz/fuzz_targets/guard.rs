@@ -7,7 +7,7 @@ use pacod_gate_wire::Name;
 
 fuzz_target!(|data: &[u8]| {
     let name = Name::from_text("a.example").expect("a name");
-    let open = Guard { rebinding: false, private_names: Vec::new(), networks: Vec::new() };
+    let open = Guard { rebinding: false, ..Guard::default() };
     assert_eq!(open.object(&name, data, true), None);
     let everything = vec!["0.0.0.0/0".parse().expect("a network"), "::/0".parse().expect("a network")];
     let closed = Guard { networks: everything, ..Guard::default() };

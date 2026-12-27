@@ -14,11 +14,58 @@ pub struct Guard {
     pub private_names: Vec<Name>,
     /// Addresses that nobody shall reach.
     pub networks: Vec<Network>,
+    /// Names that are answered before everything else.
+    pub specials: Specials,
 }
 
 impl Default for Guard {
     fn default() -> Guard {
-        Guard { rebinding: true, private_names: Vec::new(), networks: Vec::new() }
+        Guard { rebinding: true, private_names: Vec::new(), networks: Vec::new(), specials: Specials::default() }
+    }
+}
+
+/// Names with which programs ask whether this network wants its own DNS server to be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Special {
+    /// Firefox: "does not exist" keeps it from using another server without being told to.
+    Firefox,
+    /// iCloud Private Relay: "does not exist" switches it off in this network, and the device says so.
+    PrivateRelay,
+    /// `resolver.arpa`: where the encrypted server of this network is (RFC 9462). Always answered here,
+    /// because another server would name itself.
+    Resolver,
+}
+
+/// Which special names are answered here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Specials {
+    /// [`Special::Firefox`]
+    pub firefox: bool,
+    /// [`Special::PrivateRelay`]
+    pub private_relay: bool,
+}
+
+impl Default for Specials {
+    fn default() -> Specials {
+        Specials { firefox: true, private_relay: true }
+    }
+}
+
+impl Specials {
+    /// Whether the name is one of them.
+    pub fn find(&self, name: &Name) -> Option<Special> {
+        const RESOLVER: &[u8] = b"\x08resolver\x04arpa\0";
+        let found = match name.as_bytes() {
+            b"\x13use-application-dns\x03net\0" => (self.firefox, Special::Firefox),
+            b"\x04mask\x06icloud\x03com\0" | b"\x07mask-h2\x06icloud\x03com\0" => {
+                (self.private_relay, Special::PrivateRelay)
+            }
+            bytes if bytes.ends_with(RESOLVER) && name.suffixes().any(|suffix| suffix == RESOLVER) => {
+                (true, Special::Resolver)
+            }
+            _ => return None,
+        };
+        found.0.then_some(found.1)
     }
 }
 

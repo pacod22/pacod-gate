@@ -296,3 +296,31 @@ fn the_level_changes_at_once() {
     let (records, _) = read(&place.0);
     assert_eq!(records.iter().map(|record| record.name.is_some()).collect::<Vec<_>>(), [true, false]);
 }
+
+#[test]
+fn every_cause_is_stored() {
+    let causes = [
+        Cause::None,
+        Cause::Default,
+        Cause::Rule(0),
+        Cause::Rule(u32::MAX),
+        Cause::List(63),
+        Cause::Zone(255),
+        Cause::Redirect(300),
+        Cause::Private,
+        Cause::Network(255),
+        Cause::Firefox,
+        Cause::PrivateRelay,
+        Cause::Resolver,
+    ];
+    let place = Place::new();
+    let log = place.log(Level::Full, 1 << 20);
+    let name = name("a.example");
+    for (number, cause) in (0..).zip(causes) {
+        log.add(&Entry { cause, ..entry(START + number, "192.0.2.1", &name) });
+    }
+    drop(log);
+    let (records, _) = read(&place.0);
+    assert_eq!(records.iter().map(|record| record.cause).collect::<Vec<_>>(), causes);
+    assert!(records.iter().all(|record| record.micros == 1500 && record.rcode == 3));
+}

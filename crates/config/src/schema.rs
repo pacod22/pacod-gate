@@ -86,11 +86,21 @@ pub struct Protection {
     pub private_names: Vec<String>,
     /// Networks whose addresses are refused in every answer of public servers.
     pub block_networks: Vec<String>,
+    /// Tells Firefox not to use another DNS server without being told to.
+    pub firefox_canary: bool,
+    /// Tells Apple devices that iCloud Private Relay is not available here.
+    pub private_relay: bool,
 }
 
 impl Default for Protection {
     fn default() -> Protection {
-        Protection { rebinding: true, private_names: Vec::new(), block_networks: Vec::new() }
+        Protection {
+            rebinding: true,
+            private_names: Vec::new(),
+            block_networks: Vec::new(),
+            firefox_canary: true,
+            private_relay: true,
+        }
     }
 }
 

@@ -23,3 +23,15 @@ After work packages 4.1 to 4.3, with UDP and a signed zone in which each answer 
 PLAN.md assumes 867,805 names and allows 12 MB idle and 20 MB after 1.5 million queries. The largest list is above the idle target. It was not measured with DNS over TLS.
 
 Stopping `control` at 20,000 queries per second lost none of 200,000 queries. Without a limit for the sender, 0.03 to 0.07 % of the queries were lost, because the sender was faster than the socket could be read.
+
+### Phase 5, work packages 5.2 and 5.6
+
+CPU time of `dns` for each query, one thread, fixed rate, five rounds alternating between the program before phase 5 and the one with both work packages:
+
+| Queries | Before | With 5.2 and 5.6 | Difference |
+| --- | --- | --- | --- |
+| From the cache | 8,123 ns | 8,290 ns | 2.1 % |
+| Blocked | 8,226 ns | 8,280 ns | 0.7 % |
+| New | 32,866 ns | 33,866 ns | 3.0 % |
+
+The rounds differ by up to 10 % for the first two rows and by up to 20 % for new names, so the differences are not certain. The gate of phase 5 allows 10 % for all functions together and stays open until all of them exist.

@@ -324,6 +324,9 @@ fn show_explained(explained: &Explained) -> String {
     if matches!(explained.reason.kind.as_str(), "private-address" | "network") {
         text += &format!("the answer contains an address that is refused: {}\n", explained.reason);
     }
+    if matches!(explained.reason.kind.as_str(), "firefox-canary" | "private-relay" | "designated-resolver") {
+        text += &format!("this program answers the name itself: {}\n", explained.reason);
+    }
     if let Some(problem) = &explained.problem {
         text += &format!("the signatures of the answer are wrong or missing (DNSSEC): {}\n", printable(problem));
     }

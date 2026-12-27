@@ -83,9 +83,14 @@ fn two_sockets_share_an_address() {
 
 #[test]
 fn ipv4_and_ipv6_can_have_the_same_port() {
-    let v6 = listen("[::]:0".parse().expect("an address")).expect("a listener");
-    let port = v6.local_addr().expect("an address").port();
-    listen(SocketAddr::new([0, 0, 0, 0].into(), port)).expect("IPv4 is free");
+    // Another program may have the port for IPv4. That does not happen many times in a row, but if IPv6
+    // took both, it would happen each time.
+    let found = (0..20).any(|_| {
+        let v6 = listen("[::]:0".parse().expect("an address")).expect("a listener");
+        let port = v6.local_addr().expect("an address").port();
+        listen(SocketAddr::new([0, 0, 0, 0].into(), port)).is_ok()
+    });
+    assert!(found, "IPv4 is free");
 }
 
 #[test]

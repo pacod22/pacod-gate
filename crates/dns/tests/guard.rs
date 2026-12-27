@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Fake, exchange, records, request, upstream};
-use pacod_gate_dns::{Guard, Server, Settings};
+use pacod_gate_dns::{Guard, Server, Settings, Specials};
 use pacod_gate_policy::{Action, BlockAnswer, Compiler, Group, Policy, Rule, Zone};
 use pacod_gate_wire::{Builder, HEADER, Header, Name, Query, qtype};
 
@@ -167,5 +167,46 @@ fn hints_that_cannot_be_read_are_refused() {
         builder.record(1, &owner, qtype::HTTPS, 1, 60, |builder| builder.bytes(data)).expect("room");
         let length = builder.finish();
         assert!(guard.object(&owner, &out[..length], true).is_some(), "{data:?}");
+    }
+}
+
+/// Work package 5.6: each special name is answered here, before everything else. The first two kinds can
+/// be switched off. `resolver.arpa` never leaves this network, because another server would name itself.
+#[test]
+fn special_names() {
+    let fake = upstream(|query, _| vec![common::answer(query, 1, 300, 0x8180)]);
+    let asked = || fake.udp.load(std::sync::atomic::Ordering::SeqCst);
+    let server = Server::start(&settings(&fake, 3, Guard::default())).expect("the server starts");
+    server.handle().pause(vec![(0, Instant::now() + Duration::from_secs(60))]);
+    let (missing, passed) = ((3, 0), (0, 1));
+    let firefox = ["Use-Application-DNS.net"];
+    let relay = ["mask.icloud.com", "mask-h2.icloud.com"];
+    let resolver = ["resolver.arpa", "_dns.resolver.arpa"];
+    let types = [qtype::A, qtype::AAAA, qtype::HTTPS, qtype::SVCB];
+    for qtype in types {
+        for name in firefox.iter().chain(&relay) {
+            assert_eq!(ask(&server, name, qtype), missing, "{name} {qtype}");
+        }
+        for name in resolver {
+            assert_eq!(ask(&server, name, qtype), EMPTY, "{name} {qtype}");
+        }
+    }
+    assert_eq!(asked(), 0, "nobody else is asked");
+    for name in ["www.use-application-dns.net", "icloud.com", "xresolver.arpa.example", "mask.icloud.com.example"] {
+        assert_eq!(ask(&server, name, qtype::A), passed, "{name}");
+    }
+    for (firefox_on, relay_on) in [(true, false), (false, true), (false, false)] {
+        let specials = Specials { firefox: firefox_on, private_relay: relay_on };
+        server.handle().activate(&settings(&fake, 4, Guard { specials, ..Guard::default() })).expect("activated");
+        for (names, on) in [(&firefox[..], firefox_on), (&relay, relay_on)] {
+            for name in names {
+                assert_eq!(ask(&server, name, qtype::A), if on { missing } else { passed }, "{name}");
+            }
+        }
+        let before = asked();
+        for qtype in types {
+            assert_eq!(ask(&server, resolver[1], qtype), EMPTY);
+        }
+        assert_eq!(asked(), before, "resolver.arpa stays here");
     }
 }

@@ -429,7 +429,7 @@ fn refused_addresses_are_explained() {
     assert!(world.apply(&[], SERVER).status.success());
     let control = Role::start(&world, CONTROL);
     control.wait_for("started");
-    let (_server, _) = dns(&world);
+    let (_server, address) = dns(&world);
     let explain = |world: &World| text(&world.run(&["explain", "a.example", "--client", "127.0.0.1"]));
     let found = explain(&world);
     assert!(found.contains("refused: private address from a public server (protection.rebinding)"), "{found}");
@@ -438,6 +438,12 @@ fn refused_addresses_are_explained() {
     assert!(world.apply(&[], SERVER).status.success());
     let found = explain(&world);
     assert!(found.contains("refused: network 2 (127.0.0.0/8)"), "{found}");
+    ask(&address, "a.example");
+    let log = text(&world.run(&["log", "--status", "blocked"]));
+    assert!(log.contains(" a.example blocked by network 2 (127.0.0.0/8)\n"), "{log}");
+    ask(&address, "mask.icloud.com");
+    let log = text(&world.run(&["log", "--status", "local"]));
+    assert!(log.contains(" mask.icloud.com local by special name of iCloud Private Relay"), "{log}");
     world.protection = open;
     assert!(world.apply(&[], SERVER).status.success());
     assert!(explain(&world).contains("answer: A 127.0.0.1"));

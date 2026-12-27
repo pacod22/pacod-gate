@@ -13,7 +13,7 @@ use crate::update::{Attempts, Copy};
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Reason {
     /// `none`, `default`, `rule`, `list`, `zone`, `redirect`, `safe-search`,
-    /// `private-address` or `network`.
+    /// `private-address`, `network`, `firefox-canary`, `private-relay` or `designated-resolver`.
     pub kind: String,
     /// The number of the entry, counted from 1 as in messages about the configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,10 +35,15 @@ impl Reason {
             Cause::Redirect(number) => ("redirect", Some(number)),
             Cause::Private => ("private-address", None),
             Cause::Network(number) => ("network", Some(number)),
+            Cause::Firefox => ("firefox-canary", None),
+            Cause::PrivateRelay => ("private-relay", None),
+            Cause::Resolver => ("designated-resolver", None),
         };
         let index = number.unwrap_or(0) as usize;
         let text = config.and_then(|config| match cause {
-            Cause::None | Cause::Default | Cause::Private => None,
+            Cause::None | Cause::Default | Cause::Private | Cause::Firefox | Cause::PrivateRelay | Cause::Resolver => {
+                None
+            }
             Cause::Rule(_) => config.rule.get(index).map(|rule| rule.matches.clone()),
             Cause::List(_) => config.list.get(index).map(|list| list.name.clone()),
             Cause::Zone(_) => config.zone.get(index).map(|zone| zone.name.clone()),
@@ -59,6 +64,9 @@ impl fmt::Display for Reason {
             ("none", ..) => Ok(()),
             ("default", ..) => f.write_str("default of the group"),
             ("private-address", ..) => f.write_str("private address from a public server (protection.rebinding)"),
+            ("firefox-canary", ..) => f.write_str("special name of Firefox (protection.firefox_canary)"),
+            ("private-relay", ..) => f.write_str("special name of iCloud Private Relay (protection.private_relay)"),
+            ("designated-resolver", ..) => f.write_str("special name for encrypted DNS in this network"),
             ("list" | "zone", _, Some(text)) => write!(f, "{} {}", self.kind, printable(text)),
             (kind, Some(number), Some(text)) => write!(f, "{kind} {number} ({})", printable(text)),
             (kind, Some(number), None) => write!(f, "{kind} {number} of an earlier configuration"),

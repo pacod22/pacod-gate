@@ -76,6 +76,12 @@ pub enum Cause {
     Private,
     /// A blocked network.
     Network(u32),
+    /// The special name of Firefox.
+    Firefox,
+    /// The special names of iCloud Private Relay.
+    PrivateRelay,
+    /// `resolver.arpa`.
+    Resolver,
 }
 
 impl Cause {
@@ -89,6 +95,9 @@ impl Cause {
             Cause::Redirect(number) => (5, number),
             Cause::Private => (6, 0),
             Cause::Network(number) => (7, number),
+            Cause::Firefox => (8, 0),
+            Cause::PrivateRelay => (9, 0),
+            Cause::Resolver => (10, 0),
         }
     }
 
@@ -102,6 +111,9 @@ impl Cause {
             5 => Cause::Redirect(number),
             6 => Cause::Private,
             7 => Cause::Network(number),
+            8 => Cause::Firefox,
+            9 => Cause::PrivateRelay,
+            10 => Cause::Resolver,
             _ => return None,
         })
     }

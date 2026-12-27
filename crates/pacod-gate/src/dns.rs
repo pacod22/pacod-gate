@@ -13,7 +13,7 @@ use pacod_gate_control::{
     Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top,
     UpstreamState, listen,
 };
-use pacod_gate_dns::{Guard, Handle, Network, Server, Settings, Step};
+use pacod_gate_dns::{Guard, Handle, Network, Server, Settings, Specials, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
 use pacod_gate_resolver::tls::{self, Roots};
@@ -72,6 +72,10 @@ fn prepare(store: &Store, version: u64, roots: Option<Roots>) -> Result<Prepared
         rebinding: config.protection.rebinding,
         private_names: found.private_names,
         networks: networks(&found.block_networks)?,
+        specials: Specials {
+            firefox: config.protection.firefox_canary,
+            private_relay: config.protection.private_relay,
+        },
     };
     Ok(Prepared { config, settings, level: found.log })
 }

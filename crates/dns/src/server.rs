@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use crate::answer::{self, Transport};
 use crate::clients::{Clients, Identity};
-use crate::guard::{Guard, Objection};
+use crate::guard::{Guard, Objection, Special};
 use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
 use crate::network::Network;
@@ -641,6 +641,15 @@ impl Worker {
         let Ok(mut builder) = Builder::new(&mut joined[..], query.header.id, 0x8000, question) else {
             return failed(out);
         };
+        if let Some(special) = judge.guard.specials.find(&name) {
+            let (code, cause) = match special {
+                Special::Firefox => (rcode::NXDOMAIN, qlog::Cause::Firefox),
+                Special::PrivateRelay => (rcode::NXDOMAIN, qlog::Cause::PrivateRelay),
+                Special::Resolver => (rcode::NOERROR, qlog::Cause::Resolver),
+            };
+            *note = Note { status: Status::Local, cause, version };
+            return reply(answer::empty(request, query, code, out));
+        }
         *note = Note::failed(version);
         let mut code = rcode::NOERROR;
         let mut redirected = false;
