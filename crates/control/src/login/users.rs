@@ -5,14 +5,27 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::secret::{Password, Totp};
 use crate::audit::{Action, Actor, Audit, Change};
 
+/// An entry with a name of its own.
+pub(crate) trait Named {
+    fn name(&self) -> &str;
+}
+
+impl Named for User {
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// Longest file, in bytes.
 const MAX_FILE: u64 = 1 << 20;
-const MAX_USERS: usize = 100;
+/// Most entries of a file.
+const MOST: usize = 100;
 
 /// What somebody may do. Each one may also do what those before it may do.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -73,19 +86,19 @@ impl std::fmt::Debug for User {
     }
 }
 
-/// All users, as in their file.
+/// The entries of a file, for example all users.
 #[derive(Debug)]
-pub(crate) struct Users {
+pub(crate) struct Table<T> {
     path: PathBuf,
     pub audit: Audit,
-    pub list: Vec<User>,
+    pub list: Vec<T>,
 }
 
-impl Users {
+impl<T: Named + Clone + Serialize + DeserializeOwned> Table<T> {
     /// Reads the file. A damaged one is an error and not the same as no users: otherwise anybody could
     /// become the first administrator.
-    pub(crate) fn load(directory: &Path, audit: Audit) -> Result<Users, String> {
-        let path = directory.join("users.json");
+    pub(crate) fn load(directory: &Path, file: &str, audit: Audit) -> Result<Table<T>, String> {
+        let path = directory.join(file);
         let wrong = |what: String| format!("{}: {what}", path.display());
         let list = match File::open(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -97,38 +110,38 @@ impl Users {
                 serde_json::from_slice(&text).map_err(|_| wrong("it is damaged".into()))?
             }
         };
-        Ok(Users { path, audit, list })
+        Ok(Table { path, audit, list })
     }
 
-    pub(crate) fn get(&self, name: &str) -> Option<&User> {
-        self.list.iter().find(|user| user.name == name)
+    pub(crate) fn get(&self, name: &str) -> Option<&T> {
+        self.list.iter().find(|entry| entry.name() == name)
     }
 
     /// Changes what nobody needs to know: the last code that was used. If anything fails, nothing has
     /// changed.
-    pub(crate) fn note<T>(&mut self, change: impl FnOnce(&mut Vec<User>) -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn note<R>(&mut self, change: impl FnOnce(&mut Vec<T>) -> Result<R, String>) -> Result<R, String> {
         self.edit(None, change)
     }
 
-    /// Changes the users, and writes down who did it and what it was. `about` contains nothing secret.
+    /// Changes the entries, and writes down who did it and what it was. `about` contains nothing secret.
     pub(crate) fn change(
         &mut self,
         by: &Actor,
         about: String,
-        change: impl FnOnce(&mut Vec<User>) -> Result<(), String>,
+        change: impl FnOnce(&mut Vec<T>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.edit(Some((by, about)), change)
     }
 
-    fn edit<T>(
+    fn edit<R>(
         &mut self,
         told: Option<(&Actor, String)>,
-        change: impl FnOnce(&mut Vec<User>) -> Result<T, String>,
-    ) -> Result<T, String> {
+        change: impl FnOnce(&mut Vec<T>) -> Result<R, String>,
+    ) -> Result<R, String> {
         let mut list = self.list.clone();
         let result = change(&mut list)?;
-        if list.len() > MAX_USERS {
-            return Err(format!("at most {MAX_USERS} users are possible"));
+        if list.len() > MOST {
+            return Err(format!("at most {MOST} are possible"));
         }
         let write = || self.write(&list).map_err(|error| format!("{}: {error}", self.path.display()));
         match told {
@@ -143,7 +156,7 @@ impl Users {
     }
 
     /// In the directory itself, and never readable for anybody else, not even for a moment.
-    fn write(&self, list: &[User]) -> io::Result<()> {
+    fn write(&self, list: &[T]) -> io::Result<()> {
         let new = self.path.with_extension("new");
         match fs::remove_file(&new) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -157,7 +170,7 @@ impl Users {
     }
 }
 
-/// Whether a name can belong to a user.
+/// Whether a name can belong to a user or an app password.
 pub(crate) fn is_name(text: &str) -> bool {
     let good =
         |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_' | b'@');

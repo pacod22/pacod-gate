@@ -15,7 +15,7 @@ fuzz_target!(|text: &str| {
         assert!(["gate.test", "gate.test:443", "192.0.2.1", "192.0.2.1:443"].contains(&&*host));
         assert_eq!(origin.to_ascii_lowercase(), format!("https://{host}"));
     }
-    let paths = ["", "/v1/explain?", "/v1/pause?", "/v1/queries?", "/v1/lists/update?", "/v1/statistics?", "/v1/users/code?", "/v1/users?", "/v1/audit?", "/v1/firewall/note?"];
+    let paths = ["", "/v1/explain?", "/v1/pause?", "/v1/queries?", "/v1/lists/update?", "/v1/statistics?", "/v1/users/code?", "/v1/users?", "/v1/apps?", "/v1/audit?", "/v1/firewall/note?"];
     for method in ["GET", "POST", "PUT", "DELETE"] {
         for path in paths {
             if let Ok(call) = Call::parse(method, &format!("{path}{text}")) {

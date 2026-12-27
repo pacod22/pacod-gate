@@ -136,9 +136,12 @@ impl Service {
     /// Whoever chooses the provider of single sign-on decides who can log in, and whoever chooses where
     /// a file with a secret goes can read it. So this needs a new login like a change of users.
     fn permit_secrets(&self, caller: &Caller, call: &Call, body: &[u8]) -> Result<(), Failure> {
-        if !matches!(caller, Caller::User { recent: false, .. })
-            || !matches!(call, Call::Apply { .. } | Call::Rollback { .. })
-        {
+        let is_app = match caller {
+            Caller::Local { .. } | Caller::User { recent: true, .. } => return Ok(()),
+            Caller::User { recent: false, .. } => false,
+            Caller::App { .. } => true,
+        };
+        if !matches!(call, Call::Apply { .. } | Call::Rollback { .. }) {
             return Ok(());
         }
         let now = match self.store.active()? {
@@ -162,6 +165,10 @@ impl Service {
                 versions.any(|version| self.store.version(version).map_or(true, |(old, _)| changes(&old)))
             }
         };
+        if refused && is_app {
+            let what = "an app password cannot change [oidc], or a receiver with a secret file";
+            return Err(Failure::new(403, what));
+        }
         if refused {
             let what = "a change of [oidc], or of a receiver with a secret file, needs a new login, not older than five minutes";
             return Err(Failure::needs_login(what));
@@ -308,6 +315,19 @@ impl Service {
                     return Err(Failure::new(404, format!("there is no user {name}")));
                 }
                 entrance.logins.remove(by, &name).map_err(|error| Failure::new(500, error))?;
+                json(&(), out)
+            }
+            Call::Apps => json(&self.entrance()?.logins.apps(), out),
+            Call::AddApp { name, role, days } => {
+                let made = self.entrance()?.logins.add_app(by, &name, role, days);
+                json(&made.map_err(|error| Failure::new(422, error))?, out)
+            }
+            Call::RemoveApp { name } => {
+                let entrance = self.entrance()?;
+                if !entrance.logins.apps().iter().any(|app| app.name == name) {
+                    return Err(Failure::new(404, format!("there is no app password {name}")));
+                }
+                entrance.logins.remove_app(by, &name).map_err(|error| Failure::new(500, error))?;
                 json(&(), out)
             }
             Call::Audit { before, limit, known } => {

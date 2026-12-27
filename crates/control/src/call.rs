@@ -10,7 +10,7 @@ use pacod_gate_wire::Name;
 use crate::answers::Failure;
 use crate::audit::MAX_ENTRIES;
 use crate::link::MAX_PAUSE;
-use crate::login::{Caller, Role};
+use crate::login::{Caller, LONGEST_DAYS, Role};
 
 /// Longest path with its parameters.
 const MAX_PATH: usize = 4096;
@@ -82,6 +82,22 @@ pub enum Call {
     },
     /// `DELETE /v1/users`
     RemoveUser {
+        /// The name.
+        name: String,
+    },
+    /// `GET /v1/apps`: the app passwords, without the secrets.
+    Apps,
+    /// `POST /v1/apps`: a new one, which is shown only in this answer.
+    AddApp {
+        /// The name.
+        name: String,
+        /// What it may do.
+        role: Role,
+        /// For how long.
+        days: u32,
+    },
+    /// `DELETE /v1/apps`: it counts no more.
+    RemoveApp {
         /// The name.
         name: String,
     },
@@ -204,6 +220,16 @@ impl Call {
             ("POST", "/v1/users/code") => {
                 Call::Invite { name: parameters.needed("name")?, role: parameters.read("role", Role::parse)? }
             }
+            ("GET", "/v1/apps") => Call::Apps,
+            ("DELETE", "/v1/apps") => Call::RemoveApp { name: parameters.needed("name")? },
+            ("POST", "/v1/apps") => {
+                let days = |text: &str| number(text).filter(|days| (1..=LONGEST_DAYS as usize).contains(days));
+                Call::AddApp {
+                    name: parameters.needed("name")?,
+                    role: parameters.read("role", Role::parse)?.ok_or_else(|| missing("role"))?,
+                    days: parameters.read("days", days)?.ok_or_else(|| missing("days"))? as u32,
+                }
+            }
             ("GET", "/v1/audit") => {
                 let limit = parameters.read("limit", |text| number(text).filter(|limit| *limit <= MAX_ENTRIES))?;
                 let (at, hash) = (parameters.read("number", number)?, parameters.read("hash", hash)?);
@@ -226,7 +252,7 @@ impl Call {
                 Call::Statistics { count: count.unwrap_or(10) }
             }
             ("GET", "/metrics") => Call::Metrics,
-            (_, "/v1/settings" | "/v1/config/edit")
+            (_, "/v1/settings" | "/v1/config/edit" | "/v1/apps")
             | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
@@ -252,8 +278,9 @@ impl Call {
             Call::Config | Call::Check | Call::Apply { .. } | Call::Rollback { .. } => (Role::Administrator, false),
             Call::Settings | Call::Edit { .. } => (Role::Administrator, false),
             // It contains the differences of configurations.
-            Call::Users | Call::Audit { .. } => (Role::Administrator, false),
+            Call::Users | Call::Apps | Call::Audit { .. } => (Role::Administrator, false),
             Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit => (Role::Administrator, true),
+            Call::AddApp { .. } | Call::RemoveApp { .. } => (Role::Administrator, true),
             Call::NoteFirewall(_) => {
                 let local = matches!(caller, Caller::Local { .. });
                 let what = "only the command line on the machine changes the firewall";
@@ -262,13 +289,17 @@ impl Call {
         };
         match caller {
             Caller::Local { .. } => Ok(()),
-            Caller::User { role, .. } if *role < needed => {
+            Caller::User { role, .. } | Caller::App { role, .. } if *role < needed => {
                 Err(Failure::new(403, format!("this needs the role {}", needed.word())))
             }
             Caller::User { recent: false, .. } if only_recent => {
                 Err(Failure::needs_login("this needs a new login, not older than five minutes"))
             }
-            Caller::User { .. } => Ok(()),
+            // Whoever finds one must not be able to stay.
+            Caller::App { .. } if only_recent || matches!(self, Call::Users | Call::Apps) => {
+                Err(Failure::new(403, "an app password never manages users, app passwords or the audit log"))
+            }
+            Caller::User { .. } | Caller::App { .. } => Ok(()),
         }
     }
 
@@ -340,6 +371,19 @@ impl Call {
             }
             Call::RemoveUser { name } => {
                 let method = out.path("DELETE", "/v1/users");
+                out.add("name", name);
+                method
+            }
+            Call::Apps => out.path("GET", "/v1/apps"),
+            Call::AddApp { name, role, days } => {
+                let method = out.path("POST", "/v1/apps");
+                out.add("name", name);
+                out.add("role", role.word());
+                out.add("days", &days.to_string());
+                method
+            }
+            Call::RemoveApp { name } => {
+                let method = out.path("DELETE", "/v1/apps");
                 out.add("name", name);
                 method
             }

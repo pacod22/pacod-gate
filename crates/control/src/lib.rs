@@ -37,7 +37,7 @@ pub use fetch::Marks;
 pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
 };
-pub use login::{Account, Caller, Role};
+pub use login::{Account, AppPassword, Caller, NewAppPassword, Role};
 pub use oidc::ask_provider;
 #[cfg(fuzzing)]
 pub use oidc::fuzz_provider;

@@ -317,6 +317,30 @@ test('when a new login is needed, the page asks for it and goes on', async () =>
 	await admin.picture('code');
 	const code = await admin.run(`document.querySelector('dialog .secret').textContent`);
 	assert.ok(code.length > 10);
+	await admin.click('Close', 'dialog button');
+	assert.deepEqual(admin.problems, []);
+});
+
+test('an app password is shown once and can be ended', async () => {
+	await admin.open('users', 'Users');
+	await admin.fill('Program', 'home-assistant');
+	await admin.click('Create an app password');
+	await admin.shows('App password home-assistant');
+	const password = await admin.run(`document.querySelector('dialog .secret').textContent`);
+	assert.match(password, /^pgapp_[0-9a-f]{64}$/);
+	await admin.picture('app');
+	await admin.click('Close', 'dialog button');
+	await admin.until(`!document.querySelector('dialog') && !document.body.textContent.includes(${string(password)})`);
+	const status = () => admin.run(`fetch('/v1/status', { credentials: 'omit', headers: { authorization: 'Bearer ' + ${string(password)} } }).then((answer) => answer.status)`);
+	assert.equal(await status(), 200);
+	await admin.click('End', 'tr button');
+	await admin.click('End it', 'dialog button');
+	await admin.until(`document.body.textContent.includes('There is none.')`);
+	assert.equal(await status(), 401);
+	await admin.open('history', 'History');
+	await admin.shows('app password home-assistant was removed');
+	// The browser itself notes the refused request.
+	admin.problems.splice(0, admin.problems.length, ...admin.problems.filter((problem) => !problem.includes('401')));
 	assert.deepEqual(admin.problems, []);
 });
 

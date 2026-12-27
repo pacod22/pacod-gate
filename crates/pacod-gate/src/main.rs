@@ -56,6 +56,11 @@ Commands:
                 a new user needs a role
   user list | remove <name>
                 show who can log in; or remove somebody and end the sessions
+  app add <name> --role viewer|operator|administrator [--days <number>]
+                make a password with which a program uses the API, for 90 days unless you say
+                otherwise, at most 366; it is shown only once
+  app list | remove <name>
+                show the app passwords; or remove one, which stops it at once
   audit [--limit <number>] [--known <number>:<hash>]
                 show who changed what, and check that no entry was changed or is missing; with
                 --known, compare it with an entry that you have noted elsewhere

@@ -33,7 +33,7 @@ use crate::answers::Failure;
 use crate::api::{Answer, Timer, carry_out, collect, failed, respond};
 use crate::call::{Call, decode};
 use crate::io::Io;
-use crate::login::{Caller, Logins, Refused, Role, network};
+use crate::login::{Caller, Logins, Proof, Refused, Role, network};
 use crate::oidc::{Endpoints, authorization, discover, identify};
 use crate::service::Service;
 
@@ -541,6 +541,9 @@ async fn start(
     {
         return Ok(file);
     }
+    if request.headers().contains_key(header::AUTHORIZATION) {
+        return start_app(shared, session.is_some(), request).await;
+    }
     match (request.method().as_str(), &*path) {
         ("POST", "/v1/session") => {
             let login: Login = body(request).await?;
@@ -581,6 +584,43 @@ async fn start(
         }
         _ => {}
     }
+    start_call(shared, caller, Proof::Session(secret), request).await
+}
+
+/// A request with an app password. Whatever is wrong with it, a session never takes its place.
+async fn start_app(
+    shared: &Shared,
+    has_session: bool,
+    request: Request<Incoming>,
+) -> Result<Response<Answer>, Failure> {
+    if has_session {
+        return Err(Failure::new(400, "a request has either an app password or a session"));
+    }
+    let password = bearer(request.headers()).map(String::from);
+    let logins = &shared.entrance.logins;
+    let caller = password.as_deref().and_then(|password| logins.app(password));
+    let (Some(password), Some(caller)) = (password, caller) else {
+        return Err(Failure::new(401, "this app password is wrong, or it has ended"));
+    };
+    if matches!(request.uri().path(), "/v1/session" | "/v1/setup" | "/v1/login" | "/v1/oidc/start" | RETURN) {
+        return Err(Failure::new(403, "an app password is not for logins"));
+    }
+    start_call(shared, caller, Proof::App(password), request).await
+}
+
+/// The app password of a request. Exactly one, and in the one form that no browser sends by itself.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (kind, password) = values.next()?.to_str().ok()?.split_once(' ')?;
+    (values.next().is_none() && kind.eq_ignore_ascii_case("bearer")).then(|| password.trim())
+}
+
+async fn start_call(
+    shared: &Shared,
+    caller: Caller,
+    proof: Proof,
+    request: Request<Incoming>,
+) -> Result<Response<Answer>, Failure> {
     let address = request.uri().path_and_query().map_or("/", |address| address.as_str());
     let call = Call::parse(request.method().as_str(), address)?;
     // Before the body.
@@ -594,12 +634,12 @@ async fn start(
     } else {
         None
     };
-    let users = logins.clone();
+    let users = shared.entrance.logins.clone();
     let ending = shared.ending.subscribe();
     let goes_on = move || {
         let _held = &place;
         // Nobody waits for the end of a live view.
-        users.is_valid(&secret) && !(live.is_some() && *ending.borrow())
+        users.is_valid(&proof) && !(live.is_some() && *ending.borrow())
     };
     carry_out(shared.service.clone(), caller, call, request.into_body(), goes_on).await
 }
@@ -643,6 +683,11 @@ fn check_address<B>(names: &[String], local: SocketAddr, request: &Request<B>) -
             }
             _ => Ok(()),
         };
+    }
+    // Programs send no origin. No page can add an app password to a request without asking here first,
+    // which is refused, and with one, no cookie counts.
+    if !headers.contains_key(header::ORIGIN) && bearer(headers).is_some() {
+        return Ok(());
     }
     match one(header::ORIGIN).and_then(|origin| origin.strip_prefix("https://")) {
         Some(origin) if origin.eq_ignore_ascii_case(host) => Ok(()),
@@ -877,6 +922,12 @@ pub fn fuzz_web(host: &str, origin: &str, cookies: &str, content: &str) -> bool 
     let Ok(request) = request.header(header::COOKIE, cookies).body(()) else { return false };
     if let Some(secret) = cookie(request.headers(), COOKIE) {
         assert!(cookies.contains(&secret));
+    }
+    // With the same text as an app password, and without an origin.
+    let program = Request::post("/v1/pause").header(header::HOST, "gate.test").header(header::AUTHORIZATION, cookies);
+    if let Ok(program) = program.body(()) {
+        let good = check_address(&["gate.test".into()], ([192, 0, 2, 1], 443).into(), &program).is_ok();
+        assert_eq!(good, bearer(program.headers()).is_some());
     }
     check_address(&["gate.test".into()], ([192, 0, 2, 1], 443).into(), &request).is_ok()
 }

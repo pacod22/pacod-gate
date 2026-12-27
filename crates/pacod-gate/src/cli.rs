@@ -6,9 +6,9 @@ use std::net::IpAddr;
 
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
-    Account, Activated, Applied, Audited, Call, Caller, Checked, Explained, Failure, Finding, Firewall, Invited, Line,
-    MAX_ENTRIES, MAX_LINES, MAX_PAUSE, Outcome, Role, RolledBack, Search, Service, Shown, Status, Store, Tested,
-    Updated, date, is_running, printable, request,
+    Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, Explained, Failure, Finding, Firewall,
+    Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Role, RolledBack, Search, Service,
+    Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -52,6 +52,14 @@ impl Command {
                 let mut options = Options::parse(options, &[])?;
                 let role = options.read("--role", Role::parse)?;
                 options.end(Call::Invite { name: name.to_string(), role })?
+            }
+            ("app", ["list"]) => Command::Call(Call::Apps),
+            ("app", ["remove", name]) => Command::Call(Call::RemoveApp { name: name.to_string() }),
+            ("app", ["add", name, options @ ..]) => {
+                let mut options = Options::parse(options, &[])?;
+                let role = options.read("--role", Role::parse)??;
+                let days = options.read("--days", |text| text.parse().ok())?.unwrap_or(90);
+                options.end(Call::AddApp { name: name.to_string(), role, days })?
             }
             ("audit", ["accept"]) => Command::Call(Call::AcceptAudit),
             ("audit", options) => {
@@ -316,6 +324,33 @@ fn show(service: &Service, call: &Call) -> Finished {
                 invited.addresses.join(" or "),
                 invited.fingerprint
             ))
+        }
+        Call::Apps => {
+            let apps: Vec<AppPassword> = ask(service, call, Vec::new())?;
+            let line = |app: &AppPassword| {
+                let now = match app.now {
+                    None => ", counts no more".into(),
+                    Some(now) if now != app.role => format!(", now only {}", now.word()),
+                    Some(_) => String::new(),
+                };
+                let owner = app.owner.as_ref().map(|owner| format!(", of user {}", printable(owner)));
+                let (name, role, until) = (printable(&app.name), app.role.word(), time(app.until));
+                format!("{name}: {role}{now}, until {until}{}\n", owner.unwrap_or_default())
+            };
+            let text: String = apps.iter().map(line).collect();
+            say(if apps.is_empty() { "there is no app password\n" } else { &text })
+        }
+        Call::AddApp { name, .. } => {
+            let made: NewAppPassword = ask(service, call, Vec::new())?;
+            say(&format!(
+                "app password {name}: {}\nIt is shown only now, and counts until {}.\nPrograms send it with each request:  Authorization: Bearer <app password>\n",
+                made.password,
+                time(made.until)
+            ))
+        }
+        Call::RemoveApp { name } => {
+            let () = ask(service, call, Vec::new())?;
+            say(&format!("app password {name} counts no more\n"))
         }
         Call::Audit { .. } => show_audit(service, call),
         Call::NoteFirewall(_) => Ok(ask(service, call, Vec::new())?),

@@ -8,7 +8,7 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use common::gate::{Gate, NAME, PASSWORD, Person, config, cookie, start, totp};
+use common::gate::{Gate, NAME, PASSWORD, Person, Reply, config, cookie, start, totp};
 use common::role::{CONTROL, Role};
 use common::{World, text};
 use pacod_gate_control::{Call, Caller, Edited, Firewall, Role as Right, Search};
@@ -45,6 +45,9 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::AcceptAudit, Right::Administrator),
         (Call::Settings, Right::Administrator),
         (Call::Edit { base: None }, Right::Administrator),
+        (Call::Apps, Right::Administrator),
+        (Call::AddApp { name: "new".into(), role: Right::Viewer, days: 1 }, Right::Administrator),
+        (Call::RemoveApp { name: "nothing".into() }, Right::Administrator),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -67,10 +70,13 @@ fn calls() -> Vec<(Call, Right)> {
         Call::AcceptAudit => 17,
         Call::Settings => 18,
         Call::Edit { .. } => 19,
+        Call::Apps => 20,
+        Call::AddApp { .. } => 21,
+        Call::RemoveApp { .. } => 22,
         // Not even for administrators in the network; see below.
         Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..20), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..23), "a call is missing");
     calls
 }
 
@@ -240,7 +246,14 @@ fn a_live_view_ends_with_the_user_and_strangers_do_not_lock_out_the_administrato
 fn only_a_new_login_may_change_users() {
     for (call, _) in calls() {
         let old = Caller::User { name: "admin".into(), role: Right::Administrator, recent: false };
-        let needs_new = matches!(call, Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit);
+        let needs_new = matches!(
+            call,
+            Call::Invite { .. }
+                | Call::RemoveUser { .. }
+                | Call::AcceptAudit
+                | Call::AddApp { .. }
+                | Call::RemoveApp { .. }
+        );
         assert_eq!(call.permit(&old).err().map(|failure| failure.status), needs_new.then_some(403), "{call:?}");
         assert!(call.permit(&Caller::Local { uid: 0 }).is_ok());
     }
@@ -403,4 +416,222 @@ fn a_problem_of_the_api_stops_nothing_else_and_can_be_repaired() {
     drop(taken);
     control.wait_for(&format!("API on https://127.0.0.1:{port}"));
     status(&world, "server.api", false);
+}
+
+fn with_app(gate: &Gate, call: &Call, password: &str, more: &str, body: &str) -> Reply {
+    let ((method, path), host, length) = (call.address(), gate.host(), body.len());
+    gate.raw(&format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {password}\r\n{more}Connection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+    ))
+}
+
+fn app(gate: &Gate, name: &str, role: &str) -> String {
+    let said = gate.command(&["app", "add", name, "--role", role]);
+    let line = said.lines().next().expect("a line");
+    line.strip_prefix(&format!("app password {name}: ")).expect("the password").to_string()
+}
+
+/// Work package 6.6: what a program may do, without the headers that only browsers send.
+#[test]
+fn every_call_with_app_passwords() {
+    let gate = Gate::new();
+    let (config, person) = (config(), gate.person("admin", "administrator"));
+    let all =
+        [Right::Viewer, Right::Operator, Right::Administrator].map(|role| (role, app(&gate, role.word(), role.word())));
+    for (call, needed) in calls() {
+        let body = if matches!(call, Call::Check | Call::Apply { .. }) { &config } else { "" };
+        let never = matches!(
+            call,
+            Call::Users
+                | Call::Invite { .. }
+                | Call::RemoveUser { .. }
+                | Call::AcceptAudit
+                | Call::Apps
+                | Call::AddApp { .. }
+                | Call::RemoveApp { .. }
+        );
+        for (role, password) in &all {
+            let reply = with_app(&gate, &call, password, "", body);
+            assert_eq!(
+                reply.status == 403,
+                never || *role < needed,
+                "{call:?} as {role:?}: {} {}",
+                reply.status,
+                reply.body
+            );
+            assert_ne!(reply.status, 401, "{call:?}");
+        }
+    }
+    let firewall = Call::NoteFirewall(Firewall::Activate);
+    assert_eq!(with_app(&gate, &firewall, &all[2].1, "", "").status, 403);
+
+    let (pause, admin) = (Call::Pause { group: None, minutes: 0 }, &all[2].1);
+    let host = gate.host();
+    // Both at once, wrong ones, and other forms never become a session.
+    let cookie = format!("Cookie: {}\r\n", person.cookie);
+    assert_eq!(with_app(&gate, &pause, admin, &cookie, "").status, 400);
+    assert_eq!(with_app(&gate, &pause, "wrong", &cookie, "").status, 400);
+    for wrong in ["", "pgapp_", &admin[..admin.len() - 1], &format!("{admin}0"), "\u{fc}"] {
+        assert_eq!(
+            with_app(&gate, &pause, wrong, "", "").status,
+            if wrong.is_ascii() && !wrong.is_empty() { 401 } else { 403 },
+            "{wrong}"
+        );
+        assert_eq!(with_app(&gate, &Call::Status, wrong, "", "").status, 401, "{wrong}");
+    }
+    let twice = format!("Authorization: Bearer {admin}\r\n");
+    assert_eq!(with_app(&gate, &Call::Status, admin, &twice, "").status, 401);
+    let get = |head: &str| {
+        gate.raw(&format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\n{head}Connection: close\r\n\r\n")).status
+    };
+    assert_eq!(get(&format!("Authorization: Basic {admin}\r\n")), 401);
+    assert_eq!(get(&format!("Authorization: Basic {admin}\r\n{cookie}")), 400);
+    assert_eq!(get(&format!("Cookie: __Host-pacod-gate={admin}\r\n")), 401);
+    assert_eq!(get(&format!("authorization: bearer {admin}\r\n")), 200);
+    // Pages of others, and other names.
+    // Permitted, but there is no `dns` that could do it.
+    assert_eq!(with_app(&gate, &pause, admin, &format!("Origin: https://{host}\r\n"), "").status, 503);
+    assert_eq!(with_app(&gate, &pause, admin, "Origin: https://other.example\r\n", "").status, 403);
+    let other = format!("GET /v1/status HTTP/1.1\r\nHost: other.example\r\n{twice}Connection: close\r\n\r\n");
+    assert_eq!(gate.raw(&other).status, 421);
+    // Without an app password, the origin is still needed.
+    let (method, path) = pause.address();
+    let bare =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{cookie}Connection: close\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(gate.raw(&bare).status, 403);
+    // No login with it.
+    for (method, path) in
+        [("GET", "/v1/session"), ("DELETE", "/v1/session"), ("POST", "/v1/session"), ("POST", "/v1/setup")]
+    {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{twice}Connection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(gate.raw(&request).status, 403, "{method} {path}");
+    }
+
+    // Whoever chooses the provider of logins could become a user.
+    let provider = format!(
+        "{config}[oidc]\nissuer = \"https://login.example\"\nclient_id = \"x\"\nsecret_file = \"/etc/hosts\"\nsecond_factor = \"trust-provider\"\n"
+    );
+    let apply = Call::Apply { base: None };
+    let refused = with_app(&gate, &apply, admin, "", &provider);
+    assert!(refused.status == 403 && refused.body.contains("[oidc]"), "{}", refused.body);
+    let hook =
+        format!("{config}[[receiver]]\nname = \"h\"\nurl = \"https://hook.example\"\ntoken_file = \"/etc/hosts\"\n");
+    assert_eq!(with_app(&gate, &apply, admin, "", &hook).status, 403);
+    for text in [&hook, &config] {
+        gate.command(&["apply", &gate.world.file("next.toml", text)]);
+    }
+    assert_eq!(with_app(&gate, &Call::Rollback { from: None }, admin, "", "").status, 403);
+    assert_eq!(with_app(&gate, &apply, admin, "", &config).status, 200);
+    // The log names it, and nothing on the disk contains it.
+    let log = gate.command(&["audit", "--limit", "100"]);
+    assert!(log.contains("app password administrator: apply"), "{log}");
+    let mut waiting = vec![gate.world.place.clone()];
+    while let Some(place) = waiting.pop() {
+        for entry in std::fs::read_dir(place).expect("readable").map(|entry| entry.expect("readable")) {
+            match entry.file_type().expect("known") {
+                kind if kind.is_dir() => waiting.push(entry.path()),
+                kind if kind.is_file() => {
+                    let content = std::fs::read(entry.path()).expect("readable");
+                    let secret = &admin.as_bytes()["pgapp_".len()..];
+                    assert!(!content.windows(secret.len()).any(|part| part == secret), "{:?}", entry.path());
+                }
+                _ => {}
+            }
+        }
+    }
+    let file = gate.world.place.join("state/control/apps.json");
+    assert_eq!(std::fs::metadata(file).expect("there").permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn an_app_password_ends_at_once_and_with_its_owner() {
+    let mut gate = Gate::new();
+    let status = |gate: &Gate, password: &str| with_app(gate, &Call::Status, password, "", "").status;
+    let one = app(&gate, "one", "viewer");
+    // The same connection before and after, and an answer that is still running.
+    let (method, path) = Call::Queries(Search { follow: true, ..Search::default() }).address();
+    let head = |method: &str, path: &str| {
+        format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {one}\r\n\r\n", gate.host())
+    };
+    let (mut live, mut open) = (gate.connect(), gate.connect());
+    live.write_all(head(method, &path).as_bytes()).expect("sent");
+    live.flush().expect("sent");
+    let ask = |open: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>| {
+        open.write_all(head("GET", "/v1/users").as_bytes()).expect("sent");
+        let mut start = [0; 12];
+        open.read_exact(&mut start).expect("an answer");
+        let answer = String::from_utf8_lossy(&start).to_string();
+        // The rest is short and comes with the start.
+        let _ = open.read(&mut [0; 4096]).expect("an answer");
+        answer
+    };
+    let kept = head("GET", "/v1/status");
+    open.write_all(kept.as_bytes()).expect("sent");
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"}") && !seen.ends_with(b"0\r\n\r\n") {
+        let mut part = [0; 4096];
+        let length = open.read(&mut part).expect("an answer");
+        assert!(length > 0, "the connection has ended");
+        seen.extend(&part[..length]);
+    }
+    assert!(seen.starts_with(b"HTTP/1.1 200"));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(gate.command(&["app", "list"]).starts_with("one: viewer, until 20"));
+    gate.command(&["app", "remove", "one"]);
+    assert_eq!(ask(&mut open), "HTTP/1.1 401");
+    assert_eq!(status(&gate, &one), 401);
+    let mut rest = Vec::new();
+    let ended = live.read_to_end(&mut rest);
+    let timeout = [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut];
+    assert!(ended.as_ref().err().is_none_or(|error| !timeout.contains(&error.kind())), "{ended:?}");
+    assert_eq!(gate.command(&["app", "list"]), "there is no app password\n");
+
+    // Made by a user: never more than this one, and gone with this one.
+    let owner = gate.person("owner", "administrator");
+    let make = |name: &str, days: u32| {
+        let (method, path) = Call::AddApp { name: name.into(), role: Right::Administrator, days }.address();
+        gate.send(method, &path, Some(&owner.cookie), "")
+    };
+    let made = make("two", 366);
+    assert_eq!(made.status, 200, "{}", made.body);
+    assert_eq!(
+        (make("two", 1).status, make("Three!", 1).status, make("four", 0).status, make("four", 367).status),
+        (422, 422, 400, 400)
+    );
+    let line = made.body.lines().find(|line| line.starts_with('{')).expect("JSON");
+    let two = serde_json::from_str::<pacod_gate_control::NewAppPassword>(line).expect("JSON").password;
+    assert_eq!(with_app(&gate, &Call::Config, &two, "", "").status, 200);
+    gate.code("owner", "viewer");
+    assert_eq!((with_app(&gate, &Call::Config, &two, "", "").status, status(&gate, &two)), (403, 200));
+    assert!(gate.command(&["app", "list"]).contains("two: administrator, now only viewer, until "));
+    gate.command(&["user", "remove", "owner"]);
+    assert_eq!(status(&gate, &two), 401);
+    gate.person("owner", "administrator");
+    assert_eq!(status(&gate, &two), 401, "another user with the same name");
+
+    // It lives on after a restart, until its time is over.
+    let three = app(&gate, "three", "viewer");
+    let four = app(&gate, "four", "viewer");
+    gate.control.stop();
+    let file = gate.world.place.join("state/control/apps.json");
+    let mut apps: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).expect("there")).expect("JSON");
+    let entry = apps.as_array_mut().expect("a list").iter_mut().find(|app| app["name"] == "four").expect("there");
+    (entry["since"], entry["until"]) = (1_700_000_000.into(), 1_700_086_400.into());
+    std::fs::write(&file, apps.to_string()).expect("written");
+    (gate.control, gate.port) = start(&gate.world);
+    assert_eq!((status(&gate, &three), status(&gate, &four)), (200, 401));
+    assert!(gate.command(&["app", "list"]).contains("four: viewer, counts no more, until 2023-11-1"));
+
+    // Many wrong ones do not lock the people at this address out.
+    for _ in 0..30 {
+        assert_eq!(status(&gate, "pgapp_old"), 401);
+    }
+    assert_eq!(gate.login("owner", "x", "0").status, 401, "wrong, but no wait");
+    // Without knowing who has a password, nobody gets in.
+    gate.control.stop();
+    std::fs::write(&file, "{").expect("written");
+    gate.control = Role::start(&gate.world, CONTROL);
+    gate.control.wait_for("apps.json: it is damaged");
 }

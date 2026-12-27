@@ -51,6 +51,8 @@ fn wrong_usage_exits_with_2() {
         &["check"],
         &["apply", "a", "b"],
         &["rollback", "1"],
+        &["app", "add", "x"],
+        &["app", "add", "x", "--role", "king"],
         &["--version", "extra"],
     ] {
         let output = run(args);

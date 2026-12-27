@@ -19,7 +19,7 @@
 		tell('Noted. The problems do not count any more.');
 		await load();
 	});
-	const who = (by) => ({ user: clean(by.name), local: `command line (user ${by.uid})`, schedule: 'schedule', gateway: 'the gateway itself' })[by.kind] ?? clean(by.kind);
+	const who = (by) => ({ user: clean(by.name), app: `app password ${clean(by.name)}`, local: `command line (user ${by.uid})`, schedule: 'schedule', gateway: 'the gateway itself' })[by.kind] ?? clean(by.kind);
 	const kind = (line) => (line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : undefined);
 </script>
 

@@ -3,6 +3,7 @@
 //! There is no default password. The local command line makes a code that counts once and for a short
 //! time. With it, the user chooses a password in the browser and sets up the second factor.
 
+mod apps;
 mod limit;
 mod secret;
 mod users;
@@ -16,11 +17,14 @@ use std::time::Instant;
 use pacod_gate_config::Oidc;
 use serde::{Deserialize, Serialize};
 
+use apps::App;
+pub(crate) use apps::LONGEST_DAYS;
+pub use apps::{AppPassword, NewAppPassword};
 use limit::Limit;
 pub(crate) use limit::network;
 use secret::{Password, Totp, equal, hash_of, hex, random};
 pub use users::Role;
-use users::{Link, User, Users, is_name};
+use users::{Link, Table, User, is_name};
 
 use crate::audit::{Action, Actor, Audit, Change};
 use crate::oidc::{Endpoints, Exchange, Identity, base64};
@@ -66,6 +70,13 @@ pub enum Caller {
         /// The login was a moment ago.
         recent: bool,
     },
+    /// A program with an app password.
+    App {
+        /// The name of the password.
+        name: String,
+        /// What it may do at this moment.
+        role: Role,
+    },
 }
 
 impl From<&Caller> for Actor {
@@ -73,8 +84,18 @@ impl From<&Caller> for Actor {
         match caller {
             Caller::Local { uid } => Actor::Local { uid: *uid },
             Caller::User { name, .. } => Actor::User { name: name.clone() },
+            Caller::App { name, .. } => Actor::App { name: name.clone() },
         }
     }
+}
+
+/// What somebody shows with a request.
+#[derive(Clone)]
+pub(crate) enum Proof {
+    /// The secret in the cookie of a session.
+    Session(String),
+    /// An app password.
+    App(String),
 }
 
 /// Why somebody is not let in.
@@ -160,7 +181,8 @@ struct Code {
 }
 
 struct Inner {
-    users: Users,
+    users: Table<User>,
+    apps: Table<App>,
     /// By the hash of the secret in the cookie.
     sessions: HashMap<[u8; 32], Session>,
     limit: Limit,
@@ -184,9 +206,11 @@ impl std::fmt::Debug for Logins {
 impl Logins {
     /// Reads the users in this directory.
     pub(crate) fn open(directory: &Path, audit: Audit) -> Result<Logins, String> {
-        let users = Users::load(directory, audit)?;
+        let users = Table::load(directory, "users.json", audit.clone())?;
+        let apps = Table::load(directory, "apps.json", audit)?;
         let inner = Inner {
             users,
+            apps,
             sessions: HashMap::new(),
             limit: Limit::default(),
             codes: Vec::new(),
@@ -340,11 +364,61 @@ impl Logins {
         })
     }
 
-    /// Whether a session still exists. Does not count as use of it.
-    pub(crate) fn is_valid(&self, secret: &str) -> bool {
+    /// Whether a session still exists, or an app password still counts. Is no use of the session.
+    pub(crate) fn is_valid(&self, proof: &Proof) -> bool {
         let mut inner = self.lock();
-        inner.clean(self.clock());
-        inner.sessions.contains_key(&hash_of(secret))
+        match proof {
+            Proof::Session(secret) => {
+                inner.clean(self.clock());
+                inner.sessions.contains_key(&hash_of(secret))
+            }
+            Proof::App(password) => inner.app(password, now()).is_some(),
+        }
+    }
+
+    /// Which program has this app password. Wrong ones are not counted: nobody can guess 256 random
+    /// bits, and a forgotten program with an old one must not lock out the people at its address.
+    pub(crate) fn app(&self, password: &str) -> Option<Caller> {
+        self.lock().app(password, now())
+    }
+
+    /// Makes an app password, which is shown only now.
+    pub(crate) fn add_app(&self, by: &Actor, name: &str, role: Role, days: u32) -> Result<NewAppPassword, String> {
+        if !is_name(name) {
+            return Err("a name consists of 1 to 64 of the characters a-z, 0-9, . - _ and @".into());
+        }
+        if !(1..=LONGEST_DAYS).contains(&days) {
+            return Err(format!("an app password counts for 1 to {LONGEST_DAYS} days"));
+        }
+        let mut inner = self.lock();
+        if inner.apps.get(name).is_some() {
+            return Err(format!("there is already an app password {name}; remove it first"));
+        }
+        let owner = match by {
+            Actor::User { name } => Some(name.clone()),
+            _ => None,
+        };
+        let (password, app) = App::new(name, role, days, owner, now())?;
+        let shown = NewAppPassword { password, until: app.until };
+        let about = format!("new app password {name}, role {}, for {days} days", role.word());
+        inner.apps.change(by, about, |list| {
+            list.push(app);
+            Ok(())
+        })?;
+        Ok(shown)
+    }
+
+    pub(crate) fn apps(&self) -> Vec<AppPassword> {
+        let inner = self.lock();
+        inner.apps.list.iter().map(|app| app.show(inner.role_of(app), now())).collect()
+    }
+
+    /// From the next request on, it counts no more. Running answers end too.
+    pub(crate) fn remove_app(&self, by: &Actor, name: &str) -> Result<(), String> {
+        self.lock().apps.change(by, format!("app password {name} was removed"), |list| {
+            list.retain(|app| app.name != name);
+            Ok(())
+        })
     }
 
     /// Notes the provider of single sign-on. With another one, or other settings, all sessions that it
@@ -472,10 +546,20 @@ impl Logins {
         self.lock().users.list.iter().map(account).collect()
     }
 
-    /// Removes a user with all sessions and codes.
+    /// Removes a user with all sessions, codes and app passwords.
     pub(crate) fn remove(&self, by: &Actor, name: &str) -> Result<(), String> {
         let mut inner = self.lock();
         let role = inner.users.get(name).map(|user| user.role).ok_or_else(|| format!("there is no user {name}"))?;
+        // First, so that they never belong to a later user with the same name.
+        let own: Vec<String> =
+            inner.apps.list.iter().filter(|app| app.is_of(name)).map(|app| app.name.clone()).collect();
+        if !own.is_empty() {
+            let about = format!("app passwords of user {name} were removed: {}", own.join(", "));
+            inner.apps.change(by, about, |list| {
+                list.retain(|app| !app.is_of(name));
+                Ok(())
+            })?;
+        }
         inner.users.change(by, format!("user {name} with the role {} was removed", role.word()), |list| {
             list.retain(|user| user.name != name);
             Ok(())
@@ -487,6 +571,20 @@ impl Logins {
 }
 
 impl Inner {
+    /// What an app password may do: never more than the user who has made it. `None` if that one is gone.
+    fn role_of(&self, app: &App) -> Option<Role> {
+        match &app.owner {
+            Some(owner) => self.users.get(owner).map(|user| user.role.min(app.role)),
+            None => Some(app.role),
+        }
+    }
+
+    fn app(&self, password: &str, now: i64) -> Option<Caller> {
+        let app = self.apps.list.iter().find(|app| app.fits(password))?;
+        let role = self.role_of(app).filter(|_| app.counts(now))?;
+        Some(Caller::App { name: app.name.clone(), role })
+    }
+
     /// Finds a code. Whoever tries codes is slowed down like for passwords, but nobody else is: codes
     /// are too long to be guessed from many addresses.
     fn code(&mut self, source: IpAddr, code: &str, clock: i64) -> Result<usize, Refused> {
@@ -579,15 +677,15 @@ mod tests {
     fn sessions_end_with_time_and_with_each_change_of_the_user() {
         let (logins, place) = logins("end");
         let session = set_up(&logins, "a", Role::Administrator);
-        assert!(logins.is_valid(&session) && !logins.is_valid("x"));
+        assert!(logins.is_valid(&Proof::Session(session.clone())) && !logins.is_valid(&Proof::Session("x".into())));
         // Another role counts at once.
         logins.invite(&LOCAL, "a", Some(Role::Viewer)).expect("a code");
-        assert!(!logins.is_valid(&session));
+        assert!(!logins.is_valid(&Proof::Session(session.clone())));
         assert_eq!(logins.accounts()[0].role, Role::Viewer);
         let session = set_up(&logins, "a", Role::Viewer);
         // A new code alone changes nothing: it could be a mistake.
         logins.invite(&LOCAL, "a", None).expect("a code");
-        assert!(logins.is_valid(&session));
+        assert!(logins.is_valid(&Proof::Session(session.clone())));
         let change = |begun, used| {
             for session in logins.lock().sessions.values_mut() {
                 (session.begun, session.used, session.confirmed) = (begun, used, Some(begun));
@@ -602,13 +700,13 @@ mod tests {
         assert!(logins.session(&session, true).is_some());
         assert!(logins.lock().sessions.values().next().expect("one").used >= 0);
         change(-LONGEST, 0);
-        assert!(!logins.is_valid(&session));
+        assert!(!logins.is_valid(&Proof::Session(session.clone())));
         let session = set_up(&logins, "a", Role::Viewer);
         change(0, -IDLE);
-        assert!(!logins.is_valid(&session));
+        assert!(!logins.is_valid(&Proof::Session(session.clone())));
         let session = set_up(&logins, "a", Role::Viewer);
         logins.remove(&LOCAL, "a").expect("removed");
-        assert!(!logins.is_valid(&session) && logins.accounts().is_empty());
+        assert!(!logins.is_valid(&Proof::Session(session.clone())) && logins.accounts().is_empty());
         let _ = std::fs::remove_dir_all(place);
     }
 

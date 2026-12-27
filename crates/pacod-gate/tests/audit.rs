@@ -33,7 +33,7 @@ fn count(world: &World) -> usize {
 fn changes(call: &Call) -> Option<Action> {
     match call {
         Call::Config | Call::Check | Call::Explain { .. } | Call::Queries(_) | Call::Findings => None,
-        Call::Users | Call::Audit { .. } | Call::Status | Call::Statistics { .. } | Call::Metrics => None,
+        Call::Users | Call::Apps | Call::Audit { .. } | Call::Status | Call::Statistics { .. } | Call::Metrics => None,
         // Only shows what a change would lead to.
         Call::Settings | Call::Edit { .. } => None,
         // Sends a message, but everything stays as it is.
@@ -45,6 +45,7 @@ fn changes(call: &Call) -> Option<Action> {
         Call::Update { .. } => Some(Action::Lists),
         Call::Pause { .. } => Some(Action::Pause),
         Call::Invite { .. } | Call::RemoveUser { .. } => Some(Action::User),
+        Call::AddApp { .. } | Call::RemoveApp { .. } => Some(Action::User),
         Call::NoteFirewall(_) => Some(Action::Firewall),
     }
 }
@@ -73,6 +74,9 @@ fn calls() -> Vec<Call> {
         Call::Invite { name: "new".into(), role: Some(Right::Viewer) },
         Call::Invite { name: "admin".into(), role: None },
         Call::RemoveUser { name: "operator".into() },
+        Call::AddApp { name: "program".into(), role: Right::Viewer, days: 30 },
+        Call::Apps,
+        Call::RemoveApp { name: "program".into() },
     ]
 }
 
@@ -121,6 +125,8 @@ fn every_change_of_a_user_has_an_entry_with_name_time_and_difference() {
                     Call::Pause { .. } => ("nothing is blocked for 5 minutes for all groups that are not strict", ""),
                     Call::Invite { role: Some(_), .. } => ("a code for the new user new, role viewer", ""),
                     Call::Invite { .. } => ("a code for user admin", ""),
+                    Call::AddApp { .. } => ("new app password program, role viewer, for 30 days", ""),
+                    Call::RemoveApp { .. } => ("app password program was removed", ""),
                     _ => ("user operator with the role operator was removed", ""),
                 };
                 assert!(entry.about.contains(expected.0) && entry.difference.contains(expected.1), "{entry:?}");

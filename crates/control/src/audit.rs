@@ -56,6 +56,11 @@ pub enum Actor {
         /// The name.
         name: String,
     },
+    /// A program with an app password.
+    App {
+        /// The name of the password.
+        name: String,
+    },
     /// The planned update of the lists.
     Schedule,
     /// The gateway itself.
@@ -67,6 +72,7 @@ impl fmt::Display for Actor {
         match self {
             Actor::Local { uid } => write!(f, "command line (uid {uid})"),
             Actor::User { name } => write!(f, "user {name}"),
+            Actor::App { name } => write!(f, "app password {name}"),
             Actor::Schedule => f.write_str("schedule"),
             Actor::Gateway => f.write_str("gateway"),
         }
