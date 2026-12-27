@@ -25,6 +25,8 @@ pub struct Config {
     pub bypass: crate::Bypass,
     /// The query log.
     pub log: Log,
+    /// The overview of the devices in the network.
+    pub devices: Devices,
     /// When lists are loaded.
     pub updates: Updates,
     /// Subscribed lists.
@@ -191,6 +193,20 @@ pub struct Log {
 impl Default for Log {
     fn default() -> Log {
         Log { level: "full".into(), days: 7, max_mb: 500 }
+    }
+}
+
+/// `[devices]`: the overview of the devices in the network, made from the query log.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Devices {
+    /// How long a device or an address stays after its last query; 0 keeps no overview.
+    pub days: u32,
+}
+
+impl Default for Devices {
+    fn default() -> Devices {
+        Devices { days: 30 }
     }
 }
 

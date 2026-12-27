@@ -16,6 +16,7 @@ use crate::alert::{Event, Message, Tracker};
 use crate::answers::{Failure, ReceiverState, Tested, printable};
 use crate::audit::{Action, Shown, summary};
 use crate::detect::{Detector, Kind};
+use crate::devices::{Devices, Kernel};
 use crate::link::{Request, State};
 use crate::send::Delivery;
 use crate::service::{Names, RECEIVER, Service};
@@ -38,7 +39,8 @@ const AGAIN: Duration = Duration::from_secs(3600);
 const HITS: usize = 1000;
 /// Longest time in which a receiver that is not used any more gets the rest of the audit log.
 const FAREWELL: Duration = Duration::from_secs(120);
-/// Names under which places in the query log are written down. The first one belongs to alerts.
+/// Names under which places in the query log are written down. The first one belongs to alerts and to the
+/// overview of devices.
 const LISTS: &str = "log-of-lists";
 const FORWARDED: &str = "log-for-";
 const AUDITED: &str = "audit-for-";
@@ -122,6 +124,8 @@ struct Wanted {
     /// Lists whose hits are told.
     lists: HashMap<String, Severity>,
     detection: pacod_gate_config::Detection,
+    /// For how many days the overview keeps devices, if there is one.
+    days: Option<u32>,
 }
 
 impl Service {
@@ -131,6 +135,7 @@ impl Service {
         let mut tracker = Tracker::new(read_json(&known));
         let mut wanted = Wanted::default();
         let mut hits = Hits::default();
+        *self.devices() = Some(Devices::load(self.store()));
         loop {
             self.look_at_configuration(&mut wanted);
             if !wanted.workers.is_empty() {
@@ -143,10 +148,14 @@ impl Service {
                     // If this fails, a restart repeats alerts. That is better than none.
                     let _ = self.store().write_json(&known, &tracker.known());
                 }
-                hits.look(self, &wanted);
             }
+            hits.look(self, &wanted);
             thread::sleep(LOOK);
         }
+    }
+
+    fn devices(&self) -> MutexGuard<'_, Option<Devices>> {
+        self.devices.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts and ends the threads of receivers, if there is another configuration.
@@ -163,6 +172,7 @@ impl Service {
             |list: &pacod_gate_config::List| Some((list.name.clone(), Severity::parse(list.alert.as_deref()?)?));
         // Without queries of single clients, there is nothing to find.
         wanted.detection = config.detection.clone();
+        wanted.days = config.device_days();
         wanted.lists = config.list.iter().filter_map(level).collect();
         let (mut kept, ended): (Vec<_>, Vec<_>) = old.workers.into_iter().partition(|worker| {
             let same = |receiver: &pacod_gate_config::CheckedReceiver| *receiver.settings == worker.receiver;
@@ -461,7 +471,8 @@ fn entry(shown: &Shown) -> Message {
     Message { time: shown.entry.time, event: Event::Audit, ..event("audit", level, String::new(), summary(shown)) }
 }
 
-/// Clients that asked for names on lists with an alert, and suspicious ones.
+/// Reads the query log for everything that is made from it here: clients that asked for names on lists
+/// with an alert, suspicious ones, and the overview of devices.
 #[derive(Default)]
 struct Hits {
     tail: Option<Tail>,
@@ -469,71 +480,70 @@ struct Hits {
     detector: Option<Detector>,
     /// The configuration of the detector.
     version: Option<u64>,
+    /// There is no overview of devices, and nothing is left of an earlier one.
+    forgotten: bool,
 }
 
 impl Hits {
     fn look(&mut self, service: &Service, wanted: &Wanted) {
         let store = service.store();
+        if wanted.version.is_none() {
+            return;
+        }
         if self.version != wanted.version {
             self.version = wanted.version;
             self.detector = Some(Detector::new(&wanted.detection)).filter(Detector::is_used);
         }
-        if wanted.lists.is_empty() && self.detector.is_none() {
+        if wanted.days.is_some() {
+            self.forgotten = false;
+        } else if !self.forgotten {
+            let result = service.devices().as_mut().map_or(Ok(()), |devices| devices.forget(store));
+            self.forgotten = result.is_ok();
+            if let Err(error) = result {
+                eprintln!("pacod-gate control: the overview of devices cannot be removed: {error}");
+            }
+        }
+        // Without a receiver, nobody can be told.
+        let alerts = !wanted.workers.is_empty() && (!wanted.lists.is_empty() || self.detector.is_some());
+        if !alerts && wanted.days.is_none() {
             if self.tail.take().is_some() {
                 let _ = std::fs::remove_file(Tail::note(store, LISTS));
             }
             return;
         }
-        if let Err(error) = self.read(service, wanted) {
-            eprintln!("pacod-gate control: alerts of lists: {error}");
+        let result = self.tail.take().map_or_else(|| Tail::open(store, LISTS), Ok).and_then(|mut tail| {
+            let result = self.read(&mut tail, service, wanted, alerts);
+            self.tail = Some(tail);
+            result
+        });
+        if let Err(error) = result {
+            eprintln!("pacod-gate control: query log: {error}");
+        }
+        // Also without any query: time goes on.
+        if let (Some(days), Some(devices)) = (wanted.days, service.devices().as_mut()) {
+            devices.expire(now(), days);
+            devices.save(store);
         }
     }
 
-    fn read(&mut self, service: &Service, wanted: &Wanted) -> std::io::Result<()> {
+    fn read(&mut self, tail: &mut Tail, service: &Service, wanted: &Wanted, alerts: bool) -> std::io::Result<()> {
         let store = service.store();
-        let tail = match &mut self.tail {
-            Some(tail) => tail,
-            None => self.tail.insert(Tail::open(store, LISTS)?),
-        };
-        let _ = store.link().ask::<()>(&Request::Flush);
+        if alerts {
+            // The overview can wait until the DNS process writes by itself.
+            let _ = store.link().ask::<()>(&Request::Flush);
+        }
         let mut names = Names::new(store);
+        let mut kernel = Kernel::default();
         self.told.retain(|_, since| since.elapsed() < AGAIN);
         loop {
             let records = tail.take(QUERIES)?;
-            for record in &records {
-                if let Some(finding) = self.detector.as_mut().and_then(|detector| detector.add(record)) {
-                    let (kind, level, about) = match finding.kind {
-                        Kind::Tunnel => ("tunnel", Severity::Error, format!("tunnel {}", finding.domain)),
-                        Kind::Generated => ("generated-domains", Severity::Warning, "generated".into()),
-                    };
-                    let subject = finding.client.to_string();
-                    let pair = (about, subject.clone());
-                    if !self.told.contains_key(&pair) {
-                        let message = Message { time: record.time, ..event(kind, level, subject, finding.text()) };
-                        service.tell(&wanted.workers, &message);
-                        if self.told.len() < HITS {
-                            self.told.insert(pair, Instant::now());
-                        }
-                    }
-                }
-                if record.status != Status::Blocked || !matches!(record.cause, Cause::List(_)) {
-                    continue;
-                }
-                let Some(list) = names.reason(record).text else { continue };
-                let Some(level) = wanted.lists.get(&list) else { continue };
-                let client = record.client.map_or_else(|| "a client".into(), |client| format!("client {client}"));
-                // An intruder can use many addresses. The alerts must not push out all others.
-                let client = if self.told.len() < HITS { client } else { "one of many clients".into() };
-                let pair = (list, client);
-                if self.told.contains_key(&pair) {
-                    continue;
-                }
-                let (list, client) = pair.clone();
-                let what = record.name.as_ref().map_or_else(|| "a name".into(), |name| name.to_string());
-                let text = format!("{client} asked for {what}, which is blocked by list {list}");
-                let message = Message { time: record.time, ..event("list", *level, list, text) };
-                service.tell(&wanted.workers, &message);
-                self.told.insert(pair, Instant::now());
+            if wanted.days.is_some()
+                && let Some(devices) = service.devices().as_mut()
+            {
+                devices.add(&records, now(), &mut kernel);
+            }
+            if alerts {
+                records.iter().for_each(|record| self.alert(record, service, wanted, &mut names));
             }
             if records.len() < QUERIES {
                 break;
@@ -541,6 +551,42 @@ impl Hits {
         }
         tail.save(store, false);
         Ok(())
+    }
+
+    fn alert(&mut self, record: &Record, service: &Service, wanted: &Wanted, names: &mut Names) {
+        if let Some(finding) = self.detector.as_mut().and_then(|detector| detector.add(record)) {
+            let (kind, level, about) = match finding.kind {
+                Kind::Tunnel => ("tunnel", Severity::Error, format!("tunnel {}", finding.domain)),
+                Kind::Generated => ("generated-domains", Severity::Warning, "generated".into()),
+            };
+            let subject = finding.client.to_string();
+            let pair = (about, subject.clone());
+            if !self.told.contains_key(&pair) {
+                let message = Message { time: record.time, ..event(kind, level, subject, finding.text()) };
+                service.tell(&wanted.workers, &message);
+                if self.told.len() < HITS {
+                    self.told.insert(pair, Instant::now());
+                }
+            }
+        }
+        if record.status != Status::Blocked || !matches!(record.cause, Cause::List(_)) {
+            return;
+        }
+        let Some(list) = names.reason(record).text else { return };
+        let Some(level) = wanted.lists.get(&list) else { return };
+        let client = record.client.map_or_else(|| "a client".into(), |client| format!("client {client}"));
+        // An intruder can use many addresses. The alerts must not push out all others.
+        let client = if self.told.len() < HITS { client } else { "one of many clients".into() };
+        let pair = (list, client);
+        if self.told.contains_key(&pair) {
+            return;
+        }
+        let (list, client) = pair.clone();
+        let what = record.name.as_ref().map_or_else(|| "a name".into(), |name| name.to_string());
+        let text = format!("{client} asked for {what}, which is blocked by list {list}");
+        let message = Message { time: record.time, ..event("list", *level, list, text) };
+        service.tell(&wanted.workers, &message);
+        self.told.insert(pair, Instant::now());
     }
 }
 

@@ -64,6 +64,9 @@ impl Config {
         if !(1..=3650).contains(&self.log.days) {
             return Err(Problem::new("log.days", "it must be between 1 and 3650"));
         }
+        if self.devices.days > 3650 {
+            return Err(Problem::new("devices.days", "it must be between 0 and 3650"));
+        }
         if !(16..=1 << 20).contains(&self.log.max_mb) {
             return Err(Problem::new("log.max_mb", "it must be between 16 and 1048576"));
         }
@@ -112,6 +115,13 @@ impl Config {
     }
 
     /// Checks the names that are never suspicious.
+    /// For how many days the overview of devices keeps them. `None`: there is none, because nobody wants
+    /// it, or because the query log must not contain clients.
+    pub fn device_days(&self) -> Option<u32> {
+        let shown = matches!(Level::parse(&self.log.level), Some(Level::Full | Level::NoDomains));
+        Some(self.devices.days).filter(|days| shown && *days > 0)
+    }
+
     pub(crate) fn detection(&self) -> Result<(), Problem> {
         if self.detection.ignore.len() > 256 {
             return Err(Problem::new("detection.ignore", "at most 256 entries are possible"));

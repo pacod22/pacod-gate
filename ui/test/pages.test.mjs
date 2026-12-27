@@ -232,6 +232,8 @@ test('changes are saved, undone and never applied to something else', async () =
 
 	// A list that a group uses, then without it.
 	await admin.open('groups', 'Groups and devices');
+	await admin.shows('Devices that have asked in the last 30 days.');
+	await admin.shows('MAC address not known');
 	await admin.until(`!!document.querySelector('select[aria-label^="Group of 127.0.0.1"]')`);
 	await admin.run(`{ const node = document.querySelector('select[aria-label^="Group of 127.0.0.1"]'); node.value = 'guests'; node.dispatchEvent(new Event('change', { bubbles: true })); }`);
 	await admin.done();

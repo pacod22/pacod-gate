@@ -46,6 +46,7 @@ Commands:
                 redirected or failed
   status        show processes, versions, lists and messages
   findings      show what looks like a tunnel or like malware in the whole query log
+  devices       show the devices in the network, with first and last contact
   firewall show [--format nftables|iptables|addresses]
                 show the rules that keep devices from using other DNS servers; with a format,
                 for a router

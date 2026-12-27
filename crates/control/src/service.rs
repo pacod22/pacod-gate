@@ -17,8 +17,10 @@ use crate::answers::{Edited, Failure, Invited, Line, ListStatus, Reason, Receive
 use crate::audit::{Action, Actor, AuditError, Audited, Change, Mark};
 use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
+use crate::devices::{Devices, Overview};
 use crate::link::{LinkError, Request, State, Top, UpstreamState};
 use crate::login::{Caller, Role, fingerprint};
+use crate::makers::Makers;
 use crate::store::{Error, Store};
 use crate::update::{Attempts, Updater};
 use crate::web::Entrance;
@@ -56,6 +58,9 @@ pub struct Service {
     pub(crate) receivers: Mutex<Vec<ReceiverState>>,
     /// What was wrong with the audit log, and for which state of its files.
     audited: Mutex<Option<Checked>>,
+    /// The devices in the network, if this process watches over them.
+    pub(crate) devices: Mutex<Option<Devices>>,
+    makers: Mutex<Makers>,
 }
 
 #[derive(Debug)]
@@ -105,6 +110,8 @@ impl Service {
             closed: Mutex::default(),
             receivers: Mutex::default(),
             audited: Mutex::default(),
+            devices: Mutex::default(),
+            makers: Mutex::default(),
         }
     }
 
@@ -264,6 +271,18 @@ impl Service {
         problems
     }
 
+    fn overview(&self) -> Result<Overview, Failure> {
+        let config = self.store.load()?.0;
+        let mut makers = self.makers.lock().unwrap_or_else(PoisonError::into_inner);
+        let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = crate::update::now();
+        Ok(match &*devices {
+            Some(devices) => devices.show(&self.store, &config, &mut makers, now),
+            // The command line, while `control` is not running.
+            None => Devices::load(&self.store).show(&self.store, &config, &mut makers, now),
+        })
+    }
+
     /// This program.
     pub(crate) fn program(&self) -> &Path {
         &self.program
@@ -306,6 +325,7 @@ impl Service {
             Call::Pause { group, minutes } => json(&self.pause(by, group, minutes)?, out),
             Call::Queries(search) => self.queries(&search, out),
             Call::Findings => json(&self.findings()?, out),
+            Call::Devices => json(&self.overview()?, out),
             Call::Status => json(&self.status()?, out),
             Call::Users => json(&self.entrance()?.logins.accounts(), out),
             Call::Invite { name, role } => json(&self.invite(by, &name, role)?, out),

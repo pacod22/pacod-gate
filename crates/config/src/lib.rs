@@ -21,7 +21,7 @@ pub use receiver::{Checked as CheckedReceiver, Severity, Transport, webhook};
 pub use schedule::Schedule;
 pub use schema::Oidc;
 pub use schema::{
-    Config, Detection, Group, List, Log, Receiver, Record, Redirect, Rule, Server, Updates, Upstream, Zone,
+    Config, Detection, Devices, Group, List, Log, Receiver, Record, Redirect, Rule, Server, Updates, Upstream, Zone,
 };
 pub use text::{Network, query_type, type_name};
 

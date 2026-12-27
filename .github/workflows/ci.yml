@@ -76,6 +76,11 @@ jobs:
           docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined
           --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.all.forwarding=1
           -v "$PWD:/src:ro" alpine:3.22 sh /src/packaging/tests/firewall.sh "/src/dist/pacod-gate-$TARGET"
+      - name: Overview of devices, with a second device
+        run: >
+          docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+          --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0
+          -v "$PWD:/src:ro" debian:13-slim sh /src/packaging/tests/devices.sh "/src/dist/pacod-gate-$TARGET"
       - name: Package for Debian and Ubuntu, with systemd on this machine
         run: sudo sh packaging/tests/deb.sh "dist/pacod-gate-$TARGET"
       - name: Package for Alpine, with OpenRC

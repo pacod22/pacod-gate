@@ -7,8 +7,8 @@ use std::net::IpAddr;
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
     Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, Explained, Failure, Finding, Firewall,
-    Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Role, RolledBack, Search, Service,
-    Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
+    Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Overview, Role, RolledBack, Search,
+    Service, Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -75,6 +75,7 @@ impl Command {
             // Only for `firewall`, which starts it.
             ("note-firewall", [what]) => Command::Call(Call::NoteFirewall(Firewall::parse(what)?)),
             ("findings", []) => Command::Call(Call::Findings),
+            ("devices", []) => Command::Call(Call::Devices),
             ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
                 let mut options = Options::parse(options, &[])?;
@@ -252,6 +253,10 @@ fn show(service: &Service, call: &Call) -> Finished {
                 |finding: &Finding| format!("{} {}\n", time(finding.time.div_euclid(1000)), printable(&finding.text()));
             let text: String = found.iter().map(line).collect();
             say(if found.is_empty() { "nothing suspicious in the query log\n" } else { &text })
+        }
+        Call::Devices => {
+            let found: Overview = ask(service, call, Vec::new())?;
+            say(&show_devices(&found))
         }
         Call::TestAlert => {
             let tested: Vec<Tested> = ask(service, call, Vec::new())?;
@@ -439,6 +444,30 @@ fn show_applied(applied: &Applied) -> String {
 }
 
 /// The result of an update, also for the log of `control`.
+fn show_devices(found: &Overview) -> String {
+    if found.days.is_none() {
+        return "there is no overview of devices, because of devices.days or log.level\n".into();
+    }
+    if found.devices.is_empty() {
+        return "no device has asked yet\n".into();
+    }
+    let mut text = String::new();
+    for device in &found.devices {
+        let about = match (&device.mac, &device.manufacturer) {
+            (None, _) => "MAC address not known".into(),
+            (Some(mac), _) if device.private => format!("{mac} (private, can change)"),
+            (Some(mac), Some(maker)) => format!("{mac} ({})", printable(maker)),
+            (Some(mac), None) => mac.clone(),
+        };
+        let names: String = device.names.iter().map(|name| format!(", {}", printable(name))).collect();
+        text += &format!("{about}{names}\n  first {}, last {}\n", time(device.first), time(device.last));
+        for address in &device.addresses {
+            text += &format!("  {}\n", address.address);
+        }
+    }
+    text
+}
+
 pub fn show_updated(updated: &Updated) -> String {
     let mut text = String::new();
     for (name, outcome) in &updated.lists {

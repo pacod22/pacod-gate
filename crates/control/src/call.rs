@@ -71,6 +71,8 @@ pub enum Call {
     Queries(Search),
     /// `GET /v1/findings`: what looks suspicious in the whole query log.
     Findings,
+    /// `GET /v1/devices`: the overview of the network.
+    Devices,
     /// `GET /v1/users`
     Users,
     /// `POST /v1/users/code`: a code with which this user chooses a password.
@@ -215,6 +217,7 @@ impl Call {
                 follow: parameters.flag("follow")?,
             }),
             ("GET", "/v1/findings") => Call::Findings,
+            ("GET", "/v1/devices") => Call::Devices,
             ("GET", "/v1/users") => Call::Users,
             ("DELETE", "/v1/users") => Call::RemoveUser { name: parameters.needed("name")? },
             ("POST", "/v1/users/code") => {
@@ -252,7 +255,7 @@ impl Call {
                 Call::Statistics { count: count.unwrap_or(10) }
             }
             ("GET", "/metrics") => Call::Metrics,
-            (_, "/v1/settings" | "/v1/config/edit" | "/v1/apps")
+            (_, "/v1/settings" | "/v1/config/edit" | "/v1/apps" | "/v1/devices")
             | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
@@ -271,7 +274,7 @@ impl Call {
     pub fn permit(&self, caller: &Caller) -> Result<(), Failure> {
         let (needed, only_recent) = match self {
             Call::Status | Call::Statistics { .. } | Call::Metrics => (Role::Viewer, false),
-            Call::Explain { .. } | Call::Queries(_) | Call::Findings => (Role::Viewer, false),
+            Call::Explain { .. } | Call::Queries(_) | Call::Findings | Call::Devices => (Role::Viewer, false),
             Call::Pause { .. } | Call::Update { .. } | Call::TestAlert => (Role::Operator, false),
             // It contains addresses of lists and webhooks. Whoever changes it decides where this
             // gateway connects to.
@@ -362,6 +365,7 @@ impl Call {
                 method
             }
             Call::Findings => out.path("GET", "/v1/findings"),
+            Call::Devices => out.path("GET", "/v1/devices"),
             Call::Users => out.path("GET", "/v1/users"),
             Call::Invite { name, role } => {
                 let method = out.path("POST", "/v1/users/code");

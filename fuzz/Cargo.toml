@@ -112,5 +112,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "makers"
+path = "fuzz_targets/makers.rs"
+test = false
+doc = false
+bench = false
+
 # Apart from the workspace: fuzzing needs a nightly compiler.
 [workspace]

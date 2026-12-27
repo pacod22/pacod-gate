@@ -7,11 +7,13 @@ mod api;
 mod audit;
 mod call;
 mod detect;
+mod devices;
 mod diff;
 mod fetch;
 mod io;
 mod link;
 mod login;
+mod makers;
 mod net;
 mod oidc;
 mod send;
@@ -33,11 +35,14 @@ pub use api::{request, serve};
 pub use audit::{Action, Actor, AuditError, Audited, Entry, MAX_ENTRIES, Shown};
 pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};
+pub use devices::{Device, DeviceAddress, Overview};
 pub use fetch::Marks;
 pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
 };
 pub use login::{Account, AppPassword, Caller, NewAppPassword, Role};
+#[cfg(fuzzing)]
+pub use makers::fuzz_makers;
 pub use oidc::ask_provider;
 #[cfg(fuzzing)]
 pub use oidc::fuzz_provider;

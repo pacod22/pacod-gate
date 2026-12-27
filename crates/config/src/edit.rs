@@ -13,7 +13,8 @@ pub const MAX_CHANGES: usize = 100;
 /// Entries of which there can be several.
 const MANY: [&str; 8] = ["upstream", "group", "list", "rule", "zone", "record", "redirect", "receiver"];
 /// Sections of which there is one.
-const ONE: [&str; 8] = ["server", "encrypted", "protection", "detection", "bypass", "log", "updates", "oidc"];
+const ONE: [&str; 9] =
+    ["server", "encrypted", "protection", "detection", "bypass", "log", "devices", "updates", "oidc"];
 
 /// One change. Numbers of entries count from 0, and refer to the text after the changes before.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
