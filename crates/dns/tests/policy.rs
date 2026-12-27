@@ -197,3 +197,30 @@ fn a_hundred_reloads_under_load_lose_no_query() {
     server.activate(policies[1].clone());
     assert_eq!(content(&ask(&server, "bad.example", qtype::A, false)).0, 3, "the last policy is in use");
 }
+
+/// Work package 2.8: a strict group for an interface holds for both transports.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_strict_interface_holds_over_udp_and_tcp() {
+    let fake = addresses();
+    let strict = Group { default: Action::Block, answer: BlockAnswer::NxDomain, ..OPEN };
+    let with = |interface: &str| {
+        policy(
+            |compiler| {
+                let group = compiler.add_group(strict).expect("room");
+                compiler.add_interface(interface, group).expect("known");
+            },
+            OPEN,
+        )
+    };
+    let codes = |interface| {
+        let server = start(&fake, with(interface));
+        let query = request("www.example", 1, None);
+        let over_udp = exchange(&server, &query);
+        let mut stream = std::net::TcpStream::connect(server.addresses()[0]).expect("connected");
+        common::write_tcp(&mut stream, &query);
+        [content(&over_udp).0, content(&common::read_tcp(&mut stream)).0]
+    };
+    assert_eq!(codes("lo"), [3, 3]);
+    assert_eq!(codes("vlan30"), [0, 0]);
+}

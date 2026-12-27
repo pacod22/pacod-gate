@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pacod_gate_policy::{
-    Action, BlockAnswer, Cause, CompileError, Compiler, Decision, Error, Group, Lists, Policy, Rule,
+    Action, BlockAnswer, Cause, Client, CompileError, Compiler, Decision, Error, Group, Lists, Policy, Rule,
 };
 use pacod_gate_wire::Name;
 use proptest::prelude::*;
@@ -208,6 +208,68 @@ fn contradictions_and_unknown_groups_are_refused() {
     assert!(Compiler::new(OPEN).add_network([10, 0, 0, 0].into(), 33, 0).is_err());
 }
 
+fn client(address: &str) -> Client<'static> {
+    Client::from(address.parse::<std::net::IpAddr>().expect("an address"))
+}
+
+fn interface(name: &str) -> [u8; 16] {
+    let mut padded = [0; 16];
+    padded[..name.len()].copy_from_slice(name.as_bytes());
+    padded
+}
+
+/// Work package 2.8: address, network, MAC address, host name, interface.
+#[test]
+fn the_order_of_client_recognition() {
+    let (mac, laptop) = ([2, 0, 0, 0, 0, 1], name("laptop.home.arpa"));
+    let mut compiler = Compiler::new(OPEN);
+    let mut add = || compiler.add_group(OPEN).expect("room");
+    let [by_net, by_mac, by_host, by_interface] = [add(), add(), add(), add()];
+    compiler.add_network([10, 0, 0, 0].into(), 8, by_net).expect("known");
+    compiler.add_mac(mac, by_mac).expect("known");
+    compiler.add_host(&laptop, by_host).expect("known");
+    compiler.add_interface("eth1", by_interface).expect("known");
+    assert!(compiler.add_interface("a-name-with-16-b", by_interface).is_err());
+    assert!(compiler.add_mac(mac, 9).is_err());
+    let (_place, policy) = finish(compiler);
+
+    let all = Client { interface: Some(interface("eth1")), mac: Some(mac), host: Some(&laptop), ..client("10.0.0.1") };
+    assert_eq!(policy.group(&all), by_net);
+    let elsewhere = Client { address: [192, 0, 2, 1].into(), ..all };
+    assert_eq!(policy.group(&elsewhere), by_mac);
+    assert_eq!(policy.group(&Client { mac: Some([2; 6]), ..elsewhere }), by_host);
+    let other = name("other");
+    assert_eq!(policy.group(&Client { mac: None, host: Some(&other), ..elsewhere }), by_interface);
+    let unknown = Client { mac: None, host: None, interface: Some(interface("eth10")), ..elsewhere };
+    assert_eq!(policy.group(&unknown), 0, "eth10 is not eth1");
+    // An IPv6 device changes its address and keeps its group.
+    for address in ["2001:db8::1", "2001:db8::ffff:1"] {
+        assert_eq!(policy.group(&Client { mac: Some(mac), ..client(address) }), by_mac);
+    }
+}
+
+/// Neither a forged MAC address or name nor an address of another group leads out of a strict group.
+#[test]
+fn nobody_leaves_a_strict_group() {
+    let (mac, name) = ([2, 0, 0, 0, 0, 1], name("admin.home.arpa"));
+    let mut compiler = Compiler::new(OPEN);
+    let trusted = compiler.add_group(OPEN).expect("room");
+    let strict = compiler.add_group(Group { default: Action::Block, ..OPEN }).expect("room");
+    compiler.add_mac(mac, trusted).expect("known");
+    compiler.add_host(&name, trusted).expect("known");
+    compiler.add_network([10, 9, 0, 5].into(), 32, trusted).expect("known");
+    compiler.add_network([10, 9, 0, 0].into(), 16, strict).expect("known");
+    compiler.add_interface("vlan30", strict).expect("known");
+    let (_place, policy) = finish(compiler);
+
+    let trusted_client =
+        Client { mac: Some(mac), host: Some(&name), interface: Some(interface("eth0")), ..client("192.0.2.1") };
+    assert_eq!(policy.group(&trusted_client), trusted);
+    assert_eq!(policy.group(&Client { address: [10, 9, 0, 5].into(), ..trusted_client }), strict);
+    assert_eq!(policy.group(&Client { interface: Some(interface("vlan30")), ..trusted_client }), strict);
+    assert_eq!(policy.group(&Client { interface: None, ..trusted_client }), strict, "unknown means strict");
+}
+
 #[test]
 fn the_longest_prefix_decides() {
     let mut compiler = Compiler::new(OPEN);
@@ -228,7 +290,7 @@ fn the_longest_prefix_decides() {
         ("192.168.1.1", 0),
         ("2001:db8::1", 0),
     ] {
-        assert_eq!(policy.group(address.parse().expect("an address")), group, "{address}");
+        assert_eq!(policy.group(&client(address)), group, "{address}");
     }
 }
 

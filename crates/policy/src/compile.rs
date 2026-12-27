@@ -6,9 +6,10 @@ use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
 
+use pacod_gate_sys::neighbour::{InterfaceName, Mac};
 use pacod_gate_wire::Name;
 
-use crate::file::{BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, REGEX, SET, STARTS, VERSION, checksum, hash};
+use crate::file::{BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, REGEX, SET, STARTS, STRICT, VERSION, checksum, hash};
 use crate::model::{Action, BlockAnswer, Group, Rule, Types, number};
 use crate::regex::{self, MAX_REGEX};
 use crate::{MAX_GROUPS, MAX_LISTS};
@@ -29,6 +30,9 @@ pub struct Compiler {
     regexes: Vec<Regex>,
     groups: Vec<Group>,
     networks: Vec<(u128, u32, u8)>,
+    macs: Vec<(Mac, u8)>,
+    hosts: Vec<(u64, u8)>,
+    interfaces: Vec<(InterfaceName, u8)>,
 }
 
 #[derive(Debug)]
@@ -86,6 +90,9 @@ impl Compiler {
             regexes: Vec::new(),
             groups: vec![default],
             networks: Vec::new(),
+            macs: Vec::new(),
+            hosts: Vec::new(),
+            interfaces: Vec::new(),
         }
     }
 
@@ -111,11 +118,47 @@ impl Compiler {
         if prefix > longest {
             return Err(CompileError::Unknown("a network with this prefix"));
         }
-        if usize::from(group) >= self.groups.len() {
-            return Err(CompileError::Unknown("the group of a network"));
-        }
+        self.known(group)?;
         self.networks.push((number(address), prefix, group));
         Ok(())
+    }
+
+    /// Puts a device into a group. Anybody can forge a MAC address.
+    pub fn add_mac(&mut self, mac: Mac, group: u8) -> Result<(), CompileError> {
+        self.known(group)?;
+        self.macs.push((mac, group));
+        Ok(())
+    }
+
+    /// Puts a device into a group by its host name. Anybody can choose a host name.
+    pub fn add_host(&mut self, name: &Name, group: u8) -> Result<(), CompileError> {
+        self.known(group)?;
+        self.hosts.push((hash(self.key, name.as_bytes()), group));
+        Ok(())
+    }
+
+    /// Puts all clients of a network interface into a group.
+    pub fn add_interface(&mut self, name: &str, group: u8) -> Result<(), CompileError> {
+        self.known(group)?;
+        let mut padded = InterfaceName::default();
+        // One zero must remain at the end.
+        if name.is_empty() || name.len() >= padded.len() || name.contains('\0') {
+            return Err(CompileError::Unknown("an interface with this name"));
+        }
+        padded[..name.len()].copy_from_slice(name.as_bytes());
+        self.interfaces.push((padded, group));
+        Ok(())
+    }
+
+    fn known(&self, group: u8) -> Result<(), CompileError> {
+        let known = usize::from(group) < self.groups.len();
+        known.then_some(()).ok_or(CompileError::Unknown("the group of a client"))
+    }
+
+    /// The number of a group with the mark for strict groups.
+    fn marked(&self, group: u8) -> [u8; 4] {
+        let strict = self.groups[usize::from(group)].default == Action::Block;
+        (u32::from(group) | if strict { STRICT } else { 0 }).to_le_bytes()
     }
 
     /// Adds an own rule and returns its number, counted from 0.
@@ -230,7 +273,7 @@ impl Compiler {
             sizes[(hash >> 48) as usize] += 1;
             *place = (hash << 16 | u64::from(number)).to_le_bytes();
         }
-        drop(self.names);
+        self.names = Vec::new();
 
         let mut sum = 0;
         for (bucket, size) in sizes.iter().enumerate() {
@@ -252,12 +295,32 @@ impl Compiler {
         for (address, prefix, group) in &self.networks {
             file.extend(address.to_le_bytes());
             file.extend(prefix.to_le_bytes());
-            file.extend(u32::from(*group).to_le_bytes());
+            file.extend(self.marked(*group));
+        }
+        for (mac, group) in &self.macs {
+            file.extend(mac);
+            file.extend(u16::from(*group).to_le_bytes());
+        }
+        for (name, group) in &self.hosts {
+            file.extend(name.to_le_bytes());
+            file.extend(u64::from(*group).to_le_bytes());
+        }
+        for (name, group) in &self.interfaces {
+            file.extend(name);
+            file.extend(self.marked(*group));
+            file.extend([0; 4]);
         }
         file.extend(&regexes);
-        for (at, count) in
-            [(48, self.rules.len()), (52, self.groups.len()), (56, self.networks.len()), (60, self.regexes.len())]
-        {
+        let counts = [
+            self.rules.len(),
+            self.groups.len(),
+            self.networks.len(),
+            self.regexes.len(),
+            self.macs.len(),
+            self.hosts.len(),
+            self.interfaces.len(),
+        ];
+        for (at, count) in (48..).step_by(4).zip(counts) {
             file[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());
         }
         file[..8].copy_from_slice(MAGIC);

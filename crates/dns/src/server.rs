@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use pacod_gate_policy::{Action, BlockAnswer, Cause, Policy};
 use pacod_gate_resolver::forward::Forwarder;
 use pacod_gate_resolver::upstream::{Ask, Upstream};
+use pacod_gate_sys::neighbour::Neighbours;
 use pacod_gate_sys::socket::{self, Batch, Peer, RECEIVE, SEND};
 use pacod_gate_wire::{Header, MAX_MESSAGE, Name, Query, Question, Records, qtype, rcode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
@@ -21,8 +22,9 @@ use tokio::task::{JoinSet, LocalSet, spawn_local, yield_now};
 use tokio::time::timeout;
 
 use crate::answer::{self, Transport};
+use crate::clients::{Clients, Identity};
 use crate::limit::RateLimit;
-use crate::network::{Network, client};
+use crate::network::Network;
 
 /// Longest answer that is stored; see the cache.
 const STORED: usize = 4096;
@@ -97,7 +99,8 @@ impl Server {
             let sockets = sockets.collect::<io::Result<Vec<_>>>()?;
             let (forwarder, clients, stopped) = (forwarder.clone(), clients.clone(), stopped.clone());
             let (rate, policy) = (settings.rate, server.policy.subscribe());
-            let run = move || work(sockets, Worker::new(forwarder, clients, rate, policy), stopped);
+            let neighbours = Neighbours::open()?;
+            let run = move || work(sockets, Worker::new(forwarder, clients, rate, policy, neighbours), stopped);
             server.threads.push(thread::Builder::new().name(format!("dns-{number}")).spawn(run)?);
         }
         Ok(server)
@@ -160,6 +163,7 @@ struct Worker {
     clients: Arc<[Network]>,
     policy: RefCell<watch::Receiver<Option<Arc<Policy>>>>,
     limit: RefCell<RateLimit>,
+    known: RefCell<Clients<Neighbours>>,
     /// Room for a stored answer before it is adapted to the client.
     stored: RefCell<Box<[u8; STORED]>>,
     /// Room for answers that had to wait for upstream.
@@ -182,12 +186,14 @@ impl Worker {
         clients: Arc<[Network]>,
         rate: u32,
         policy: watch::Receiver<Option<Arc<Policy>>>,
+        neighbours: Neighbours,
     ) -> Worker {
         Worker {
             forwarder,
             clients,
             policy: RefCell::new(policy),
             limit: RefCell::new(RateLimit::new(rate)),
+            known: RefCell::new(Clients::new(neighbours)),
             stored: RefCell::new(Box::new([0; STORED])),
             late: RefCell::default(),
             waiting: Counter::new(WAITING, WAITING_PER_CLIENT),
@@ -213,13 +219,18 @@ impl Worker {
                 }
             }
             for (request, peer) in requests.messages() {
+                // Before anything else: strangers cause no kernel request and no place in a table.
+                if !self.is_client(peer.remote.ip()) {
+                    continue;
+                }
+                let from = self.identify(peer.remote.ip(), peer.interface);
                 let mut next = Next::Ignore;
                 replies.push(peer, |out| {
-                    next = self.handle(request, peer.remote.ip(), Transport::Udp, out);
+                    next = self.handle(request, &from, Transport::Udp, out);
                     if let Next::Reply(length) = next { Some(length) } else { None }
                 });
                 if let Next::Ask(query) = next {
-                    self.clone().answer_later(socket.clone(), request, peer, query);
+                    self.clone().answer_later(socket.clone(), request, peer, from, query);
                 }
             }
             replies.send(&*socket);
@@ -228,13 +239,20 @@ impl Worker {
         }
     }
 
-    fn answer_later(self: Rc<Self>, socket: Rc<UdpSocket>, request: &[u8], peer: Peer, query: Box<Query>) {
-        let Some(place) = self.waiting.enter(client(peer.remote.ip())) else { return };
+    fn answer_later(
+        self: Rc<Self>,
+        socket: Rc<UdpSocket>,
+        request: &[u8],
+        peer: Peer,
+        from: Identity,
+        query: Box<Query>,
+    ) {
+        let Some(place) = self.waiting.enter(from.number()) else { return };
         let request: Box<[u8]> = request.into();
         spawn_local(async move {
             let _place = place;
             let mut out = [0; SEND];
-            let Some(length) = self.ask(&request, peer.remote.ip(), &query, Transport::Udp, &mut out).await else {
+            let Some(length) = self.ask(&request, &from, &query, Transport::Udp, &mut out).await else {
                 return;
             };
             let mut late = self.late.borrow_mut();
@@ -254,12 +272,16 @@ impl Worker {
                     if !self.is_client(address) {
                         continue;
                     }
-                    let Some(place) = self.connections.enter(client(address)) else { continue };
+                    // The system does not say through which interface a connection came. The way back
+                    // to the client cannot be forged: the connection exists only because of it.
+                    let interface = self.known.borrow_mut().lookup().interface(address).unwrap_or(0);
+                    let from = self.identify(address, interface);
+                    let Some(place) = self.connections.enter(from.number()) else { continue };
                     let worker = self.clone();
                     spawn_local(async move {
                         let _place = place;
                         // Errors concern only this client, and it notices them itself.
-                        let _ = worker.serve_connection(stream, address).await;
+                        let _ = worker.serve_connection(stream, &from).await;
                     });
                 }
                 // For example too many open files.
@@ -268,7 +290,7 @@ impl Worker {
         }
     }
 
-    async fn serve_connection(&self, mut stream: TcpStream, address: IpAddr) -> io::Result<()> {
+    async fn serve_connection(&self, mut stream: TcpStream, from: &Identity) -> io::Result<()> {
         stream.set_nodelay(true)?;
         // Grows with the messages, so that a quiet connection costs little.
         let (mut request, mut out) = (Vec::new(), Vec::new());
@@ -280,12 +302,12 @@ impl Worker {
             })
             .await??;
             out.resize(2 + MAX_MESSAGE, 0);
-            let length = match self.handle(&request, address, Transport::Tcp, &mut out[2..]) {
+            let length = match self.handle(&request, from, Transport::Tcp, &mut out[2..]) {
                 Next::Reply(length) => length,
                 Next::Ignore => return Ok(()),
                 Next::Ask(query) => {
-                    let Some(_place) = self.waiting.enter(client(address)) else { return Ok(()) };
-                    match self.ask(&request, address, &query, Transport::Tcp, &mut out[2..]).await {
+                    let Some(_place) = self.waiting.enter(from.number()) else { return Ok(()) };
+                    match self.ask(&request, from, &query, Transport::Tcp, &mut out[2..]).await {
                         Some(length) => length,
                         None => return Ok(()),
                     }
@@ -298,13 +320,9 @@ impl Worker {
     }
 
     /// Everything that needs no waiting. Must not allocate for a stored answer.
-    fn handle(&self, request: &[u8], address: IpAddr, transport: Transport, out: &mut [u8]) -> Next {
+    fn handle(&self, request: &[u8], from: &Identity, transport: Transport, out: &mut [u8]) -> Next {
         let reply = |length: Option<usize>| length.map_or(Next::Ignore, Next::Reply);
-        if !self.is_client(address) {
-            return Next::Ignore;
-        }
-        let now = self.start.elapsed().as_millis() as u64 + 1;
-        if !self.limit.borrow_mut().permit(client(address), now) {
+        if !self.limit.borrow_mut().permit(from.number(), self.now()) {
             return Next::Ignore;
         }
         let query = match Query::parse(request) {
@@ -320,7 +338,7 @@ impl Worker {
             (1, _) => {}
             _ => return reply(answer::empty(request, &query, rcode::REFUSED, out)),
         }
-        let judge = self.judge(address);
+        let judge = self.judge(from);
         if let Some(blocked) = judge.question(&query.question) {
             return reply(answer::blocked(request, &query, blocked, out));
         }
@@ -344,7 +362,7 @@ impl Worker {
     async fn ask(
         &self,
         request: &[u8],
-        address: IpAddr,
+        from: &Identity,
         query: &Query,
         transport: Transport,
         out: &mut [u8],
@@ -354,7 +372,7 @@ impl Worker {
         if let Some(reply) = reply.as_ref().filter(|reply| matches!(reply.info.rcode, 0 | 3)) {
             let mut stored = reply.message.clone();
             // With the policy of this moment, which may be newer than the question.
-            if let Some(blocked) = self.judge(address).answer(&query.question, &stored) {
+            if let Some(blocked) = self.judge(from).answer(&query.question, &stored) {
                 return answer::blocked(request, query, blocked, out);
             }
             return answer::finish(request, query, transport, &mut stored, 0, u32::MAX, out);
@@ -362,7 +380,7 @@ impl Worker {
         let mut stored = self.stored.borrow_mut();
         if let Some(hit) = self.forwarder.stored(&ask, &mut stored[..]) {
             let stored = &mut stored[..hit.length];
-            if let Some(blocked) = self.judge(address).answer(&query.question, stored) {
+            if let Some(blocked) = self.judge(from).answer(&query.question, stored) {
                 return answer::blocked(request, query, blocked, out);
             }
             return answer::finish(request, query, transport, stored, 0, STALE, out);
@@ -371,10 +389,19 @@ impl Worker {
         answer::empty(request, query, code, out)
     }
 
-    fn judge(&self, address: IpAddr) -> Judge {
+    /// Milliseconds since the start, never 0.
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64 + 1
+    }
+
+    fn identify(&self, address: IpAddr, interface: u32) -> Identity {
+        self.known.borrow_mut().identify(address, interface, self.now())
+    }
+
+    fn judge(&self, from: &Identity) -> Judge {
         // Copies a pointer; the lock behind it is held only for that moment.
         let policy = self.policy.borrow().borrow().clone();
-        let group = policy.as_ref().map_or(0, |policy| policy.group(address));
+        let group = policy.as_ref().map_or(0, |policy| policy.group(&from.client()));
         Judge { policy, group }
     }
 
@@ -519,11 +546,17 @@ mod tests {
             upstream.send_to(&answer[..length], client).expect("sent");
         });
         let forwarder = Arc::new(Forwarder::new(1 << 20, Upstream::new([address])));
-        let worker = Worker::new(forwarder, Network::private().into(), 0, watch::channel(Some(policy())).1);
+        let worker = Worker::new(
+            forwarder,
+            Network::private().into(),
+            0,
+            watch::channel(Some(policy())).1,
+            Neighbours::open().expect("a connection"),
+        );
         let request = query("www.example.com");
         let blocked = [query("www.bad.example"), query("ad7.example")];
         let mut out = [0; SEND];
-        let from = IpAddr::from([127, 0, 0, 1]);
+        let from = &worker.identify([127, 0, 0, 1].into(), 1);
         let Next::Ask(first) = worker.handle(&request, from, Transport::Udp, &mut out) else { panic!("not stored") };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
         let expected =

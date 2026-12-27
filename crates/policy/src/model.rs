@@ -1,5 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use pacod_gate_sys::neighbour::{InterfaceName, Mac};
+use pacod_gate_wire::Name;
+
 /// What a blocked query gets as its answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockAnswer {
@@ -40,6 +43,25 @@ pub struct Group {
     pub default: Action,
     /// The answer to blocked queries.
     pub answer: BlockAnswer,
+}
+
+/// What is known about a client.
+#[derive(Clone, Copy, Debug)]
+pub struct Client<'a> {
+    /// Its address.
+    pub address: IpAddr,
+    /// The network interface it is reached through.
+    pub interface: Option<InterfaceName>,
+    /// Its MAC address, if it is in the same network.
+    pub mac: Option<Mac>,
+    /// Its host name.
+    pub host: Option<&'a Name>,
+}
+
+impl From<IpAddr> for Client<'_> {
+    fn from(address: IpAddr) -> Self {
+        Client { address, interface: None, mac: None, host: None }
+    }
 }
 
 /// An own rule for a name.

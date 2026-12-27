@@ -8,17 +8,21 @@
 //! | 16 | number of names, 8 bytes |
 //! | 24 | key of the hash, 16 bytes |
 //! | 40 | checksum of everything else, 8 bytes |
-//! | 48 | number of rules, groups, networks and regular expressions, 4 bytes each |
-//! | 64 | 65,537 bucket starts of 4 bytes, then 4 bytes of zero |
+//! | 48 | number of rules, groups, networks, regular expressions, MAC addresses, host names and interfaces, 4 bytes each, then zeros |
+//! | 128 | 65,537 bucket starts of 4 bytes, then 4 bytes of zero |
 //! | then | names, 8 bytes each: lower 48 bits of the hash above 16 bits of list-set number |
 //! | then | list sets, 24 bytes each: lists for the name, lists for all names below it too (8 bytes each), first rule for the name, first rule for all names below it too (4 bytes each) |
 //! | then | rules, 64 bytes each: groups (32), next rule for the same name (4), action (4), answer (24) |
 //! | then | groups, 48 bytes each: allowing lists (8), blocking lists (8), default (8), answer (24) |
 //! | then | networks, 24 bytes each: address (16), length of the prefix (4), group (4); longest prefix first |
+//! | then | MAC addresses, 8 bytes each: address (6), group (2) |
+//! | then | host names, 16 bytes each: hash (8), group (8) |
+//! | then | interfaces, 24 bytes each: name, filled with zeros (16), group (4), zero (4) |
 //! | then | regular expressions, 40 bytes each: rule, counted from 0 (4), inverted (1), all types but the listed ones (1), number of types (1), zero (1), types (32) |
 //! | then | text of each regular expression: length (4), content |
 //!
-//! Rules are numbered from 1; 0 is no rule.
+//! Rules are numbered from 1; 0 is no rule. The highest bit of the group of a network or an interface
+//! says that the group is strict.
 //!
 //! The upper 16 bits of the hash are the number of the bucket. Within a bucket, names are sorted.
 
@@ -26,21 +30,21 @@ use std::fmt;
 use std::fs::File;
 use std::hash::Hasher;
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 
 use pacod_gate_sys::map::Map;
+use pacod_gate_sys::neighbour::{InterfaceName, Mac};
 use pacod_gate_wire::Name;
 use siphasher::sip::SipHasher13;
 
-use crate::model::{Action, BlockAnswer, Cause, Decision, number};
+use crate::model::{Action, BlockAnswer, Cause, Client, Decision, number};
 use crate::regex::Expressions;
 
 pub(crate) const MAGIC: &[u8; 8] = b"PACODPOL";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 pub(crate) const CHECKSUM: usize = 40;
 pub(crate) const BUCKETS: usize = 1 << 16;
-pub(crate) const STARTS: usize = 64;
+pub(crate) const STARTS: usize = 128;
 pub(crate) const NAMES: usize = STARTS + (BUCKETS + 2) * 4;
 pub(crate) const NAME: usize = 8;
 pub(crate) const SET: usize = 24;
@@ -48,6 +52,10 @@ pub(crate) const RULE: usize = 64;
 pub(crate) const GROUP: usize = 48;
 pub(crate) const NETWORK: usize = 24;
 pub(crate) const REGEX: usize = 40;
+pub(crate) const MAC: usize = 8;
+pub(crate) const HOST: usize = 16;
+pub(crate) const INTERFACE: usize = 24;
+pub(crate) const STRICT: u32 = 1 << 31;
 
 /// A set of lists, one bit for each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -98,6 +106,9 @@ pub struct Policy {
     rules: Table,
     groups: Table,
     networks: Table,
+    macs: Table,
+    hosts: Table,
+    interfaces: Table,
     regexes: Table,
     expressions: Expressions,
 }
@@ -147,11 +158,21 @@ impl Policy {
         let count = |at| u32_at(&map, at).map(|count| count as usize).ok_or_else(short);
         // Three numbers of 32 bits with small factors cannot overflow; the number of names could.
         let at = names.checked_mul(NAME).and_then(|length| length.checked_add(NAMES + sets * SET)).ok_or_else(short)?;
-        let rules = Table { at, count: count(48)? };
-        let groups = Table { at: at.saturating_add(rules.count * RULE), count: count(52)? };
-        let networks = Table { at: groups.at.saturating_add(groups.count * GROUP), count: count(56)? };
-        let regexes = Table { at: networks.at.saturating_add(networks.count * NETWORK), count: count(60)? };
-        let texts = regexes.at.saturating_add(regexes.count * REGEX);
+        // Every table follows the one before it.
+        let mut end = at;
+        let mut table = |number: usize, size: usize| {
+            let table = Table { at: end, count: count(48 + number * 4)? };
+            end = end.saturating_add(table.count.saturating_mul(size));
+            Ok(table)
+        };
+        let rules = table(0, RULE)?;
+        let groups = table(1, GROUP)?;
+        let networks = table(2, NETWORK)?;
+        let macs = table(4, MAC)?;
+        let hosts = table(5, HOST)?;
+        let interfaces = table(6, INTERFACE)?;
+        let regexes = table(3, REGEX)?;
+        let texts = end;
         if texts > map.len() || (regexes.count == 0 && texts != map.len()) {
             return Err(damaged("its length is wrong"));
         }
@@ -173,7 +194,7 @@ impl Policy {
         }
         let expressions =
             Expressions::read(&map[texts..], regexes.count).ok_or(damaged("a regular expression is wrong"))?;
-        Ok(Policy { map, key, names, sets, rules, groups, networks, regexes, expressions })
+        Ok(Policy { map, key, names, sets, rules, groups, networks, macs, hosts, interfaces, regexes, expressions })
     }
 
     /// Number of different names.
@@ -188,17 +209,60 @@ impl Policy {
         Lists(self.find(name, None).lists)
     }
 
-    /// The group of a client, by the longest prefix that contains its address.
-    pub fn group(&self, address: IpAddr) -> u8 {
-        let address = number(address);
-        let network = |index| {
+    /// The group of a client.
+    ///
+    /// Networks and interfaces of strict groups come first, so that no device can leave such a group
+    /// with a forged MAC address or name. Then: network with the longest prefix, MAC address, host
+    /// name, interface. All others are in [`DEFAULT_GROUP`](crate::DEFAULT_GROUP).
+    pub fn group(&self, client: &Client) -> u8 {
+        let address = number(client.address);
+        let network = |strict| self.network(address, strict);
+        network(true)
+            .or_else(|| self.interface(client.interface.as_ref(), true))
+            .or_else(|| network(false))
+            .or_else(|| self.mac(client.mac?))
+            .or_else(|| self.host(client.host?))
+            .or_else(|| self.interface(client.interface.as_ref(), false))
+            .unwrap_or(crate::DEFAULT_GROUP)
+    }
+
+    fn network(&self, address: u128, strict: bool) -> Option<u8> {
+        (0..self.networks.count).find_map(|index| {
             let network = self.networks.get(&self.map, index, NETWORK)?;
             let own = u128::from_le_bytes(*network.first_chunk()?);
             let shift = 128u32.checked_sub(u32_at(network, 16)?)?;
             let inside = (own ^ address).checked_shr(shift).unwrap_or(0) == 0;
-            inside.then_some(u32_at(network, 20)? as u8)
-        };
-        (0..self.networks.count).find_map(network).unwrap_or(crate::DEFAULT_GROUP)
+            let group = u32_at(network, 20)?;
+            (inside && (group & STRICT != 0) == strict).then_some(group as u8)
+        })
+    }
+
+    /// If the interface of a client is unknown, it counts as strict as soon as one is.
+    fn interface(&self, name: Option<&InterfaceName>, strict: bool) -> Option<u8> {
+        (0..self.interfaces.count).find_map(|index| {
+            let interface = self.interfaces.get(&self.map, index, INTERFACE)?;
+            let group = u32_at(interface, 16)?;
+            let same = name.map_or(strict, |name| interface.starts_with(name));
+            (same && (group & STRICT != 0) == strict).then_some(group as u8)
+        })
+    }
+
+    fn mac(&self, mac: Mac) -> Option<u8> {
+        (0..self.macs.count).find_map(|index| {
+            let entry = self.macs.get(&self.map, index, MAC)?;
+            entry.starts_with(&mac).then(|| entry[6])
+        })
+    }
+
+    fn host(&self, name: &Name) -> Option<u8> {
+        if self.hosts.count == 0 {
+            return None;
+        }
+        let wanted = hash(self.key, name.as_bytes());
+        (0..self.hosts.count).find_map(|index| {
+            let entry = self.hosts.get(&self.map, index, HOST)?;
+            (u64_at(entry, 0)? == wanted).then(|| entry[8])
+        })
     }
 
     /// Decides about a name for a client group: own allow rule, own block rule, allowing list,
