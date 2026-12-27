@@ -18,7 +18,7 @@ keys=$(mktemp -d); source=$(mktemp -d); chmod 755 "$source"
 new_key() { openssl genrsa -out "$keys/$1.rsa" 2048 2>/dev/null; openssl rsa -in "$keys/$1.rsa" -pubout -out "$keys/$1.rsa.pub" 2>/dev/null; }
 new_key right; new_key wrong
 export PACKAGER_PRIVKEY=$keys/right.rsa
-addgroup -S pacod-gate; for user in pacod-gate pacod-gate-dns pacod-gate-dhcp; do adduser -S -D -H -G pacod-gate $user; done
+addgroup -S pacod-gate; for user in pacod-gate pacod-gate-dns pacod-gate-dhcp pacod-gate-gateway; do adduser -S -D -H -G pacod-gate $user; done
 # The build needs the key; the installation must not have it yet.
 cp "$keys/right.rsa.pub" /etc/apk/keys/
 for revision in 0 1; do
@@ -27,7 +27,7 @@ for revision in 0 1; do
 done
 arch=$(apk --print-arch)
 for file in "$source/$arch"/*.apk; do cmp "$file" "$keys/again/$arch/${file##*/}" || fail "two builds differ"; done
-for user in pacod-gate-dhcp pacod-gate-dns pacod-gate; do deluser $user; done; delgroup pacod-gate 2>/dev/null || true
+for user in pacod-gate-gateway pacod-gate-dhcp pacod-gate-dns pacod-gate; do deluser $user; done; delgroup pacod-gate 2>/dev/null || true
 mv "$source/$arch"/*-r1.apk "$keys/"
 "$here/../repository.sh" apk "$source"
 rm /etc/apk/keys/right.rsa.pub
@@ -53,6 +53,8 @@ sleep 2
 dhcp=$(pgrep -x -f '/usr/bin/pacod-gate dhcp')
 [ "$(stat -c %U "/proc/$dhcp")" = pacod-gate-dhcp ] || fail "the DHCP server has another user"
 grep -qi '^CapEff:.*0000000000002400$' "/proc/$dhcp/status" || { grep Cap "/proc/$dhcp/status"; fail "the rights of the DHCP server"; }
+gateway() { rc-service pacod-gate-gateway "$1"; }
+check_gateway gateway
 check_api rc-service pacod-gate-control restart
 firewall() { rc-service pacod-gate-firewall "$1"; }
 check_firewall firewall

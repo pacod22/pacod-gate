@@ -11,6 +11,7 @@ mod judge;
 mod limit;
 mod network;
 mod server;
+mod steering;
 mod stream;
 
 pub use devices::DeviceNames;
@@ -19,7 +20,8 @@ pub use guard::{Guard, Objection, Special, Specials};
 pub use judge::Step;
 pub use network::Network;
 pub use pacod_gate_resolver::certificate::Certificate;
-pub use server::{Encrypted, Explanation, Handle, Server, Settings};
+pub use server::{Answering, Encrypted, Explanation, Handle, Server, Settings, Verdict};
+pub use steering::{Served, Steering};
 
 #[cfg(test)]
 #[global_allocator]

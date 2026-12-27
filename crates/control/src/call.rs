@@ -11,6 +11,7 @@ use pacod_gate_wire::Name;
 use crate::answers::Failure;
 use crate::audit::MAX_ENTRIES;
 use crate::backup::{MAX_BACKUP, MAX_ORDER};
+use crate::hits::MAX_HITS;
 use crate::link::MAX_PAUSE;
 use crate::login::{Caller, LONGEST_DAYS, Role};
 
@@ -77,6 +78,11 @@ pub enum Call {
     Devices,
     /// `GET /v1/dhcp/leases`: current and fixed addresses of devices.
     Leases,
+    /// `GET /v1/url-hits`: for which requests a rule of the URL gateway has decided.
+    UrlHits {
+        /// The latest ones, up to this number.
+        limit: usize,
+    },
     /// `POST /v1/dhcp/leases`: takes over the leases of Pi-hole. The body is its file `dhcp.leases`.
     ImportLeases,
     /// `POST /v1/backup`: one encrypted file. The body is a line with the passphrase.
@@ -232,6 +238,10 @@ impl Call {
             ("GET", "/v1/devices") => Call::Devices,
             ("GET", "/v1/dhcp/leases") => Call::Leases,
             ("POST", "/v1/dhcp/leases") => Call::ImportLeases,
+            ("GET", "/v1/url-hits") => {
+                let limit = parameters.read("limit", |text| number(text).filter(|limit| *limit <= MAX_HITS))?;
+                Call::UrlHits { limit: limit.unwrap_or(100) }
+            }
             ("POST", "/v1/backup") => Call::Backup,
             ("POST", "/v1/restore") => Call::Restore,
             ("GET", "/v1/users") => Call::Users,
@@ -294,6 +304,7 @@ impl Call {
             Call::Explain { .. } | Call::Queries(_) | Call::Findings | Call::Devices | Call::Leases => {
                 (Role::Viewer, false)
             }
+            Call::UrlHits { .. } => (Role::Viewer, false),
             Call::Pause { .. } | Call::Update { .. } | Call::TestAlert => (Role::Operator, false),
             // It contains addresses of lists and webhooks. Whoever changes it decides where this
             // gateway connects to.
@@ -395,6 +406,11 @@ impl Call {
             Call::Devices => out.path("GET", "/v1/devices"),
             Call::Leases => out.path("GET", "/v1/dhcp/leases"),
             Call::ImportLeases => out.path("POST", "/v1/dhcp/leases"),
+            Call::UrlHits { limit } => {
+                let method = out.path("GET", "/v1/url-hits");
+                out.add("limit", &limit.to_string());
+                method
+            }
             Call::Backup => out.path("POST", "/v1/backup"),
             Call::Restore => out.path("POST", "/v1/restore"),
             Call::Users => out.path("GET", "/v1/users"),
@@ -609,6 +625,7 @@ mod tests {
             Call::AcceptAudit,
             Call::Leases,
             Call::ImportLeases,
+            Call::UrlHits { limit: 7 },
             Call::NoteFirewall(Firewall::Activate),
             Call::NoteFirewall(Firewall::Failed),
             Call::Status,

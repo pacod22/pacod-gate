@@ -17,6 +17,8 @@ pub enum Calls {
     Control,
     /// The DHCP process: like `Dns`, but uses only the sockets that it has opened before.
     Dhcp,
+    /// The URL gateway: network and files. It cannot open Unix sockets, so it reaches the other processes only through what it has opened before.
+    Gateway,
     /// Loads a file from the network: like `Dns`, but cannot wait for connections.
     Fetch,
     /// Reads and writes what is open already, and nothing else.
@@ -119,7 +121,7 @@ mod system {
             allow(FILES);
             allow(NETWORK);
         }
-        if matches!(calls, Calls::Dns | Calls::Control | Calls::Dhcp) {
+        if matches!(calls, Calls::Dns | Calls::Control | Calls::Dhcp | Calls::Gateway) {
             allow(LISTEN);
             allow(CHANGE);
         }
@@ -137,7 +139,10 @@ mod system {
         }
         if !matches!(calls, Calls::Parse | Calls::Dhcp) {
             // The DNS process could otherwise reach the API of `control`.
-            let mut families = vec![libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
+            let mut families = vec![libc::AF_INET, libc::AF_INET6];
+            if calls != Calls::Gateway {
+                families.push(libc::AF_NETLINK);
+            }
             if calls == Calls::Control {
                 families.push(libc::AF_UNIX);
             }

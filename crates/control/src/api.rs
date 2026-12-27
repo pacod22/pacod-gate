@@ -9,7 +9,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
@@ -20,7 +20,7 @@ use tokio::time::timeout;
 
 use crate::answers::Failure;
 use crate::call::Call;
-use crate::io::Io;
+use crate::io::{Io, Timer};
 use crate::login::Caller;
 use crate::service::Service;
 
@@ -235,31 +235,6 @@ impl Body for Answer {
             (first, None) => SizeHint::with_exact(first.as_ref().map_or(0, |first| first.len() as u64)),
             _ => SizeHint::default(),
         }
-    }
-}
-
-/// The clock of `tokio` for `hyper`.
-pub(crate) struct Timer;
-
-struct Sleep(Pin<Box<tokio::time::Sleep>>);
-
-impl Future for Sleep {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<()> {
-        self.0.as_mut().poll(context)
-    }
-}
-
-impl hyper::rt::Sleep for Sleep {}
-
-impl hyper::rt::Timer for Timer {
-    fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(Sleep(Box::pin(tokio::time::sleep(duration))))
-    }
-
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(Sleep(Box::pin(tokio::time::sleep_until(deadline.into()))))
     }
 }
 

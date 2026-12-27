@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pacod_gate_config::{Config, FirewallRules, List, MAX_RULES, Receiver, Severity, type_name};
+use pacod_gate_config::{Config, FirewallRules, Group, List, MAX_RULES, Receiver, Severity, UrlRule, type_name};
 use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
@@ -18,12 +18,15 @@ use crate::audit::{Action, Actor, AuditError, Audited, Change, Mark};
 use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::devices::{Devices, Overview};
+use crate::hits::hits;
 use crate::host::Host;
-use crate::link::{DhcpLeases, DhcpState, LinkError, RangeState, Request, State, Top, UpstreamState, is_running};
+use crate::link::{
+    DhcpLeases, DhcpState, GatewayState, LinkError, RangeState, Request, State, Top, UpstreamState, is_running,
+};
 use crate::login::{Caller, Logins, Role, fingerprint};
 use crate::makers::Makers;
 use crate::store::{Error, Store};
-use crate::update::{Attempts, Updater};
+use crate::update::{Attempts, Updater, now};
 use crate::web::Entrance;
 
 /// How often a live view looks for new queries.
@@ -73,6 +76,7 @@ pub(crate) struct Present {
     pub config: Option<Result<Config, Error>>,
     pub dns: Option<State>,
     pub dhcp: Option<DhcpState>,
+    pub gateway: Option<GatewayState>,
     pub updates: Attempts,
     pub host: Host,
     pub receivers: Vec<ReceiverState>,
@@ -187,7 +191,21 @@ impl Service {
         let secret = |receiver: &&Receiver| receiver.token_file.is_some() || receiver.url_file.is_some();
         let changes = |new: &Config| {
             let known = |receiver| now.as_ref().is_some_and(|now| now.receiver.contains(receiver));
+            // Whoever gets devices inspected can read what they send, and with a reroute somebody else can.
+            let inspected = |group: &&Group| group.url_inspection;
+            let reroutes = |rule: &&UrlRule| rule.action == "reroute";
+            let same = |a: &Group, b: &Group| {
+                (&a.name, &a.clients, a.url_inspection) == (&b.name, &b.clients, b.url_inspection)
+            };
+            let before = |new| now.as_ref().is_some_and(|now| now.group.iter().any(|old| same(old, new)));
+            let led = |rule| now.as_ref().is_some_and(|now| now.url_rule.contains(rule));
             new.oidc.as_ref() != now.as_ref().and_then(|now| now.oidc.as_ref())
+                || !new.group.iter().filter(inspected).all(before)
+                || !new.url_rule.iter().filter(reroutes).all(led)
+                || new
+                    .gateway
+                    .as_ref()
+                    .is_some_and(|new| now.as_ref().and_then(|now| now.gateway.as_ref()) != Some(new))
                 || !new.receiver.iter().filter(secret).all(known)
         };
         let refused = match call {
@@ -202,11 +220,11 @@ impl Service {
             }
         };
         if refused && is_app {
-            let what = "an app password cannot change [oidc], or a receiver with a secret file";
+            let what = "an app password cannot change [oidc], [gateway], a receiver with a secret file, a group with URL inspection, or a reroute";
             return Err(Failure::new(403, what));
         }
         if refused {
-            let what = "a change of [oidc], or of a receiver with a secret file, needs a new login, not older than five minutes";
+            let what = "a change of [oidc], of [gateway], of a receiver with a secret file, of a group with URL inspection, or of a reroute needs a new login, not older than five minutes";
             return Err(Failure::needs_login(what));
         }
         Ok(())
@@ -373,6 +391,10 @@ impl Service {
             Call::Devices => json(&self.overview()?, out),
             Call::Leases => json(&self.leases()?, out),
             Call::ImportLeases => json(&self.import_leases(by, body)?, out),
+            Call::UrlHits { limit } => {
+                let read = hits(&self.store.hits_directory(), limit);
+                json(&read.map_err(|error| Failure::new(500, format!("the log of the rules: {error}")))?, out)
+            }
             Call::Backup => self.back_up(by, body, out),
             Call::Restore => json(&self.restore(by, &mut &*body)?, out),
             Call::Status => json(&self.status()?, out),
@@ -520,10 +542,13 @@ impl Service {
         let dhcp = self.store.dhcp().ok();
         let wanted = matches!(&config, Some(Ok(config)) if !config.dhcp.is_empty());
         conditions.extend(addresses(wanted, dhcp.as_ref()));
+        let gateway = self.store.gateway().ok();
+        let wanted = matches!(&config, Some(Ok(config)) if config.wants_gateway());
+        conditions.extend(pages(wanted, gateway.as_ref(), now()));
         conditions.extend(self.conditions(&dns, active, &updates, &host, false));
         let receivers = self.receivers.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let control = is_running(&self.store.api_socket());
-        Present { version, config, dns: dns.ok(), dhcp, updates, host, receivers, control, conditions }
+        Present { version, config, dns: dns.ok(), dhcp, gateway, updates, host, receivers, control, conditions }
     }
 
     fn status(&self) -> Result<Status, Failure> {
@@ -538,6 +563,7 @@ impl Service {
             control: now.control,
             dns: now.dns,
             dhcp: now.dhcp,
+            gateway: now.gateway,
             lists: config.iter().flat_map(|config| &config.list).map(list).collect(),
             updates: now.updates,
             receivers: now.receivers,
@@ -809,6 +835,52 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
         .collect()
 }
 
+/// How many days before its end the certificate of the URL gateway is a reason for a message.
+const CERTIFICATE: i64 = 30;
+
+/// What is wrong with the URL gateway. Nothing, if nobody has wanted one.
+pub(crate) fn pages(wanted: bool, gateway: Option<&GatewayState>, now: i64) -> Vec<Condition> {
+    let condition = |kind, subject: &str, level, text| {
+        let subject = subject.into();
+        Condition { kind, subject, level, text, from_dns: false }
+    };
+    const EFFECT: &str = "the fallback of each url_rule counts";
+    let Some(gateway) = gateway.filter(|_| wanted) else {
+        let stopped = || {
+            condition("gateway-stopped", "", Severity::Error, format!("the URL gateway is not running, so {EFFECT}"))
+        };
+        return wanted.then(stopped).into_iter().collect();
+    };
+    let lacks = |what: &String| {
+        condition("gateway-unprotected", what, Severity::Warning, format!("the URL gateway runs without {what}"))
+    };
+    let mut conditions: Vec<_> = gateway.unprotected.iter().map(lacks).collect();
+    if let Some(problem) = &gateway.log {
+        let text = format!("the log of the URL gateway cannot be written: {problem}");
+        conditions.push(condition("gateway-log", "", Severity::Warning, text));
+    }
+    if let Some(problem) = &gateway.problem {
+        let text = format!("the certificate of the URL gateway cannot be used, so {EFFECT}: {problem}");
+        conditions.push(condition("gateway-certificate", "", Severity::Error, text));
+        return conditions;
+    }
+    if let Some(days) = gateway.until.map(|until| (until - now) / (24 * 3600)).filter(|days| *days < CERTIFICATE) {
+        let text = format!("the certificate of the URL gateway ends in {days} days; use: pacod-gate ca sign");
+        conditions.push(condition("gateway-certificate-ends", "", Severity::Warning, text));
+    }
+    if let Some(first) = gateway.uncovered.first() {
+        let more = match gateway.uncovered.len() - 1 {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let text = format!(
+            "the certificate of the URL gateway is not for {first}{more}, so {EFFECT} there; use: pacod-gate ca sign"
+        );
+        conditions.push(condition("gateway-hosts", "", Severity::Warning, text));
+    }
+    conditions
+}
+
 /// Whether the firewall has other rules than the configuration, as far as this process can know.
 fn firewall(config: &Config) -> Option<String> {
     let wanted = config.firewall().ok().flatten();
@@ -886,6 +958,28 @@ impl Names<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditions_of_the_url_gateway() {
+        let day = 24 * 3600;
+        let sound = GatewayState { until: Some(180 * day), hosts: 1, ..GatewayState::default() };
+        let kinds = |gateway: Option<&GatewayState>| {
+            let all = pages(true, gateway, 0).into_iter();
+            all.map(|condition| (condition.kind, condition.level)).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(Some(&sound)), []);
+        assert_eq!(kinds(None), [("gateway-stopped", Severity::Error)]);
+        assert!(pages(false, None, 0).is_empty());
+        let found = GatewayState { until: Some(29 * day), ..sound.clone() };
+        assert_eq!(kinds(Some(&found)), [("gateway-certificate-ends", Severity::Warning)]);
+        let found = GatewayState { problem: Some("there is none yet".into()), until: None, ..sound.clone() };
+        assert_eq!(kinds(Some(&found)), [("gateway-certificate", Severity::Error)]);
+        let found = GatewayState { uncovered: vec!["a.example".into(), "b.example".into()], ..sound.clone() };
+        assert_eq!(kinds(Some(&found)), [("gateway-hosts", Severity::Warning)]);
+        assert!(pages(true, Some(&found), 0)[0].text.contains("not for a.example and 1 more"));
+        let found = GatewayState { unprotected: vec!["seccomp".into()], ..sound };
+        assert_eq!(kinds(Some(&found)), [("gateway-unprotected", Severity::Warning)]);
+    }
 
     #[test]
     fn conditions_of_the_dhcp_server() {

@@ -102,3 +102,23 @@ The program has 5,772,480 bytes (before: 5,641,408); the sum of all sections gre
 
 - **The gate of phase 5 stays open.** It compares the program with and without the functions of phase 5. The new settings make both faster, so they do not count for it. The comparison has to be repeated with both programs built the same way, on the target device.
 - **Idle memory of `dns` with the largest list is above the target of 12 MB:** 12,436 kB for 818,309 names, 13,320 kB with encrypted listeners. After 5.1 it was 12,100 and 12,796 kB. The new settings are not the cause.
+
+## URL gateway: delay and memory (gate of phase 8)
+
+27 December 2026, arm64 container on a Mac with 3 processors, while tests were running on the same machine. **Not the target device.** `bench/gateway.py` in the same container is client and server, both with HTTP/1.1; each request goes once directly to the server and once through the gateway, 20,000 times, over one connection each, with an answer of 2,000 bytes.
+
+| Delay | Direct | Through the gateway | Extra | Allowed |
+| --- | --- | --- | --- | --- |
+| Median | 0.039 ms | 0.092 ms | 0.053 ms | |
+| 95th percentile | 0.057 ms | 0.125 ms | 0.067 ms | 5 ms |
+| 99th percentile | 0.083 ms | 0.185 ms | 0.101 ms | |
+
+| `gateway` | RSS | Private | Allowed |
+| --- | --- | --- | --- |
+| Idle | 5,048 kB | 204 kB | |
+| 200 open connections, 10,200 requests | 24,984 kB | 19,596 kB | 40 MB |
+| and a download of 1 GB | 25,188 kB | 19,800 kB | 40 MB |
+| and 8 downloads at once | 25,996 kB | 20,608 kB | 40 MB |
+| After all connections have ended | 6,060 kB | 672 kB | |
+
+Not measured: HTTP/2, and the first connection to a server, which also loads the revocation list.

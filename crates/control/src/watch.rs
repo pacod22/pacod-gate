@@ -20,7 +20,7 @@ use crate::devices::{Devices, Kernel};
 use crate::host::Host;
 use crate::link::{Request, State};
 use crate::send::Delivery;
-use crate::service::{Names, RECEIVER, Service, addresses};
+use crate::service::{Names, RECEIVER, Service, addresses, pages};
 use crate::tail::Tail;
 use crate::update::{Input, now, read_json, run};
 
@@ -129,6 +129,8 @@ struct Wanted {
     days: Option<u32>,
     /// Devices shall get addresses.
     dhcp: bool,
+    /// There shall be a URL gateway.
+    gateway: bool,
 }
 
 impl Service {
@@ -147,6 +149,7 @@ impl Service {
                 let host = Host::look(self.store().root());
                 let mut conditions = self.conditions(&dns, version, &self.updater().attempts(), &host, true);
                 conditions.extend(addresses(wanted.dhcp, self.store().dhcp().ok().as_ref()));
+                conditions.extend(pages(wanted.gateway, self.store().gateway().ok().as_ref(), now()));
                 let messages = tracker.step(now(), &conditions, dns.is_ok());
                 if !messages.is_empty() {
                     messages.into_iter().for_each(|message| self.tell(&wanted.workers, &message));
@@ -179,6 +182,7 @@ impl Service {
         wanted.detection = config.detection.clone();
         wanted.days = config.device_days();
         wanted.dhcp = !config.dhcp.is_empty();
+        wanted.gateway = config.wants_gateway();
         wanted.lists = config.list.iter().filter_map(level).collect();
         let (mut kept, ended): (Vec<_>, Vec<_>) = old.workers.into_iter().partition(|worker| {
             let same = |receiver: &pacod_gate_config::CheckedReceiver| *receiver.settings == worker.receiver;

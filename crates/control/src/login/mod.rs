@@ -49,7 +49,7 @@ const FLOWS_EACH: usize = 5;
 const FLOWS: usize = 200;
 
 /// SHA-256 of a certificate, as browsers show it.
-pub(crate) fn fingerprint(certificate: &[u8]) -> String {
+pub fn fingerprint(certificate: &[u8]) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, certificate);
     let bytes: Vec<String> = hash.as_ref().iter().map(|byte| format!("{byte:02X}")).collect();
     bytes.join(":")

@@ -11,16 +11,19 @@ mod detect;
 mod devices;
 mod diff;
 mod fetch;
+mod hits;
 mod host;
-mod io;
+pub mod io;
 mod link;
 mod login;
 mod makers;
 mod net;
 mod oidc;
 mod report;
+mod seal;
 mod send;
 mod service;
+mod steer;
 mod store;
 mod tail;
 mod time;
@@ -46,19 +49,23 @@ pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};
 pub use devices::{Device, DeviceAddress, Overview};
 pub use fetch::Marks;
+pub use hits::{Hit, HitLog, MAX_HITS};
 pub use host::Host;
 pub use link::{
-    Access, Activated, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, Link, LinkError, MAX_LEASES, MAX_PAUSE,
-    MAX_REQUEST, RangeIpv6, RangeState, Request, State, Top, UpstreamState, is_running, listen,
+    Access, Activated, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, GatewayRequest, GatewayState, Link, LinkError,
+    MAX_LEASES, MAX_PAUSE, MAX_REQUEST, RangeIpv6, RangeState, RefusedHost, Request, State, Top, UpstreamState,
+    is_running, listen,
 };
-pub use login::{Account, AppPassword, Caller, NewAppPassword, Role};
+pub use login::{Account, AppPassword, Caller, NewAppPassword, Role, fingerprint};
 #[cfg(fuzzing)]
 pub use makers::fuzz_makers;
 pub use oidc::ask_provider;
 #[cfg(fuzzing)]
 pub use oidc::fuzz_provider;
+pub use seal::{seal, unseal};
 pub use send::send_messages;
 pub use service::{APPROVED, Service};
+pub use steer::{Answer, Found, MAX_ADDRESSES, MAX_ANSWER, MAX_QUESTION, Question};
 pub use store::{Applied, Checked, Error, KEPT, RolledBack, Store};
 pub use time::parts as date;
 pub use update::{Attempts, Copy, Outcome, Updated, Updater, fetch_list, now, parse_list};

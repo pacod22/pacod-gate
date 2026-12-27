@@ -69,7 +69,7 @@
 		const name = kind.key && all[at][kind.key];
 		try {
 			const { changes, used } = detach(table, name, app.config.settings);
-			gone = { at, changes, used, name: name || (all[at].name ?? all[at].match) };
+			gone = { at, changes, used, name: name || (all[at].name ?? all[at].match ?? all[at].host) };
 		} catch (error) {
 			gone = { at, name, stop: error.message };
 		}

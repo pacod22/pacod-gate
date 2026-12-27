@@ -4,6 +4,6 @@ set -e
 if [ "$1" = remove ]; then
 	/usr/bin/pacod-gate firewall unload || true
 	# debhelper does not stop what it does not start.
-	if [ -d /run/systemd/system ]; then deb-systemd-invoke stop pacod-gate-dhcp.service || true; fi
+	if [ -d /run/systemd/system ]; then deb-systemd-invoke stop pacod-gate-dhcp.service pacod-gate-gateway.service || true; fi
 fi
 #DEBHELPER#

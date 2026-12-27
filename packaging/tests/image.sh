@@ -4,10 +4,10 @@
 #
 # Usage: image.sh <image> <image of the next version>
 set -eu
-fail() { echo "FAILED: $1"; docker logs "$name-control"; docker logs "$name-dns"; docker logs "$name-dhcp"; clean; exit 1; }
+fail() { echo "FAILED: $1"; docker logs "$name-control"; docker logs "$name-dns"; docker logs "$name-dhcp"; docker logs "$name-gateway"; clean; exit 1; }
 name=pacod-gate-test-$$
 clean() {
-	docker rm -f "$name-control" "$name-dns" "$name-dhcp" "$name-net" > /dev/null 2>&1 || true
+	docker rm -f "$name-control" "$name-dns" "$name-dhcp" "$name-gateway" "$name-net" > /dev/null 2>&1 || true
 	docker volume rm "$name" > /dev/null 2>&1 || true
 }
 start() {
@@ -21,6 +21,9 @@ start() {
 	docker run -d --name "$name-dhcp" --network "container:$name-net" --user 5302:5300 --read-only \
 		--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_RAW -v "$name:/var/lib/pacod-gate" \
 		--entrypoint /usr/bin/pacod-gate-dhcp "$1" dhcp > /dev/null
+	docker run -d --name "$name-gateway" --network "container:$name-net" --user 5303:5300 --read-only \
+		--cap-drop ALL --cap-add NET_BIND_SERVICE -v "$name:/var/lib/pacod-gate" \
+		--entrypoint /usr/bin/pacod-gate-dns "$1" gateway > /dev/null
 }
 answers() {
 	for _ in $(seq 40); do
@@ -54,8 +57,9 @@ for image in "$1" "$2"; do
 	if echo "$status" | grep protect; then fail "a protection is missing"; fi
 	if echo "$status" | grep server.api; then fail "the API is not open"; fi
 	docker logs "$name-dhcp" 2>&1 | grep -q 'waiting for \[\[dhcp\]\]' || fail "the DHCP server does not wait"
+	docker logs "$name-gateway" 2>&1 | grep -q 'waiting for \[gateway\]' || fail "the URL gateway does not wait"
 	docker exec "$name-control" /usr/bin/pacod-gate user code admin --role administrator > /dev/null || fail "no code"
-	docker rm -f "$name-control" "$name-dns" "$name-dhcp" > /dev/null
+	docker rm -f "$name-control" "$name-dns" "$name-dhcp" "$name-gateway" > /dev/null
 done
 clean
 echo "image: everything as expected"

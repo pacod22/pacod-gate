@@ -402,6 +402,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "futures-channel"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
+dependencies = [
+ "futures-core",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -547,7 +556,9 @@ checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -796,6 +807,7 @@ dependencies = [
  "pacod-gate-control",
  "pacod-gate-dhcp",
  "pacod-gate-dns",
+ "pacod-gate-gateway",
  "pacod-gate-policy",
  "pacod-gate-qlog",
  "pacod-gate-resolver",
@@ -816,9 +828,12 @@ dependencies = [
  "pacod-gate-config",
  "pacod-gate-control",
  "pacod-gate-dhcp",
+ "pacod-gate-gateway",
  "pacod-gate-qlog",
+ "pacod-gate-resolver",
  "pacod-gate-sys",
  "pacod-gate-wire",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -831,6 +846,7 @@ dependencies = [
  "pacod-gate-policy",
  "pacod-gate-qlog",
  "pacod-gate-resolver",
+ "pacod-gate-urlmatch",
  "pacod-gate-wire",
  "serde",
  "serde_json",
@@ -888,6 +904,20 @@ dependencies = [
 [[package]]
 name = "pacod-gate-gateway"
 version = "0.1.0"
+dependencies = [
+ "hyper",
+ "pacod-gate-config",
+ "pacod-gate-control",
+ "pacod-gate-policy",
+ "pacod-gate-resolver",
+ "pacod-gate-urlmatch",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "pacod-gate-lists"

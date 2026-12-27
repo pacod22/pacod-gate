@@ -53,7 +53,7 @@ button:disabled{opacity:.55;cursor:default}.actions button,.actions .button{min-
 .problem{color:var(--bad);background:var(--bad-back);padding:.5rem .8rem;border-radius:6px;overflow-wrap:anywhere}.result{white-space:pre-wrap}
 .empty{color:var(--soft)}
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:inherit;width:min(36rem,calc(100vw - 2rem));padding:1.3rem}dialog::backdrop{background:#0008}
-dialog h2{margin-bottom:1rem}dialog form{display:grid;gap:.9rem}dialog footer{display:flex;justify-content:flex-end;gap:.6rem;margin-top:.6rem}
+dialog h2{margin-bottom:1rem}dialog form,.card form:not(.bar){display:grid;gap:.9rem}dialog footer{display:flex;justify-content:flex-end;gap:.6rem;margin-top:.6rem}
 fieldset{border:1px solid var(--line);border-radius:6px;margin:0}
 .entrance{max-width:24rem;margin:8vh auto 0;display:grid;gap:1rem}.entrance h1{display:flex;gap:.6rem;align-items:center}.entrance form{display:grid;gap:.9rem}
 .secret{font-size:1.15rem;letter-spacing:.04em}

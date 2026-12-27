@@ -109,3 +109,53 @@ check_updated() {
 	until_ok "list update after the update" pacod-gate update --confirm
 	until_ok "name from the new list" answers second.example 0.0.0.0
 }
+
+# The URL gateway on the real ports, under all protections. "$@" starts or stops its service. Afterwards it
+# runs without anything to do.
+check_gateway() {
+	echo 'a passphrase of this test' > /root/passphrase
+	pacod-gate ca new /root/stick --passphrase-file /root/passphrase > /tmp/last || { cat /tmp/last; fail "ca new"; }
+	cat /root/pacod-gate-test.toml - > /root/pacod-gate-url.toml <<'C'
+[[group]]
+name = "managed"
+clients = ["127.0.0.0/8"]
+url_inspection = true
+[gateway]
+listen = ["127.0.0.3:443"]
+[[url_rule]]
+host = "www.example.test"
+path = "/bad/**"
+action = "block"
+C
+	pacod-gate apply /root/pacod-gate-url.toml || fail "apply with a gateway"
+	until_ok "without the gateway, the host is blocked" answers www.example.test 0.0.0.0
+	pacod-gate ca sign /root/stick --passphrase-file /root/passphrase > /tmp/last || { cat /tmp/last; fail "ca sign"; }
+	key=/var/lib/pacod-gate/gateway/authority
+	[ "$(stat -c '%a %U' $key)" = '600 pacod-gate-gateway' ] || { ls -l $key; fail "others can read the key of the gateway"; }
+	"$@" start || fail "the gateway does not start"
+	until_ok "DNS leads to the gateway" answers www.example.test 127.0.0.3
+	until_ok "the gateway blocks an address" blocks_address
+	until_ok "without encryption, the gateway sends clients to encryption" leads_to_encryption
+	gateway=$(pgrep -x -f '/usr/bin/pacod-gate gateway')
+	[ "$(stat -c %U "/proc/$gateway")" = pacod-gate-gateway ] || fail "the gateway has another user"
+	grep -qi '^CapEff:.*0000000000000400$' "/proc/$gateway/status" || { grep Cap "/proc/$gateway/status"; fail "the rights of the gateway"; }
+	pacod-gate status > /tmp/last
+	grep -q 'gateway: running' /tmp/last || fail "the status does not know the gateway"
+	if grep 'runs without' /tmp/last; then fail "a protection is missing"; fi
+	until_ok "the log says which rule has decided" sh -c "pacod-gate url-log | grep -q 'GET https://www.example.test/x/../bad/a block'"
+	[ "$(stat -c '%a %U' /var/lib/pacod-gate/gateway/log)" = '750 pacod-gate-gateway' ] || fail "others can change the log of the gateway"
+	"$@" stop
+	until_ok "after the end of the gateway, the host is blocked" answers www.example.test 0.0.0.0
+	pacod-gate apply /root/pacod-gate-test.toml || fail "apply"
+	"$@" start
+	rm -r /root/stick
+}
+blocks_address() {
+	printf 'GET /x/../bad/a HTTP/1.1\r\nHost: www.example.test\r\nConnection: close\r\n\r\n' |
+		openssl s_client -quiet -CAfile /root/stick/root.pem -verify_return_error -verify_hostname www.example.test \
+			-servername www.example.test -connect 127.0.0.3:443 2> /dev/null | grep -q '^HTTP/1.1 403'
+}
+leads_to_encryption() {
+	pacod-gate explain www.example.test --client 127.0.0.1 | grep -q 'the URL gateway decides about each address' || return 1
+	(printf 'GET /a HTTP/1.1\r\nHost: www.example.test\r\n\r\n'; sleep 1) | nc 127.0.0.3 80 | grep -qi '^location: https://www.example.test/a'
+}

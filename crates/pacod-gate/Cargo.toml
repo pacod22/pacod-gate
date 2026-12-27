@@ -27,6 +27,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+pacod-gate-gateway.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true

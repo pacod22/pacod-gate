@@ -58,7 +58,7 @@ impl Status {
 
 /// Why it happened. The numbers are those of one version of the configuration, counted from 0.
 /// Redirections after the last own one belong to the filtered search.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cause {
     /// Nothing special.
     None,
@@ -82,6 +82,8 @@ pub enum Cause {
     PrivateRelay,
     /// `resolver.arpa`.
     Resolver,
+    /// A rule for addresses.
+    Url(u32),
 }
 
 impl Cause {
@@ -98,6 +100,7 @@ impl Cause {
             Cause::Firefox => (8, 0),
             Cause::PrivateRelay => (9, 0),
             Cause::Resolver => (10, 0),
+            Cause::Url(number) => (11, number),
         }
     }
 
@@ -114,6 +117,7 @@ impl Cause {
             8 => Cause::Firefox,
             9 => Cause::PrivateRelay,
             10 => Cause::Resolver,
+            11 => Cause::Url(number),
             _ => return None,
         })
     }

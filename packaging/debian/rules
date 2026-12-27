@@ -10,4 +10,5 @@ override_dh_strip override_dh_dwz override_dh_shlibdeps override_dh_strip_nondet
 override_dh_installsystemd:
 	dh_installsystemd --restart-after-upgrade pacod-gate-control.service pacod-gate-dns.service pacod-gate-firewall.service
 	# Two DHCP servers in one network disturb each other, so an administrator has to start this one.
-	dh_installsystemd --restart-after-upgrade --no-enable --no-start pacod-gate-dhcp.service
+	# The URL gateway needs an address and a certificate first.
+	dh_installsystemd --restart-after-upgrade --no-enable --no-start pacod-gate-dhcp.service pacod-gate-gateway.service

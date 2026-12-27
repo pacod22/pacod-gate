@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+mod ca;
 mod cli;
 mod dhcp;
 mod dhcp6;
 mod firewall;
+mod gateway;
 mod import;
 mod leases;
 mod others;
@@ -54,6 +56,9 @@ Commands:
   log [--client <address>] [--name <part>] [--status <status>] [--limit <number>] [--follow]
                 show the latest queries; the status is forwarded, cached, blocked, local,
                 redirected or failed
+  url-log [--limit <number>]
+                show for which requests a rule of the URL gateway has decided, without what follows
+                the ? in an address
   status        show processes, versions, lists, messages and the state of the machine
   debug-report  write a report for somebody who helps, without passwords, keys, names and
                 addresses; it is never sent anywhere
@@ -63,6 +68,11 @@ Commands:
   leases import <file>
                 take over the leases of Pi-hole from its file dhcp.leases, so that devices keep
                 their addresses
+  ca new <directory> [--passphrase-file <file>]
+                create the certificate authority for the URL gateway, best on a USB stick
+  ca sign <directory> [--passphrase-file <file>]
+                let the gateway make certificates for the hosts that have a [[url_rule]] now,
+                for 180 days
   firewall show [--format nftables|iptables|addresses]
                 show the rules that keep devices from using other DNS servers; with a format,
                 for a router
@@ -88,7 +98,7 @@ Commands use the control process if it is running, and do the work themselves if
 
 Options:
   --allow-missing-protection
-                       for control: start although the system cannot protect files or system
+                       for control and gateway: start although the system cannot protect files or system
                        calls; status shows what is missing
   --state <directory>  where configuration, policy and lists are kept
                        (default: /var/lib/pacod-gate)
@@ -114,10 +124,8 @@ pub fn main(dns: fn(Store) -> Finished) -> ExitCode {
         [Some("control")] => finish("control", control(store, false)),
         [Some("control"), Some("--allow-missing-protection")] => finish("control", control(store, true)),
         [Some("dhcp")] => finish("dhcp", dhcp::run(store)),
-        [Some("gateway")] => {
-            eprintln!("pacod-gate gateway: not implemented yet");
-            ExitCode::FAILURE
-        }
+        [Some("gateway")] => finish("gateway", gateway::run(store, false)),
+        [Some("gateway"), Some("--allow-missing-protection")] => finish("gateway", gateway::run(store, true)),
         // Steps of an update, each in its own process.
         [Some("fetch-list")] => child(fetch_list(io::stdin(), io::stdout())),
         [Some("parse-list")] => child(parse_list(io::stdin(), io::stdout())),
@@ -161,6 +169,11 @@ fn child(result: Result<String, String>) -> ExitCode {
     code
 }
 
+/// Why a process does not start without consent.
+fn lacks(unprotected: &[String]) -> String {
+    format!("this system lacks {}; to start anyway, use --allow-missing-protection", unprotected.join(" and "))
+}
+
 /// Loads lists at the planned times and answers the API.
 fn control(store: Store, consent: bool) -> Finished {
     // Also without a configuration: the first one can come through the API.
@@ -176,11 +189,7 @@ fn control(store: Store, consent: bool) -> Finished {
         calls: Calls::Control,
     })?;
     if !unprotected.is_empty() && !consent {
-        return Err(format!(
-            "this system lacks {}; to start anyway, use --allow-missing-protection",
-            unprotected.join(" and ")
-        )
-        .into());
+        return Err(lacks(&unprotected).into());
     }
     let service = Arc::new(Service::new(store, program).lacks(unprotected));
     let planned = service.clone();

@@ -31,7 +31,7 @@ for module in virtio_pci virtio_mmio virtio_blk ext4 af_packet bridge veth; do m
 state=/var/lib/pacod-gate
 mkdir -p $state /tmp; mount -t ext4 /dev/vda $state || echo "NO DISK"
 addgroup -S pacod-gate
-for user in pacod-gate pacod-gate-dns pacod-gate-dhcp; do adduser -S -D -H -G pacod-gate $user; done
+for user in pacod-gate pacod-gate-dns pacod-gate-dhcp pacod-gate-gateway; do adduser -S -D -H -G pacod-gate $user; done
 ip link set lo up
 ip link add lan0 type bridge; ip link set lan0 address 02:00:00:00:00:01 up; ip addr add 10.80.0.1/22 dev lan0
 ip link add load0 type veth peer name load1; ip link set load0 master lan0 up; ip link set load1 up

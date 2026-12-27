@@ -6,3 +6,4 @@ d /var/lib/pacod-gate/log      0750 pacod-gate-dns pacod-gate -
 d /var/lib/pacod-gate/dns      0750 pacod-gate-dns pacod-gate -
 d /var/lib/pacod-gate/tls      0700 pacod-gate-dns pacod-gate -
 d /var/lib/pacod-gate/dhcp     0750 pacod-gate-dhcp pacod-gate -
+d /var/lib/pacod-gate/gateway  0750 pacod-gate-gateway pacod-gate -

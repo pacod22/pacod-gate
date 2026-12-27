@@ -167,7 +167,7 @@ fn feed(mut process: Command, passphrase: &str, mut rest: impl Read) -> Finished
 
 /// From a file, from somebody at the keyboard, or from the first line of standard input. Never from the
 /// command line itself, which every user of the system can see.
-fn passphrase(file: Option<&str>, is_new: bool) -> Result<String, String> {
+pub(crate) fn passphrase(file: Option<&str>, is_new: bool) -> Result<String, String> {
     if let Some(path) = file {
         let mut text = String::new();
         let read = File::open(path).and_then(|file| file.take(MAX_PASSPHRASE).read_to_string(&mut text));

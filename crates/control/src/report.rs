@@ -263,12 +263,23 @@ fn processes(out: &mut String, now: &Present) -> std::fmt::Result {
             }
         }
     }
+    writeln!(out, "gateway is running = {}", now.gateway.is_some())?;
+    if let Some(gateway) = &now.gateway {
+        writeln!(out, "version of gateway = {}\nuptime of gateway = {} s", gateway.version, gateway.uptime)?;
+        let (works, uncovered) = (gateway.problem.is_none(), gateway.uncovered.len());
+        writeln!(out, "gateway: certificate works = {works}, {} hosts, {uncovered} without", gateway.hosts)?;
+        for (what, count) in &gateway.requests {
+            writeln!(out, "gateway: {what} = {count}")?;
+        }
+        writeln!(out, "gateway: servers without a revocation list = {}", gateway.unasked)?;
+        writeln!(out, "gateway: hosts whose certificate was refused = {}", gateway.refused.len())?;
+    }
     let failing = now.receivers.iter().filter(|receiver| receiver.problem.is_some()).count();
     writeln!(out, "receivers with a problem = {failing} of {}", now.receivers.len())?;
     out.write_str("\n[messages]\n")?;
     for Condition { kind, level, subject, .. } in &now.conditions {
         let about = match *kind {
-            "restart" | "dns-unprotected" | "dhcp-unprotected" | "control-unprotected" => {
+            "restart" | "dns-unprotected" | "dhcp-unprotected" | "gateway-unprotected" | "control-unprotected" => {
                 format!(": {}", known(&SUBJECTS, subject))
             }
             _ => String::new(),

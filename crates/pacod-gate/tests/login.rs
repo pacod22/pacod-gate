@@ -54,6 +54,7 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::Restore, Right::Administrator),
         (Call::DebugReport, Right::Administrator),
         (Call::ImportLeases, Right::Administrator),
+        (Call::UrlHits { limit: 1 }, Right::Viewer),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -85,10 +86,11 @@ fn calls() -> Vec<(Call, Right)> {
         Call::Restore => 26,
         Call::DebugReport => 27,
         Call::ImportLeases => 28,
+        Call::UrlHits { .. } => 29,
         // Not even for administrators in the network; see below.
         Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..29), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..30), "a call is missing");
     calls
 }
 
@@ -535,6 +537,23 @@ fn every_call_with_app_passwords() {
     let hook =
         format!("{config}[[receiver]]\nname = \"h\"\nurl = \"https://hook.example\"\ntoken_file = \"/etc/hosts\"\n");
     assert_eq!(with_app(&gate, &apply, admin, "", &hook).status, 403);
+    // The same for whoever could read what devices send, or have it sent to somebody else.
+    let gateway = "[gateway]\nlisten = [\"192.0.2.3:443\"]\n";
+    let inspected = "[[group]]\nname = \"managed\"\nclients = [\"192.0.2.64/27\"]\nurl_inspection = true\n";
+    let rule = "[[url_rule]]\nhost = \"www.example.com\"\n";
+    let reroute = format!("{rule}action = \"reroute\"\nto = \"https://other.example\"\n");
+    for part in [gateway, inspected, &reroute] {
+        let refused = with_app(&gate, &apply, admin, "", &format!("{config}{part}"));
+        assert!(refused.status == 403 && refused.body.contains("URL inspection"), "{part}: {}", refused.body);
+    }
+    // What is there already hinders no other change; more devices do.
+    let all = format!("{config}{gateway}{inspected}{reroute}");
+    gate.command(&["apply", &gate.world.file("next.toml", &all)]);
+    let other =
+        format!("{all}{rule}path = \"/a\"\naction = \"block\"\n").replace("true\n", "true\nsafe_search = true\n");
+    assert!(other.contains("safe_search"));
+    assert_eq!(with_app(&gate, &apply, admin, "", &other).status, 200);
+    assert_eq!(with_app(&gate, &apply, admin, "", &other.replace("/27", "/26")).status, 403);
     for text in [&hook, &config] {
         gate.command(&["apply", &gate.world.file("next.toml", text)]);
     }

@@ -2,6 +2,7 @@ pacod-gate usr/bin
 systemd/pacod-gate-control.service usr/lib/systemd/system
 systemd/pacod-gate-dns.service usr/lib/systemd/system
 systemd/pacod-gate-dhcp.service usr/lib/systemd/system
+systemd/pacod-gate-gateway.service usr/lib/systemd/system
 systemd/pacod-gate-firewall.service usr/lib/systemd/system
 systemd/sysusers/pacod-gate.conf usr/lib/sysusers.d
 systemd/tmpfiles/pacod-gate.conf usr/lib/tmpfiles.d

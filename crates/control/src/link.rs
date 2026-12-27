@@ -95,6 +95,58 @@ pub struct DhcpState {
     pub ranges: Vec<RangeState>,
 }
 
+/// What the URL gateway can be asked. Like the DHCP process, it cannot be told to do anything.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
+pub enum GatewayRequest {
+    /// The answer is a [`GatewayState`].
+    State,
+}
+
+/// A host whose certificate from the gateway devices do not accept.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RefusedHost {
+    /// Its name.
+    pub host: String,
+    /// How many connections have failed.
+    pub connections: u64,
+    /// From how many devices, as far as they are counted.
+    pub devices: usize,
+}
+
+/// How the URL gateway is doing. Contains nothing about clients.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GatewayState {
+    /// The version of the configuration in use.
+    pub version: u64,
+    /// Seconds since the start.
+    pub uptime: u64,
+    /// Protections that the system lacks.
+    pub unprotected: Vec<String>,
+    /// Why there is no usable certificate, and so nobody is led to the gateway.
+    pub problem: Option<String>,
+    /// Until when the certificate is valid, in seconds since 1970.
+    pub until: Option<i64>,
+    /// How many hosts the gateway serves.
+    pub hosts: usize,
+    /// Hosts with rules that the certificate does not permit.
+    pub uncovered: Vec<String>,
+    /// Requests since the start, by what happened to them.
+    pub requests: BTreeMap<String, u64>,
+    /// Connections to servers whose revocation list said nothing.
+    #[serde(default)]
+    pub unasked: u64,
+    /// Hosts whose certificate devices have refused since the start.
+    #[serde(default)]
+    pub refused: Vec<RefusedHost>,
+    /// The certificate that devices must trust, as PEM, and its fingerprint.
+    #[serde(default)]
+    pub root: Option<(String, String)>,
+    /// Why the log of the rules cannot be written.
+    #[serde(default)]
+    pub log: Option<String>,
+}
+
 /// The addresses behind one interface.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RangeState {

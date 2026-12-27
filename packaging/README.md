@@ -112,6 +112,70 @@ With `ipv6 = true`, devices hear the DNS server and the domain over IPv6 too, by
 
 If `dns` is set, it needs IPv4 and IPv6 addresses.
 
+## URL gateway
+
+DNS knows only the name of a host. For the few hosts where you need rules for whole addresses, DNS leads the devices to the URL gateway, which ends the encryption, decides, and passes everything else on. It stores no content. Four things to know first:
+
+- **It reads the traffic of these hosts, passwords included.** Use it only for devices that you manage and whose users know about it. Everywhere else, the `fallback` of each rule counts for the whole host.
+- The devices must trust a certificate authority of your own. Many apps accept only the certificate of their maker, and do not work with such a host.
+- It needs an IP address of its own if something else on this machine uses port 443, such as `server.api` or DNS over HTTPS.
+- Rules do not see the content of forms, only host, path, query and method.
+
+1. Create the certificate authority on a USB stick. Whoever has the stick and the passphrase can pretend to be any host for these devices:
+
+   `sudo pacod-gate ca new /media/stick/pacod-gate`
+
+2. Install `root.pem` from the stick on the managed devices, and only there.
+3. Add the gateway, a group, and the rules, then `pacod-gate apply <file>`:
+
+   ```toml
+   [gateway]
+   listen = ["192.168.1.3:443"]
+
+   [[group]]
+   name = "managed"
+   clients = ["192.168.1.64/27"]
+   url_inspection = true
+
+   [[url_rule]]
+   host = "www.example.com"
+   path = "/downloads/*.exe"
+   action = "block"             # allow, block, redirect or reroute; the last two need "to"
+   fallback = "allow"           # where the gateway cannot look: allow or block, the default
+   ```
+
+4. Let the gateway make certificates for these hosts: `sudo pacod-gate ca sign /media/stick/pacod-gate`. Then remove the stick. This is needed again for every new host, and at the latest after 180 days; `pacod-gate status` says so 30 days before.
+5. Start it:
+   - Debian and Ubuntu: `sudo systemctl enable --now pacod-gate-gateway`
+   - Alpine: `rc-update add pacod-gate-gateway; rc-service pacod-gate-gateway start`
+   - Containers: `docker compose --profile gateway up -d`
+
+### Install the certificate on a device
+
+An inspected device finds the certificate at `http://<address of the gateway>/`. This page is not encrypted. So compare the fingerprint there with the one in `pacod-gate status` or on the page "Web addresses" before you trust it. How to add a certificate authority depends on the system; phones often want a second confirmation in their settings. Many apps on Android do not accept authorities that a user has added.
+
+### Apps that stop working
+
+If devices break off connections because of the certificate, `pacod-gate status` and the page "Web addresses" name the host. If the certificate is installed there and only one app fails, it accepts only that of its maker. Then the gateway must leave the host alone:
+
+```toml
+[gateway]
+listen = ["192.168.1.3:443"]
+no_inspection = ["app.example.com", "||bank.example^"]
+```
+
+The `fallback` of each rule then counts for the whole host. Some apps say no reason when they stop. If an app fails only on inspected devices, try the same.
+
+### What is stored
+
+`pacod-gate url-log` shows for which requests a rule has decided: time, device, method, host, path and rule, without what follows the `?`. `log.level` and `log.days` count for it too. With `no-clients` the device is missing; with every stricter level nothing is written. Tell the people who use these devices that you inspect them, for which hosts, and how long you keep this log. At work, the law often demands more, such as an agreement.
+
+Changes of `[gateway]`, of a group with URL inspection and of `reroute` need a login that is not older than five minutes.
+
+### Check
+
+`pacod-gate explain www.example.com --client 192.168.1.70` shows whether a device is led to the gateway. If the gateway stops, `fallback` counts; devices may need up to a minute, because they remember the address for so long.
+
 ## Access from the network
 
 Without `server.api`, only the command line on the machine itself can change anything. To log in from elsewhere:

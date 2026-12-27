@@ -7,14 +7,14 @@ use pacod_gate_qlog::Cause;
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
-use crate::link::{DhcpState, State};
+use crate::link::{DhcpState, GatewayState, State};
 use crate::update::{Attempts, Copy};
 
 /// The entry of the configuration behind a decision.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Reason {
     /// `none`, `default`, `rule`, `list`, `zone`, `redirect`, `safe-search`,
-    /// `private-address`, `network`, `firefox-canary`, `private-relay` or `designated-resolver`.
+    /// `private-address`, `network`, `firefox-canary`, `private-relay`, `designated-resolver` or `url_rule`.
     pub kind: String,
     /// The number of the entry, counted from 1 as in messages about the configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +39,7 @@ impl Reason {
             Cause::Firefox => ("firefox-canary", None),
             Cause::PrivateRelay => ("private-relay", None),
             Cause::Resolver => ("designated-resolver", None),
+            Cause::Url(number) => ("url_rule", Some(number)),
         };
         let index = number.unwrap_or(0) as usize;
         let text = config.and_then(|config| match cause {
@@ -49,6 +50,10 @@ impl Reason {
             Cause::List(_) => config.list.get(index).map(|list| list.name.clone()),
             Cause::Zone(_) => config.zone.get(index).map(|zone| zone.name.clone()),
             Cause::Redirect(_) => config.redirect.get(index).map(|entry| format!("{} to {}", entry.matches, entry.to)),
+            Cause::Url(_) => config
+                .url_rule
+                .get(index)
+                .map(|rule| format!("{}{}", rule.host, rule.path.as_deref().unwrap_or_default())),
             Cause::Network(_) => config.protection.block_networks.get(index).cloned(),
         });
         // Behind the own ones, the compiler has added those for the filtered search.
@@ -199,6 +204,9 @@ pub struct Status {
     /// The DHCP process, if it is running.
     #[serde(default)]
     pub dhcp: Option<DhcpState>,
+    /// How the URL gateway is doing, if it is running.
+    #[serde(default)]
+    pub gateway: Option<GatewayState>,
     /// The copies of the lists.
     pub lists: Vec<ListStatus>,
     /// The last attempts to load lists.

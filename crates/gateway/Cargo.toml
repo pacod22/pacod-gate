@@ -10,3 +10,17 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pacod-gate-config.workspace = true
+pacod-gate-control.workspace = true
+pacod-gate-policy.workspace = true
+pacod-gate-resolver.workspace = true
+pacod-gate-urlmatch.workspace = true
+hyper.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

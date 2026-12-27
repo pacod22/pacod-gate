@@ -129,6 +129,42 @@ fn dhcp_opens_no_socket_and_reaches_no_other_process() {
     });
 }
 
+/// Work package 8.3. The gateway talks to the whole network, so it reaches nothing on this machine except
+/// what was opened before.
+#[test]
+fn the_gateway_changes_only_its_log_and_reaches_no_other_process() {
+    let place = Place::new();
+    let (versions, own) = (place.0.join("versions"), place.0.join("log"));
+    let dns = place.0.join("control/socket");
+    let listener = UnixListener::bind(&dns).expect("a socket");
+    let mut open = UnixStream::connect(&dns).expect("before");
+    fs::write(own.join("authority"), "key").expect("written");
+    let log = own.join("log");
+    fs::create_dir(&log).expect("created");
+    let rights = Rights { read: &[&versions, &own], write: &[&log], execute: &[], calls: Calls::Gateway };
+    with(rights, || {
+        assert!(refused(UnixStream::connect(&dns)), "pausing and older versions");
+        assert!(refused(pacod_gate_sys::neighbour::Neighbours::open()));
+        assert!(refused(fs::read(place.0.join("secrets/key"))));
+        for directory in [&versions, &own] {
+            assert!(refused(File::create(directory.join("new"))));
+        }
+        assert!(refused(OpenOptions::new().write(true).open(own.join("authority"))));
+        assert!(refused(fs::remove_file(own.join("authority"))));
+        assert!(refused(Command::new("/proc/self/exe").spawn()));
+        // What it needs still works.
+        fs::read(versions.join("policy")).expect("allowed");
+        fs::read(own.join("authority")).expect("allowed");
+        File::create_new(log.join("day")).and_then(|mut file| file.write_all(b"x")).expect("allowed");
+        fs::remove_file(log.join("day")).expect("allowed");
+        open.write_all(b"x").expect("allowed");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("allowed");
+        TcpStream::connect(listener.local_addr().expect("an address")).expect("allowed");
+        listener.accept().expect("allowed");
+    });
+    drop(listener);
+}
+
 #[test]
 fn the_parser_has_neither_files_nor_network() {
     let place = Place::new();

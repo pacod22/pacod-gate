@@ -12,6 +12,7 @@ RUN set -e; chmod 0755 /new/usr/bin/pacod-gate; \
     echo 'pacod-gate:x:5300:5300::/var/lib/pacod-gate:/sbin/nologin' > /new/etc/passwd; \
     echo 'pacod-gate-dns:x:5301:5300::/var/lib/pacod-gate:/sbin/nologin' >> /new/etc/passwd; \
     echo 'pacod-gate-dhcp:x:5302:5300::/var/lib/pacod-gate:/sbin/nologin' >> /new/etc/passwd; \
+    echo 'pacod-gate-gateway:x:5303:5300::/var/lib/pacod-gate:/sbin/nologin' >> /new/etc/passwd; \
     cat /new/etc/group >> /etc/group; cat /new/etc/passwd >> /etc/passwd; \
     cp /etc/ssl/certs/ca-certificates.crt /new/etc/ssl/certs/; \
     grep '^d ' /tmpfiles | while read -r _ path mode user group _; do \

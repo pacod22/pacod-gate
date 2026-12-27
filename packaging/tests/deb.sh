@@ -10,7 +10,7 @@ program=$(realpath "$1")
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1798329600}" DEBIAN_FRONTEND=noninteractive
 [ -d /run/systemd/system ] || fail "systemd is not running"
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends build-essential debhelper apt-utils gnupg openssl bind9-dnsutils iproute2 nftables > /dev/null
+apt-get install -y -qq --no-install-recommends build-essential debhelper apt-utils gnupg openssl bind9-dnsutils iproute2 nftables netcat-openbsd procps > /dev/null
 ask() { dig +short +time=1 +tries=1 @127.0.0.1 "$1" A; }
 
 keys=$(mktemp -d); source=$(mktemp -d); chmod 755 "$source"
@@ -44,15 +44,20 @@ systemctl is-enabled --quiet pacod-gate-control pacod-gate-dns || fail "the serv
 if systemctl is-enabled --quiet pacod-gate-dhcp || systemctl is-active --quiet pacod-gate-dhcp; then
 	fail "the DHCP server runs although nobody asked for it"
 fi
+if systemctl is-enabled --quiet pacod-gate-gateway || systemctl is-active --quiet pacod-gate-gateway; then
+	fail "the URL gateway runs although nobody asked for it"
+fi
 start_provider
 check_installed
 systemctl start pacod-gate-dhcp
 until_ok "dhcp waits for its configuration" sh -c 'journalctl -u pacod-gate-dhcp | grep -q "waiting for \[\[dhcp\]\]"'
+gateway() { systemctl "$1" pacod-gate-gateway; }
+check_gateway gateway
 check_api systemctl restart pacod-gate-control
 firewall() { systemctl "$1" pacod-gate-firewall; }
 check_firewall firewall
 systemctl is-enabled --quiet pacod-gate-firewall || fail "the rules are missing after a restart"
-pids() { systemctl show -P MainPID pacod-gate-control pacod-gate-dns pacod-gate-dhcp | grep . | tr '\n' ' '; }
+pids() { systemctl show -P MainPID pacod-gate-control pacod-gate-dns pacod-gate-dhcp pacod-gate-gateway | grep . | tr '\n' ' '; }
 
 echo "== a changed package and a changed index are refused"
 mkdir "$keys/good"
@@ -79,6 +84,7 @@ echo "processes before: $before after: $after"
 for process in $before; do case " $after" in *" $process "*) fail "an old process still runs" ;; esac; done
 check_updated "$before" "$after"
 systemctl is-active --quiet pacod-gate-dhcp || fail "the DHCP server does not run after the update"
+systemctl is-active --quiet pacod-gate-gateway || fail "the URL gateway does not run after the update"
 if systemctl is-enabled --quiet pacod-gate-dhcp; then fail "the update has enabled the DHCP server"; fi
 [ -n "${NO_DHCP:-}" ] || sh "$here/dhcp-service.sh"
 

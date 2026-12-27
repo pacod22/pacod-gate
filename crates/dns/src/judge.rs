@@ -6,6 +6,7 @@ use pacod_gate_wire::{Header, Name, Question, Records, qtype};
 
 use crate::guard::Objection;
 use crate::server::Active;
+use crate::steering::Steered;
 
 const ALLOWED: Route =
     Route::Decided(Decision { action: Action::Allow, cause: Cause::Default, answer: BlockAnswer::Null });
@@ -17,6 +18,8 @@ pub(crate) struct Judge<'a> {
     pub(crate) group: u8,
     /// Nothing is blocked for this group at the moment.
     pub(crate) paused: bool,
+    /// The gateway itself asks: it must get the real address.
+    pub(crate) direct: bool,
     /// Where each step is noted, for an explanation.
     pub(crate) steps: Option<&'a RefCell<Vec<Step>>>,
 }
@@ -69,6 +72,16 @@ impl Judge<'_> {
             Route::Decided(decision) if self.paused && decision.action == Action::Block => ALLOWED,
             _ => route,
         }
+    }
+
+    /// Whether the client is led to the gateway instead, or must not have the host at all.
+    pub(crate) fn steer(&self, name: &Name, route: &Route) -> Option<Steered> {
+        let steering = self.active.steering.as_deref()?;
+        // A name that does not exist for this client stays missing.
+        if self.paused || self.direct || matches!(route, Route::Missing(_)) {
+            return None;
+        }
+        steering.find(name, self.group, self.active.served.as_deref())
     }
 
     fn policy_route(&self, name: &Name, qtype: u16, redirect: bool) -> Route {

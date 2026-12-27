@@ -13,6 +13,7 @@
 	import Log from './pages/Log.svelte';
 	import Overview from './pages/Overview.svelte';
 	import Rules from './pages/Rules.svelte';
+	import Urls from './pages/Urls.svelte';
 	import Users from './pages/Users.svelte';
 
 	const pages = [
@@ -22,6 +23,7 @@
 		{ at: 'lists', title: 'Lists', page: Lists },
 		{ at: 'groups', title: 'Groups and devices', page: Groups, admin: true },
 		{ at: 'rules', title: 'Rules', page: Rules, admin: true },
+		{ at: 'urls', title: 'Web addresses', page: Urls },
 		{ at: 'local', title: 'Local names', page: Local, admin: true },
 		{ at: 'addresses', title: 'Addresses', page: Addresses },
 		{ at: 'config', title: 'Configuration', page: Config, admin: true },

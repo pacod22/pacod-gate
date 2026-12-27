@@ -201,6 +201,10 @@ impl Config {
             let place = || format!("group {}", group.name);
             let clients: Vec<String> = self.clients(&group.name).collect();
             if clients.iter().any(|client| client.starts_with("host:")) {
+                if group.url_inspection {
+                    let what = "it is entered by host name, which every device can choose, and has URL inspection";
+                    warnings.push(Problem::new(place(), what));
+                }
                 let sees =
                     |zone: &&crate::Zone| zone.groups.as_ref().is_some_and(|groups| groups.contains(&group.name));
                 if let Some(zone) = self.zone.iter().find(sees) {
@@ -239,6 +243,7 @@ impl Config {
                 warnings.push(Problem::new(format!("redirect {number}"), what));
             }
         }
+        warnings.extend(self.url_warnings());
         warnings.extend(self.bypass_warnings());
         warnings.extend(self.receivers().iter().flatten().filter(|receiver| receiver.is_secret()).map(|receiver| {
             let what = "the address looks like a secret; put it into a file and use url_file";
@@ -304,7 +309,7 @@ impl Config {
     }
 
     /// The set of groups with these names; all without names.
-    fn mask(&self, names: Option<&Vec<String>>) -> Result<Mask, String> {
+    pub(crate) fn mask(&self, names: Option<&Vec<String>>) -> Result<Mask, String> {
         let known = self.group_names();
         let Some(names) = names else { return Ok(mask(0..known.len())) };
         if names.is_empty() {
@@ -505,7 +510,7 @@ pub(crate) fn is_label(text: &str) -> bool {
 }
 
 /// Whether two servers with the same protocol cannot have these addresses at the same time.
-fn overlap(one: std::net::SocketAddr, other: std::net::SocketAddr) -> bool {
+pub(crate) fn overlap(one: std::net::SocketAddr, other: std::net::SocketAddr) -> bool {
     let all = one.ip().is_unspecified() || other.ip().is_unspecified();
     one.port() == other.port() && one.port() != 0 && one.is_ipv4() == other.is_ipv4() && (all || one.ip() == other.ip())
 }

@@ -32,11 +32,13 @@ fn help_lists_every_role() {
 }
 
 #[test]
-fn a_role_without_implementation_fails_and_says_so() {
-    let output = run(&["gateway"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("gateway: not implemented yet"));
-    assert!(stdout(&output).is_empty());
+fn a_role_without_a_configuration_fails_and_says_so() {
+    for role in ["dns", "dhcp", "gateway"] {
+        let output = run(&[role, "--state", "/nowhere/pacod-gate"]);
+        assert_eq!(output.status.code(), Some(1), "{role}");
+        assert!(stderr(&output).contains(&format!("{role}: there is no configuration yet")), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+    }
 }
 
 #[test]

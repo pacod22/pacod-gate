@@ -167,14 +167,15 @@ ${more}`;
 			/** What `control` has written. */
 			said: control.said,
 			url: `https://gate.test:${api}`,
-			/** Answers as the DHCP process, which needs Linux and rights that a test does not have. */
-			async dhcp(answers) {
+			/** Answers as another process, which needs Linux, rights or devices that a test does not have. */
+			async acts(role, answers) {
 				const server = createServer((stream) => {
 					stream.on('error', () => {}).once('data', (line) => stream.end(JSON.stringify({ Ok: answers[JSON.parse(line).command] })));
 				});
-				mkdirSync(join(state, 'dhcp'), { recursive: true });
-				await new Promise((done) => server.listen(join(state, 'dhcp/socket'), done));
+				mkdirSync(join(state, role), { recursive: true });
+				await new Promise((done) => server.listen(join(state, role, 'socket'), done));
 				running.push({ stop: () => server.close() });
+				return join(state, role);
 			},
 			code: async (name, role) => /^code for [^:]+: (\S+)/.exec(await command('user', 'code', name, '--role', role))[1],
 			/** Sends queries and waits for all answers. */

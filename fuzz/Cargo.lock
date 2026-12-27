@@ -889,6 +889,7 @@ dependencies = [
  "pacod-gate-control",
  "pacod-gate-dhcp",
  "pacod-gate-dns",
+ "pacod-gate-gateway",
  "pacod-gate-lists",
  "pacod-gate-policy",
  "pacod-gate-qlog",
@@ -897,6 +898,24 @@ dependencies = [
  "pacod-gate-wire",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "pacod-gate-gateway"
+version = "0.1.0"
+dependencies = [
+ "hyper",
+ "pacod-gate-config",
+ "pacod-gate-control",
+ "pacod-gate-policy",
+ "pacod-gate-resolver",
+ "pacod-gate-urlmatch",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

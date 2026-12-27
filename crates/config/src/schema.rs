@@ -39,6 +39,10 @@ pub struct Config {
     pub record: Vec<Record>,
     /// Redirections by domain.
     pub redirect: Vec<Redirect>,
+    /// The URL gateway.
+    pub gateway: Option<crate::Gateway>,
+    /// Rules for addresses, which the gateway carries out.
+    pub url_rule: Vec<crate::UrlRule>,
     /// The DHCP server, one entry for each interface.
     pub dhcp: Vec<crate::Dhcp>,
     /// Who is told about problems.
@@ -271,6 +275,9 @@ pub struct Group {
     pub safe_search: bool,
     /// `strict` or `moderate`.
     pub youtube: Option<String>,
+    /// These devices trust the own certificate authority, so the gateway may look at addresses.
+    #[serde(default)]
+    pub url_inspection: bool,
 }
 
 /// `[[list]]`
@@ -440,6 +447,8 @@ impl Config {
         config.firewall()?;
         config.detection()?;
         config.dhcp()?;
+        config.url_rules()?;
+        config.gateway()?;
         Ok(config)
     }
 }

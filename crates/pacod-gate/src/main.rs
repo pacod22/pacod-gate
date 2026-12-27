@@ -6,6 +6,7 @@
 
 mod dns;
 mod names;
+mod steer;
 
 use std::process::ExitCode;
 

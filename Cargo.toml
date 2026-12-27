@@ -21,7 +21,9 @@ pacod-gate-lists = { path = "crates/lists" }
 pacod-gate-policy = { path = "crates/policy" }
 pacod-gate-qlog = { path = "crates/qlog" }
 pacod-gate-resolver = { path = "crates/resolver" }
+pacod-gate-gateway = { path = "crates/gateway" }
 pacod-gate-sys = { path = "crates/sys" }
+pacod-gate-urlmatch = { path = "crates/urlmatch" }
 pacod-gate-wire = { path = "crates/wire" }
 # Pinned exactly: PLAN.md, "Technology choices".
 domain = { version = "=0.13.1", default-features = false, features = ["ring", "std", "unstable-validator"] }
@@ -30,7 +32,7 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bytes = "1"
 h2 = "0.4.21"
 http = "1"
-hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2", "server"] }
 landlock = "0.4.8"
 libc = "0.2.192"
 memmap2 = "0.9.12"
@@ -91,3 +93,41 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.tokio]
 opt-level = 3
+
+# Size before speed: nothing here is on the way of a DNS query; see docs/adr/0047.
+[profile.release.package.pacod-gate-commands]
+opt-level = "z"
+[profile.release.package.pacod-gate-config]
+opt-level = "z"
+[profile.release.package.pacod-gate-control]
+opt-level = "z"
+[profile.release.package.pacod-gate-dhcp]
+opt-level = "z"
+[profile.release.package.pacod-gate-gateway]
+opt-level = "z"
+[profile.release.package.pacod-gate-urlmatch]
+opt-level = "z"
+[profile.release.package.h2]
+opt-level = "z"
+[profile.release.package.http]
+opt-level = "z"
+[profile.release.package.httparse]
+opt-level = "z"
+[profile.release.package.hyper]
+opt-level = "z"
+[profile.release.package.rcgen]
+opt-level = "z"
+[profile.release.package.regex-syntax]
+opt-level = "z"
+[profile.release.package.serde_core]
+opt-level = "z"
+[profile.release.package.serde_json]
+opt-level = "z"
+[profile.release.package.toml]
+opt-level = "z"
+[profile.release.package.toml_edit]
+opt-level = "z"
+[profile.release.package.toml_parser]
+opt-level = "z"
+[profile.release.package.yasna]
+opt-level = "z"

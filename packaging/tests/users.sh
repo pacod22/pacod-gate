@@ -9,7 +9,7 @@ cp "$1" /usr/bin/pacod-gate
 root=/var/lib/pacod-gate
 fail() { echo "FAILED: $1"; exit 1; }
 groupadd pacod-gate
-for user in pacod-gate pacod-gate-dns pacod-gate-dhcp; do useradd -g pacod-gate -d $root -s /usr/sbin/nologin $user; done
+for user in pacod-gate pacod-gate-dns pacod-gate-dhcp pacod-gate-gateway; do useradd -g pacod-gate -d $root -s /usr/sbin/nologin $user; done
 # The same content as in the file for systemd.
 grep '^d ' "$(dirname "$0")/../systemd/pacod-gate.tmpfiles" | while read -r _ path mode user group _; do
 	install -d -m "$mode" -o "$user" -g "$group" "$path"
@@ -55,7 +55,9 @@ pacod-gate user code admin --role administrator > /dev/null || fail "no code for
 echo '[]' | setpriv --reuid pacod-gate --regid pacod-gate --clear-groups tee $root/control/users.json > /dev/null
 as dns touch $root/log/allowed || fail "dns cannot write its log"
 as dhcp touch $root/dhcp/allowed || fail "dhcp cannot write its leases"
-for process in dns dhcp; do
+echo key | as gateway tee $root/gateway/authority > /dev/null || fail "gateway cannot write its state"
+as gateway chmod 600 $root/gateway/authority
+for process in dns dhcp gateway; do
 	as $process pacod-gate apply - < /root/config.toml && fail "$process can use the API"
 	for path in $root/new $root/versions/new $root/lists/new $root/control/new; do
 		as $process touch "$path" 2>/dev/null && fail "$process can write $path"
@@ -66,6 +68,12 @@ for process in dns dhcp; do
 	done
 done
 as dhcp touch $root/dns/new $root/log/new 2> /dev/null && fail "dhcp can write where only dns may"
+as gateway touch $root/dns/new $root/log/new $root/dhcp/new 2> /dev/null && fail "gateway can write where only others may"
+for process in dns dhcp; do
+	as $process cat $root/gateway/authority > /dev/null 2>&1 && fail "$process can read the key of the gateway"
+	as $process touch $root/gateway/new 2> /dev/null && fail "$process can write into the directory of the gateway"
+done
+setpriv --reuid pacod-gate --regid pacod-gate --clear-groups cat $root/gateway/authority > /dev/null 2>&1 && fail "control can read the key of the gateway"
 as dns touch $root/dhcp/new 2> /dev/null && fail "dns can write the leases"
 # A backup by root, and back again: with `control` and without it. Only root can read the file.
 passphrase='a passphrase of this test'

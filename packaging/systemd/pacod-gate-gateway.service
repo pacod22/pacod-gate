@@ -1,0 +1,41 @@
+[Unit]
+Description=pacod-gate URL gateway
+Documentation=https://github.com/pacod22/pacod-gate
+After=network.target pacod-gate-dns.service
+# It ends if dns ends, or if it needs other sockets.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/pacod-gate gateway
+Restart=always
+RestartSec=2
+User=pacod-gate-gateway
+Group=pacod-gate
+UMask=0027
+# Ports 443 and 80.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+LimitNOFILE=8192
+# If memory is short, DNS is more important.
+OOMScoreAdjust=300
+# The program protects itself with Landlock and seccomp. These work also if the kernel lacks both.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pacod-gate/gateway
+InaccessiblePaths=/var/lib/pacod-gate/control
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

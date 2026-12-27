@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{Action, Actor, Audit, AuditError, Change};
 use crate::diff::difference;
-use crate::link::{Activated, DhcpLeases, DhcpRequest, DhcpState, Link, LinkError};
+use crate::link::{Activated, DhcpLeases, DhcpRequest, DhcpState, GatewayRequest, GatewayState, Link, LinkError};
 
 /// How many versions are kept, the active one included.
 pub const KEPT: usize = 5;
@@ -161,6 +161,26 @@ impl Store {
         self.dhcp_directory().join("socket")
     }
 
+    /// The directory with the certificates of the URL gateway. Only the gateway reads it.
+    pub fn gateway_directory(&self) -> PathBuf {
+        self.root.join("gateway")
+    }
+
+    /// The socket of the URL gateway.
+    pub fn gateway_socket(&self) -> PathBuf {
+        self.gateway_directory().join("socket")
+    }
+
+    /// The directory with the log of the URL gateway.
+    pub fn hits_directory(&self) -> PathBuf {
+        self.gateway_directory().join("log")
+    }
+
+    /// The socket of the DNS process for the URL gateway.
+    pub fn steering_socket(&self) -> PathBuf {
+        self.root.join("dns").join("gateway")
+    }
+
     /// The real place of a file with a secret for somebody else. Files of the gateway itself are refused:
     /// otherwise whoever may change the configuration could have passwords and keys sent to any address.
     pub(crate) fn foreign(&self, path: &mut Option<PathBuf>) -> Result<(), String> {
@@ -193,6 +213,11 @@ impl Store {
     /// How the DHCP process is doing.
     pub(crate) fn dhcp(&self) -> Result<DhcpState, LinkError> {
         Link::new(self.dhcp_socket()).ask(&DhcpRequest::State)
+    }
+
+    /// How the URL gateway is doing.
+    pub(crate) fn gateway(&self) -> Result<GatewayState, LinkError> {
+        Link::new(self.gateway_socket()).ask(&GatewayRequest::State)
     }
 
     /// The addresses that belong to devices.

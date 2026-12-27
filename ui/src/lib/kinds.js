@@ -25,7 +25,8 @@ export const kinds = {
 			{ key: 'default', label: 'Names on no list', type: 'choice', options: ['', 'allow', 'block'], help: 'block makes a strict group: only what is allowed works.' },
 			{ key: 'block_answer', label: 'Answer to blocked names', type: 'choice', options: answers, rare: true },
 			{ key: 'safe_search', label: 'Filtered search at Google, Bing and DuckDuckGo', type: 'yes', rare: true },
-			{ key: 'youtube', label: 'YouTube', type: 'choice', options: ['', 'moderate', 'strict'], rare: true }
+			{ key: 'youtube', label: 'YouTube', type: 'choice', options: ['', 'moderate', 'strict'], rare: true },
+			{ key: 'url_inspection', label: 'URL inspection: the gateway reads connections to hosts with rules for web addresses', short: 'URL inspection', type: 'yes', help: 'These devices must trust the certificate of the gateway. Tell the people who use them.' }
 		]
 	},
 	rule: {
@@ -66,6 +67,23 @@ export const kinds = {
 			groups
 		]
 	},
+	url_rule: {
+		one: 'web address', title: 'Rules for web addresses', empty: 'No rules for web addresses yet. Rules for whole names need no inspection.',
+		fields: [
+			{ key: 'host', label: 'Host', needed: true, wide: true, placeholder: 'www.example.com', help: 'name, or ||name^ with all names below it' },
+			{ key: 'path', label: 'Path', wide: true, placeholder: '/folder/**', help: '* is a part of one folder, ** is everything. Empty: every path.' },
+			{ ...action, options: ['block', 'allow', 'redirect', 'reroute'], help: 'redirect sends the browser elsewhere. With reroute, another server answers without the device noticing.' },
+			{ key: 'to', label: 'Leads to', wide: true, placeholder: 'https://…', help: 'For redirect an address, for reroute only https:// and the server.' },
+			groups,
+			{ key: 'fallback', label: 'The whole host where the gateway cannot look', short: 'Otherwise', type: 'choice', options: ['', 'block', 'allow'], help: 'For devices without inspection, and while the gateway is not running. As usual: block.' },
+			{ key: 'regex', label: 'Regular expression for the path', rare: true, help: 'Instead of a path.' },
+			{ key: 'query', label: 'Parameters', type: 'words', rare: true, help: 'One in each line: name or name=value. All must be there.' },
+			{ key: 'methods', label: 'Methods', type: 'words', rare: true, help: 'GET, POST, … Empty: all.' },
+			{ key: 'status', label: 'Status of a redirection', type: 'number', rare: true, help: '302 or 307. Empty: 302.' },
+			{ key: 'keep_login', label: 'The other server also gets cookies and logins', type: 'yes', rare: true },
+			{ key: 'private', label: 'The server is in my own network', type: 'yes', rare: true }
+		]
+	},
 	dhcp: {
 		one: 'range', title: 'Ranges', key: 'interface',
 		empty: 'The DHCP server is off: devices get their addresses from another one, for example the router.',
@@ -93,14 +111,14 @@ export function detach(table, name, config) {
 		(config[kind] ?? []).forEach((entry, at) => {
 			if (!entry[key]?.includes(name)) return;
 			const rest = entry[key].filter((other) => other !== name);
-			used.push(`${kind} ${entry.name ?? entry.match}`);
+			used.push(`${kind} ${entry.name ?? entry.match ?? entry.host}`);
 			// Without any group left, it would suddenly apply to everybody.
-			if (key === 'groups' && !rest.length) throw new Error(`${kind} ${entry.name ?? entry.match} is only for this group; change it first`);
+			if (key === 'groups' && !rest.length) throw new Error(`${kind} ${entry.name ?? entry.match ?? entry.host} is only for this group; change it first`);
 			changes.push({ do: 'change', table: kind, at, set: { [key]: rest } });
 		});
 	if (table === 'list') without('group', 'lists');
 	if (table === 'group') {
-		for (const kind of ['rule', 'zone', 'redirect']) without(kind, 'groups');
+		for (const kind of ['rule', 'zone', 'redirect', 'url_rule']) without(kind, 'groups');
 		(config.dhcp ?? []).forEach(({ fixed }, at) => {
 			const members = (fixed ?? []).filter((entry) => entry.group === name);
 			if (!members.length) return;

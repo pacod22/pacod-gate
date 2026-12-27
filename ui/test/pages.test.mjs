@@ -280,7 +280,7 @@ test('the page for addresses shows the DHCP server and fixes addresses', async (
 	await admin.done();
 	await admin.shows('The DHCP process is not running');
 
-	await gate.dhcp({ state, leases });
+	await gate.acts('dhcp', { state, leases });
 	await admin.shows('No device gets an address, because another DHCP server answers: 192.0.2.1.');
 	await admin.shows(`${TAG}\u{fffd}`);
 	Object.assign(range, { waits: false, leased: 2, size: 101 });
@@ -329,6 +329,64 @@ test('the page for addresses shows the DHCP server and fixes addresses', async (
 	await admin.click('Remove', 'dialog button');
 	await admin.done();
 	await admin.shows('The DHCP server is off');
+	assert.deepEqual(admin.problems, []);
+});
+
+test('the page for web addresses has rules, the certificate, suggestions and the log', async () => {
+	await admin.open('urls', 'Web addresses');
+	await admin.fill('Addresses of the gateway', '192.0.2.3:443');
+	await admin.click('Save', '.card button');
+	await admin.done();
+	await admin.click('Add web address');
+	await admin.fill('Host', 'www.shop.example', 'dialog');
+	await admin.fill('Path', 'folder', 'dialog');
+	await admin.click('Save', 'dialog button');
+	await admin.shows('url_rule 1');
+	await admin.fill('Path', '/folder/**', 'dialog');
+	await admin.fill('Action', 'reroute', 'dialog');
+	await admin.fill('Leads to', 'https://mirror.example', 'dialog');
+	await admin.click('Save', 'dialog button');
+	await admin.done();
+	await admin.shows('The URL gateway is not running');
+
+	const refused = [{ host: 'www.shop.example', connections: 3, devices: 2 }, { host: 'rare.example', connections: 2, devices: 1 }];
+	const state = { version: 1, uptime: 5, unprotected: [], problem: null, until: 1900000000, hosts: 1, uncovered: [`${TAG}\u202e`],
+		requests: { blocked: 4, passed: 0 }, unasked: 0, refused, root: ['-----BEGIN CERTIFICATE-----', 'AB:CD'], log: null };
+	const place = await gate.acts('gateway', { state });
+	mkdirSync(join(place, 'log'));
+	const hits = [{ path: '/a', client: '192.0.2.7' }, { path: `/${TAG}\u202e` }].map((hit) => ({ time: 1800000000, method: 'GET', host: 'www.shop.example', action: 'block', rule: 'www.shop.example/a', ...hit }));
+	writeFileSync(join(place, 'log', '2027-01-15.jsonl'), hits.map((hit) => `${string(hit)}\n`).join(''));
+
+	await admin.shows('It serves 1 hosts. Requests: 4 blocked.');
+	await admin.shows(`The certificate is not for ${TAG}\u{fffd}.`);
+	await admin.shows('AB:CD');
+	await admin.shows('3 connections of 2 devices');
+	assert.ok(!(await admin.text()).includes('rare.example'), 'a few refusals can be chance');
+	await admin.click('Show');
+	await admin.shows(`GET www.shop.example/${TAG}\u{fffd}`);
+	await admin.shows('hidden');
+	await admin.picture('urls');
+	await admin.click('Do not inspect');
+	await admin.done();
+	const settings = async () => (await admin.run(`fetch('/v1/settings').then((answer) => answer.json())`)).settings;
+	const { gateway: section, url_rule: rules } = await settings();
+	assert.deepEqual(section, { listen: ['192.0.2.3:443'], no_inspection: ['www.shop.example'] });
+	assert.deepEqual(rules, [{ host: 'www.shop.example', path: '/folder/**', action: 'reroute', to: 'https://mirror.example' }]);
+	await admin.until(`!document.body.innerText.includes('Devices refuse')`);
+
+	// The gateway can look only at groups for which somebody has said so.
+	await admin.open('groups', 'Groups and devices');
+	await admin.run(`[...document.querySelectorAll('tr')].find((row) => row.textContent.includes('guests')).querySelector('.actions button').click()`);
+	await admin.run(`[...document.querySelectorAll('dialog label')].find((label) => label.textContent.includes('URL inspection')).querySelector('input').click()`);
+	await admin.click('Save', 'dialog button');
+	await admin.done();
+	assert.equal((await settings()).group.find(({ name }) => name === 'guests').url_inspection, true);
+
+	await admin.open('urls', 'Web addresses');
+	await admin.click('Remove', 'td button');
+	await admin.click('Remove', 'dialog button');
+	await admin.done();
+	await admin.shows('No rules for web addresses yet');
 	assert.deepEqual(admin.problems, []);
 });
 
@@ -434,10 +492,14 @@ test('single sign-on works with the cookies of a real browser, also for a viewer
 	await page.shows('Most frequent names');
 	await page.picture('phone');
 	const links = await page.run(`[...document.querySelectorAll('nav li')].map((node) => node.textContent.trim())`);
-	assert.deepEqual(links, ['Overview', 'Query log', 'Explain', 'Lists', 'Addresses']);
+	assert.deepEqual(links, ['Overview', 'Query log', 'Explain', 'Lists', 'Web addresses', 'Addresses']);
 	await page.open('addresses', 'Addresses');
 	await page.shows('2 of 101 addresses are in use.');
 	assert.ok(!/Add range|Always this address|Take over/.test(await page.text()), 'only an administrator changes addresses');
+	assert.equal(await page.run(`document.documentElement.scrollWidth <= innerWidth`), true, 'nothing is wider than the phone');
+	await page.open('urls', 'Web addresses');
+	await page.shows('What the rules have decided');
+	assert.ok(!/Add web address|Do not inspect|Save/.test(await page.text()), 'only an administrator changes rules');
 	assert.equal(await page.run(`document.documentElement.scrollWidth <= innerWidth`), true, 'nothing is wider than the phone');
 	assert.equal(await page.run(`[...document.querySelectorAll('button')].some((node) => node.textContent === 'Pause')`), false);
 	await page.open('lists', 'Lists');

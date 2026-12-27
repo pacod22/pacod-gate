@@ -11,10 +11,11 @@ use crate::{Config, MAX_CONFIG, Problem};
 /// Most changes at once.
 pub const MAX_CHANGES: usize = 100;
 /// Entries of which there can be several.
-const MANY: [&str; 9] = ["upstream", "group", "list", "rule", "zone", "record", "redirect", "receiver", "dhcp"];
+const MANY: [&str; 10] =
+    ["upstream", "group", "list", "rule", "zone", "record", "redirect", "receiver", "dhcp", "url_rule"];
 /// Sections of which there is one.
-const ONE: [&str; 9] =
-    ["server", "encrypted", "protection", "detection", "bypass", "log", "devices", "updates", "oidc"];
+const ONE: [&str; 10] =
+    ["server", "encrypted", "protection", "detection", "bypass", "log", "devices", "updates", "oidc", "gateway"];
 
 /// One change. Numbers of entries count from 0, and refer to the text after the changes before.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

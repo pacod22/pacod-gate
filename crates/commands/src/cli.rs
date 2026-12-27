@@ -7,16 +7,16 @@ use std::net::{IpAddr, Ipv6Addr};
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
     Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, DhcpLeases, Explained, Failure, Finding,
-    Firewall, Host, ImportedLeases, Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome,
-    Overview, Role, RolledBack, Search, Service, Shown, Status, Store, Tested, Updated, date, is_running, printable,
-    request,
+    Firewall, Hit, Host, ImportedLeases, Invited, Line, MAX_ENTRIES, MAX_HITS, MAX_LINES, MAX_PAUSE, NewAppPassword,
+    Outcome, Overview, Role, RolledBack, Search, Service, Shown, Status, Store, Tested, Updated, date, is_running,
+    printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
 use pacod_gate_wire::Name;
 use serde::de::DeserializeOwned;
 
-use crate::{Finished, backup, firewall, import};
+use crate::{Finished, backup, ca, firewall, import};
 
 /// A command with everything it needs.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub enum Command {
     Leases(String),
     /// `backup <file>` or `restore <file>`, and a file with the passphrase
     Backup(backup::Action, String, Option<String>),
+    /// `ca new <directory>` or `ca sign <directory>`, and a file with the passphrase
+    Authority(ca::Action, String, Option<String>),
     /// Anything without a file.
     Call(Call),
 }
@@ -52,6 +54,12 @@ impl Command {
                 let passphrase = options.take("--passphrase-file").map(String::from);
                 let action = if what == "backup" { backup::Action::Backup } else { backup::Action::Restore };
                 options.0.is_empty().then_some(Command::Backup(action, file.to_string(), passphrase))?
+            }
+            ("ca", [what @ ("new" | "sign"), directory, options @ ..]) => {
+                let mut options = Options::parse(options, &[])?;
+                let passphrase = options.take("--passphrase-file").map(String::from);
+                let action = if *what == "new" { ca::Action::New } else { ca::Action::Sign };
+                options.0.is_empty().then_some(Command::Authority(action, directory.to_string(), passphrase))?
             }
             ("rollback", []) => Command::Call(Call::Rollback { from: None }),
             ("update", []) => Command::Call(Call::Update { confirm: false }),
@@ -102,6 +110,11 @@ impl Command {
                 let client = options.take("--client")?.parse().ok()?;
                 let qtype = options.read("--type", |text| query_type(&text.to_ascii_uppercase()))?.unwrap_or(1);
                 options.end(Call::Explain { name: Name::from_text(host(name)).ok()?.into(), qtype, client })?
+            }
+            ("url-log", options) => {
+                let mut options = Options::parse(options, &[])?;
+                let limit = options.read("--limit", |text| text.parse().ok().filter(|limit| *limit <= MAX_HITS))?;
+                options.end(Call::UrlHits { limit: limit.unwrap_or(100) })?
             }
             ("log", options) => {
                 let mut options = Options::parse(options, &["--follow"])?;
@@ -192,6 +205,10 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
     if let Command::Backup(action, file, passphrase) = command {
         return backup::run(action, file, passphrase.as_deref(), store);
     }
+    // No process of the gateway may see the key, so nobody else is asked.
+    if let Command::Authority(action, directory, passphrase) = command {
+        return ca::run(action, directory, passphrase.as_deref(), &store);
+    }
     // Changes nothing, and only the caller can read the files.
     if let Command::Import(from, path) = command {
         return import::run(*from, path, &store);
@@ -222,6 +239,9 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
         Command::Firewall(firewall::Action::Show(format)) => say(&firewall::show(service.store(), *format)?),
         Command::Firewall(action) => firewall::change(*action, service.store()),
         Command::Import(from, path) => import::run(*from, path, service.store()),
+        Command::Authority(action, directory, passphrase) => {
+            ca::run(action, directory, passphrase.as_deref(), service.store())
+        }
         Command::Backup(action, file, passphrase) => {
             backup::run(action, file, passphrase.as_deref(), Store::new(service.store().root()))
         }
@@ -263,7 +283,11 @@ fn run_as(owner: (u32, u32), command: &Command, words: &[&str], store: &Store) -
             words[2] = "-";
             Some(read(file)?)
         }
-        Command::Call(_) | Command::Firewall(_) | Command::Import(..) | Command::Backup(..) => None,
+        Command::Call(_)
+        | Command::Firewall(_)
+        | Command::Import(..)
+        | Command::Backup(..)
+        | Command::Authority(..) => None,
     };
     let mut process = as_owner(owner, &words, store)?;
     process.stdin(if content.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -294,6 +318,11 @@ fn show(service: &Service, call: &Call) -> Finished {
         Call::Leases => {
             let found: DhcpLeases = ask(service, call, Vec::new())?;
             say(&show_leases(&found))
+        }
+        Call::UrlHits { .. } => {
+            let found: Vec<Hit> = ask(service, call, Vec::new())?;
+            // The latest one last, as in the query log.
+            say(&found.iter().rev().map(show_hit).collect::<String>())
         }
         Call::Devices => {
             let found: Overview = ask(service, call, Vec::new())?;
@@ -516,6 +545,12 @@ fn show_devices(found: &Overview) -> String {
     text
 }
 
+fn show_hit(hit: &Hit) -> String {
+    let client = hit.client.as_deref().unwrap_or("-");
+    let line = format!("{client} {} https://{}{} {} by {}", hit.method, hit.host, hit.path, hit.action, hit.rule);
+    format!("{} {}\n", time(hit.time), printable(&line))
+}
+
 fn show_leases(found: &DhcpLeases) -> String {
     if found.leases.is_empty() {
         return "no device has an address\n".into();
@@ -600,6 +635,12 @@ fn show_explained(explained: &Explained) -> String {
     if matches!(explained.reason.kind.as_str(), "firefox-canary" | "private-relay" | "designated-resolver") {
         text += &format!("this program answers the name itself: {}\n", explained.reason);
     }
+    if explained.reason.kind == "url_rule" {
+        text += &match explained.status.as_str() {
+            "blocked" => format!("the URL gateway cannot look here, so the fallback counts: {}\n", explained.reason),
+            _ => format!("the URL gateway decides about each address: {}\n", explained.reason),
+        };
+    }
     if let Some(problem) = &explained.problem {
         text += &format!("the signatures of the answer are wrong or missing (DNSSEC): {}\n", printable(problem));
     }
@@ -616,6 +657,9 @@ fn code_name(code: u8) -> String {
         code => format!("code {code}"),
     }
 }
+
+/// From this number on, refused connections are more than chance.
+const SUGGESTED: u64 = 3;
 
 fn show_status(status: &Status) -> String {
     let mut text = format!("pacod-gate {}\n", status.program);
@@ -650,6 +694,30 @@ fn show_status(status: &Status) -> String {
                 let (dns, prefixes) = (list(&told.dns, ""), list(&told.prefixes, "/64"));
                 text += &format!("    IPv6: DNS server {dns}; networks {prefixes}\n");
             }
+        }
+    }
+    if let Some(gateway) = &status.gateway {
+        let total: u64 = gateway.requests.values().sum();
+        let (uptime, hosts) = (gateway.uptime, gateway.hosts);
+        text += &format!("gateway: running for {uptime} s, {hosts} hosts, {total} requests\n");
+        for (what, count) in gateway.requests.iter().filter(|(_, count)| **count > 0) {
+            text += &format!("  {what}: {count}\n");
+        }
+        if gateway.unasked > 0 {
+            text += &format!("  connections without a revocation list of the server: {}\n", gateway.unasked);
+        }
+        if let Some(until) = gateway.until {
+            text += &format!("  certificate until {}\n", time(until));
+        }
+        if let Some((_, fingerprint)) = &gateway.root {
+            text += &format!("  fingerprint for devices: {fingerprint}\n");
+        }
+        for host in gateway.refused.iter().filter(|host| host.connections >= SUGGESTED) {
+            let (connections, devices) = (host.connections, host.devices);
+            text += &format!(
+                "  {}: {devices} devices refused the certificate {connections} times; if they have it, and an app needs this host, add it to gateway.no_inspection\n",
+                printable(&host.host)
+            );
         }
     }
     for list in &status.lists {

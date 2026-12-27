@@ -13,7 +13,9 @@ use pacod_gate_control::{
     Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top,
     UpstreamState, listen, now,
 };
-use pacod_gate_dns::{Certificate, DeviceNames, Encrypted, Guard, Handle, Network, Server, Settings, Specials, Step};
+use pacod_gate_dns::{
+    Certificate, DeviceNames, Encrypted, Guard, Handle, Network, Served, Server, Settings, Specials, Step,
+};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
 use pacod_gate_resolver::tls::{self, Roots};
@@ -31,6 +33,7 @@ use tokio::time::timeout;
 use pacod_gate_commands::Finished;
 
 use crate::names::{Leases, Wanted};
+use crate::steer::{self, Reasons};
 
 /// Connections at the same time.
 const CONNECTIONS: usize = 16;
@@ -80,6 +83,7 @@ fn prepare(store: &Store, version: u64, roots: Option<Roots>) -> Result<Prepared
         certificate: None,
         announce: found.announce,
     };
+    settings.steering = steer::steering(&config);
     settings.guard = Guard {
         rebinding: config.protection.rebinding,
         private_names: found.private_names,
@@ -100,6 +104,7 @@ pub fn run(store: Store) -> Finished {
     let Prepared { config, mut settings, level } = prepare(&store, version, roots.clone())?;
     // Before the server: a second process must not take part of the queries.
     let socket = listen(&store.dns_socket(), Access::Group)?;
+    let gateway = listen(&store.steering_socket(), Access::Group)?;
     let directory = store.log();
     fs::create_dir_all(&directory)?;
     let host = fs::read_to_string("/proc/sys/kernel/hostname").ok();
@@ -152,6 +157,8 @@ pub fn run(store: Store) -> Finished {
         certificate: certificate.clone(),
         host,
         names: RefCell::new(settings.names.clone()),
+        served: RefCell::default(),
+        reasons: RefCell::default(),
         leases: RefCell::new(leases),
         wanted: RefCell::new(wanted),
     };
@@ -166,13 +173,14 @@ pub fn run(store: Store) -> Finished {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = LocalSet::new().block_on(&runtime, async move {
         let role = Rc::new(role);
-        let naming = role.clone();
+        let (naming, steering) = (role.clone(), role.clone());
         tokio::select! {
             _ = stop => Ok(()),
             () = naming.name_devices() => Ok(()),
             result = failed => Ok(result.map_err(|_| "a thread has stopped")??),
             result = watch(role.handle.clone(), certificate) => result,
             result = serve(socket, role) => result,
+            result = steer::serve(gateway, steering) => result,
         }
     });
     // The last seconds would be missing otherwise.
@@ -217,15 +225,15 @@ fn groups(config: &Config) -> Vec<String> {
     config.group_names().into_iter().map(String::from).collect()
 }
 
-struct Role {
-    store: Store,
-    handle: Handle,
+pub(crate) struct Role {
+    pub(crate) store: Store,
+    pub(crate) handle: Handle,
     log: Arc<Log>,
     started: Fixed,
     /// The same settings in the version in use.
     now: RefCell<Fixed>,
     /// The names of the groups in the version in use, by their numbers.
-    groups: RefCell<Vec<String>>,
+    pub(crate) groups: RefCell<Vec<String>>,
     /// By name, because a group can have another number in the next version.
     paused: RefCell<Vec<(String, Instant)>>,
     start: Instant,
@@ -241,6 +249,9 @@ struct Role {
     wanted: RefCell<Option<Wanted>>,
     leases: RefCell<Leases>,
     names: RefCell<Option<Arc<DeviceNames>>>,
+    /// The hosts of the URL gateway, while it is there.
+    served: RefCell<Option<Arc<Served>>>,
+    pub(crate) reasons: RefCell<Reasons>,
 }
 
 async fn serve(socket: StdListener, role: Rc<Role>) -> Finished {
@@ -306,6 +317,7 @@ impl Role {
         settings.names = wanted.as_ref().map(|wanted| self.leases.borrow_mut().names(wanted, now()));
         let old = self.groups.replace(groups(&config));
         settings.paused = self.paused_numbers();
+        settings.served = self.served.borrow().clone();
         if let Err(error) = self.handle.activate(&settings) {
             self.groups.replace(old);
             return Err(error.into());
@@ -334,6 +346,12 @@ impl Role {
                 self.names.replace(names);
             }
         }
+    }
+
+    /// Leads clients to the gateway for these hosts, or never.
+    pub(crate) fn serve(&self, served: Option<Arc<Served>>) {
+        self.served.replace(served.clone());
+        self.handle.serve(served);
     }
 
     fn restart(&self) -> Vec<String> {

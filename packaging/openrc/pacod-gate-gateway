@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+
+name="pacod-gate URL gateway"
+description="Decides about whole addresses for the hosts that have rules"
+supervisor="supervise-daemon"
+command="/usr/bin/pacod-gate"
+command_args="gateway"
+command_user="pacod-gate-gateway:pacod-gate"
+# Ports 443 and 80.
+capabilities="^cap_net_bind_service"
+no_new_privs="yes"
+umask="0027"
+rc_ulimit="-n 8192"
+respawn_delay=2
+respawn_max=0
+
+depend() {
+	need net
+	after firewall pacod-gate-dns
+}
+
+start_pre() {
+	checkpath -d -m 0750 -o pacod-gate:pacod-gate /var/lib/pacod-gate /var/lib/pacod-gate/versions
+	checkpath -d -m 0750 -o pacod-gate-gateway:pacod-gate /var/lib/pacod-gate/gateway
+}

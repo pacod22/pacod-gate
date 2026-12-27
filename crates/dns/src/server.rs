@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdListener, UdpSocket as StdUdpSocket};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
@@ -33,6 +33,7 @@ use crate::guard::{Guard, Objection, Special};
 use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
 use crate::network::Network;
+use crate::steering::{Served, Steered, Steering};
 use crate::{doh, doq, stream};
 use pacod_gate_resolver::certificate::Certificate;
 
@@ -98,6 +99,10 @@ pub struct Settings {
     pub policy: Option<Arc<Policy>>,
     /// Names of devices with a lease. They must fit to the policy.
     pub names: Option<Arc<DeviceNames>>,
+    /// Hosts whose clients are led to the URL gateway.
+    pub steering: Option<Arc<Steering>>,
+    /// The hosts that the gateway can serve. Missing while there is no gateway.
+    pub served: Option<Arc<Served>>,
     /// Groups for which nothing is blocked until this moment.
     pub paused: Vec<(u8, Instant)>,
     /// Which addresses public servers may answer with.
@@ -123,6 +128,8 @@ impl Default for Settings {
             version: 0,
             policy: None,
             names: None,
+            steering: None,
+            served: None,
             paused: Vec::new(),
             guard: Guard::default(),
             encrypted: Encrypted::default(),
@@ -142,6 +149,8 @@ pub(crate) struct Active {
     paused: Vec<(u8, Instant)>,
     pub(crate) guard: Arc<Guard>,
     pub(crate) names: Option<Arc<DeviceNames>>,
+    pub(crate) steering: Option<Arc<Steering>>,
+    pub(crate) served: Option<Arc<Served>>,
     /// The data of the SVCB records that lead to the encrypted servers.
     announced: Vec<Vec<u8>>,
 }
@@ -156,6 +165,8 @@ impl Active {
             paused: settings.paused.clone(),
             guard: Arc::new(settings.guard.clone()),
             names: settings.names.clone(),
+            steering: settings.steering.clone(),
+            served: settings.served.clone(),
             announced: settings.encrypted.announce.map(|name| announced(&name, encrypted)).unwrap_or_default(),
         })
     }
@@ -190,6 +201,25 @@ pub struct Handle {
     active: watch::Sender<Arc<Active>>,
     forwarder: Arc<Forwarder>,
     encrypted: Arc<Encrypted>,
+}
+
+/// An answer that is on its way. In a box, because otherwise the compiler puts the whole server, with the check
+/// of signatures, a second time into the crate that waits for it: 690 kB (ADR 0047).
+pub type Answering<'a> = Pin<Box<dyn Future<Output = io::Result<Explanation>> + 'a>>;
+
+/// What the gateway must know about a client and a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// The version of the configuration.
+    pub version: u64,
+    /// The group of the client.
+    pub group: u8,
+    /// The gateway may look at its addresses.
+    pub inspects: bool,
+    /// Nothing is blocked for this group at the moment.
+    pub paused: bool,
+    /// Why the policy for domains blocks the host.
+    pub blocked: Option<qlog::Cause>,
 }
 
 /// How the server comes to its answer for one client.
@@ -252,6 +282,30 @@ impl Handle {
         self.active.send_modify(|active| *active = Arc::new(Active { names, ..Active::clone(active) }));
     }
 
+    /// Leads clients to the gateway for these hosts from now on, or never.
+    pub fn serve(&self, served: Option<Arc<Served>>) {
+        self.active.send_modify(|active| *active = Arc::new(Active { served, ..Active::clone(active) }));
+    }
+
+    /// Who a client is, and whether the policy for domains blocks a host. Asks no other server.
+    pub fn judge(&self, name: &Name, client: IpAddr) -> io::Result<Verdict> {
+        let worker = Worker::new(self.forwarder.clone(), self.active.subscribe(), Neighbours::open()?, None);
+        let interface = worker.known.borrow_mut().lookup().interface(client).unwrap_or(0);
+        let from = worker.identify(client, interface);
+        let (judge, version) = worker.judge(&from);
+        let permitted = judge.active.is_client(client);
+        let inspects = judge.active.steering.as_ref().is_some_and(|steering| steering.inspects(judge.group));
+        let route = judge.route(name, qtype::A, true);
+        let blocked = matches!(&route, Route::Decided(decision) if decision.action == Action::Block);
+        Ok(Verdict {
+            version,
+            group: judge.group,
+            inspects: permitted && inspects,
+            paused: judge.paused,
+            blocked: blocked.then(|| Note::new(&route, version).cause),
+        })
+    }
+
     /// The version in use.
     pub fn version(&self) -> u64 {
         self.active.borrow().version
@@ -264,8 +318,18 @@ impl Handle {
 
     /// Answers a question exactly like one from this client, but notes every step instead of logging
     /// it. Must run inside `tokio`, with one thread.
-    pub async fn explain(&self, name: &Name, qtype: u16, client: IpAddr) -> io::Result<Explanation> {
-        let explained = Explained::default();
+    pub fn explain<'a>(&'a self, name: &'a Name, qtype: u16, client: IpAddr) -> Answering<'a> {
+        Box::pin(self.answer(name, qtype, client, None))
+    }
+
+    /// The answer that a client would get without the gateway. `open`: a rule allows the name, whatever the
+    /// policy for domains says.
+    pub fn real<'a>(&'a self, name: &'a Name, qtype: u16, client: IpAddr, open: bool) -> Answering<'a> {
+        Box::pin(self.answer(name, qtype, client, Some(open)))
+    }
+
+    async fn answer(&self, name: &Name, qtype: u16, client: IpAddr, direct: Option<bool>) -> io::Result<Explanation> {
+        let explained = Explained { direct, ..Explained::default() };
         let worker = Worker::new(self.forwarder.clone(), self.active.subscribe(), Neighbours::open()?, None);
         let worker = Worker { explained: Some(explained), ..worker };
         let interface = worker.known.borrow_mut().lookup().interface(client).unwrap_or(0);
@@ -519,6 +583,8 @@ pub(crate) struct Worker {
 struct Explained {
     steps: RefCell<Vec<Step>>,
     note: Cell<Note>,
+    /// The gateway asks, and whether for a name that is allowed whatever the policy says.
+    direct: Option<bool>,
 }
 
 /// What the log says about a query.
@@ -835,6 +901,32 @@ impl Worker {
             // The first step says why; a later one only if it blocks.
             if step == 0 {
                 *note = Note::new(&route, version);
+                // Only the name in the question: whoever only leads to a host with rules has none.
+                if let Some(steered) = judge.steer(&name, &route) {
+                    let (status, number) = match steered {
+                        Steered::Gateway(number) => (Status::Redirected, number),
+                        Steered::Blocked(number) => (Status::Blocked, number),
+                    };
+                    let addresses = judge.active.steering.as_ref().map(|steering| steering.addresses());
+                    let steered_note = Note { status, cause: qlog::Cause::Url(number), version };
+                    match (steered, qtype) {
+                        (Steered::Blocked(_), _) => {
+                            *note = steered_note;
+                            return reply(answer::blocked(request, query, judge.block_answer(), out));
+                        }
+                        // "No data" for the last two: they would lead past the gateway (ADR 0046).
+                        (_, qtype::A | qtype::AAAA | qtype::HTTPS | qtype::SVCB) => {
+                            *note = steered_note;
+                            let (v4, v6) = addresses.unwrap_or_default();
+                            if add_target(&mut builder, &Target::Address(v4, v6), &name, qtype).is_err() {
+                                return failed(out);
+                            }
+                            break;
+                        }
+                        // Mail servers, texts and so on have nothing to do with the gateway.
+                        _ => {}
+                    }
+                }
             }
             let source = match &route {
                 Route::Missing(_) => {
@@ -1036,8 +1128,9 @@ impl Worker {
         let active = self.active();
         let group = active.policy.as_ref().map_or(0, |policy| policy.group(&active.client(from)));
         let steps = self.explained.as_ref().map(|explained| &explained.steps);
-        let (paused, version) = (active.is_paused(group), active.version);
-        (Judge { active, group, paused, steps }, version)
+        let direct = self.explained.as_ref().and_then(|explained| explained.direct);
+        let (paused, version) = (active.is_paused(group) || direct == Some(true), active.version);
+        (Judge { active, group, paused, direct: direct.is_some(), steps }, version)
     }
 
     /// The settings in use. Without a change this is only a comparison of numbers.

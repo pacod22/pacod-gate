@@ -9,7 +9,7 @@ fail() { echo "FAILED: $1"; pacod-gate status || true; tail -n 20 /tmp/dhcp.log 
 until_ok() { what=$1; shift; for _ in $(seq 40); do "$@" > /tmp/last 2>&1 && return 0; sleep 0.5; done; cat /tmp/last; fail "$what"; }
 
 groupadd pacod-gate
-for user in pacod-gate pacod-gate-dns pacod-gate-dhcp; do useradd -g pacod-gate -d $root -s /usr/sbin/nologin $user; done
+for user in pacod-gate pacod-gate-dns pacod-gate-dhcp pacod-gate-gateway; do useradd -g pacod-gate -d $root -s /usr/sbin/nologin $user; done
 grep '^d ' "$(dirname "$0")/../systemd/pacod-gate.tmpfiles" | while read -r _ path mode user group _; do
 	install -d -m "$mode" -o "$user" -g "$group" "$path"
 done
