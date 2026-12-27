@@ -9,7 +9,7 @@ use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route, Target};
+use pacod_gate_policy::{Action, BlockAnswer, Cause, Policy, Recognised, Route, Target};
 use pacod_gate_qlog::{self as qlog, Log, Status};
 use pacod_gate_resolver::checked::{Checked, Checking, Checks};
 use pacod_gate_resolver::endpoint::Endpoint;
@@ -27,6 +27,7 @@ use tokio::time::timeout;
 
 use crate::answer::{self, Transport};
 use crate::clients::{Clients, Identity};
+use crate::guard::{Guard, Objection};
 use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
 use crate::network::Network;
@@ -74,6 +75,8 @@ pub struct Settings {
     pub policy: Option<Arc<Policy>>,
     /// Groups for which nothing is blocked until this moment.
     pub paused: Vec<(u8, Instant)>,
+    /// Which addresses public servers may answer with.
+    pub guard: Guard,
     /// Where queries are noted.
     pub log: Option<Arc<Log>>,
 }
@@ -93,6 +96,7 @@ impl Default for Settings {
             version: 0,
             policy: None,
             paused: Vec::new(),
+            guard: Guard::default(),
             log: None,
         }
     }
@@ -107,6 +111,7 @@ struct Active {
     clients: Vec<Network>,
     rate: u32,
     paused: Vec<(u8, Instant)>,
+    guard: Arc<Guard>,
 }
 
 impl Active {
@@ -117,6 +122,7 @@ impl Active {
             clients: settings.clients.clone(),
             rate: settings.rate,
             paused: settings.paused.clone(),
+            guard: Arc::new(settings.guard.clone()),
         })
     }
 
@@ -723,7 +729,7 @@ impl Worker {
             if message[3] & 15 == rcode::SERVFAIL {
                 note.status = Status::Failed;
             }
-            match judge.examine(&route, qtype, message) {
+            match judge.examine(&name, &route, qtype, message) {
                 Finding::Fine if step == 0 => {
                     return reply(answer::finish(request, query, transport, message, age, longest, out));
                 }
@@ -737,6 +743,15 @@ impl Worker {
                 Finding::Blocked(blocked) => {
                     *note = Note { status: Status::Blocked, cause: Note::cause(blocked.cause), version };
                     return reply(answer::blocked(request, query, blocked.answer, out));
+                }
+                Finding::Address(objection) => {
+                    let (cause, answer) = match objection {
+                        // Never 0.0.0.0, which leads to the own computer on many systems.
+                        Objection::Private => (qlog::Cause::Private, BlockAnswer::NoData),
+                        Objection::Network(number) => (qlog::Cause::Network(number), judge.block_answer()),
+                    };
+                    *note = Note { status: Status::Blocked, cause, version };
+                    return reply(answer::blocked(request, query, answer, out));
                 }
                 Finding::Missing(target) => {
                     if builder.join(message, age, longest, Some(&target)).is_err() {
@@ -825,7 +840,7 @@ impl Worker {
         let policy = active.policy.clone();
         let group = policy.as_ref().map_or(0, |policy| policy.group(&from.client()));
         let steps = self.explained.as_ref().map(|explained| &explained.steps);
-        (Judge { policy, group, paused: active.is_paused(group), steps }, active.version)
+        (Judge { guard: active.guard.clone(), policy, group, paused: active.is_paused(group), steps }, active.version)
     }
 
     /// The settings in use. Without a change this is only a comparison of numbers.

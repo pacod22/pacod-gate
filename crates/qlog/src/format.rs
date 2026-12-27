@@ -72,6 +72,10 @@ pub enum Cause {
     Zone(u32),
     /// A redirection.
     Redirect(u32),
+    /// A private address in the answer of a public server.
+    Private,
+    /// A blocked network.
+    Network(u32),
 }
 
 impl Cause {
@@ -83,6 +87,8 @@ impl Cause {
             Cause::List(number) => (3, number),
             Cause::Zone(number) => (4, number),
             Cause::Redirect(number) => (5, number),
+            Cause::Private => (6, 0),
+            Cause::Network(number) => (7, number),
         }
     }
 
@@ -94,6 +100,8 @@ impl Cause {
             3 => Cause::List(number),
             4 => Cause::Zone(number),
             5 => Cause::Redirect(number),
+            6 => Cause::Private,
+            7 => Cause::Network(number),
             _ => return None,
         })
     }

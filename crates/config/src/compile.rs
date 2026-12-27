@@ -7,6 +7,7 @@ use pacod_gate_resolver::checked::Checks;
 use pacod_gate_resolver::dnssec;
 use pacod_gate_resolver::endpoint::Endpoint;
 use pacod_gate_resolver::upstream::MIXED;
+use pacod_gate_wire::Name;
 
 use crate::text::{addresses, block_answer, mac, name, pattern, query_type, server};
 use crate::{Config, Network, Problem};
@@ -20,6 +21,10 @@ pub struct Settings {
     pub checks: Checks,
     /// Who may ask; empty for all private networks.
     pub clients: Vec<Network>,
+    /// Names that may lead to private addresses.
+    pub private_names: Vec<Name>,
+    /// Networks whose addresses are refused.
+    pub block_networks: Vec<Network>,
     /// How much of each query is noted.
     pub log: Level,
 }
@@ -67,7 +72,26 @@ impl Config {
             anchors: self.server.trust_anchors.clone(),
             time_servers: self.server.time_servers.iter().map(time_server).collect::<Result<_, _>>()?,
         };
-        Ok(Settings { upstream, checks, clients: clients.collect::<Result<_, _>>()?, log })
+        let protection = &self.protection;
+        // They are compared one by one for each answer.
+        for (place, count) in [
+            ("protection.private_names", protection.private_names.len()),
+            ("protection.block_networks", protection.block_networks.len()),
+        ] {
+            if count > 256 {
+                return Err(Problem::new(place, "at most 256 entries are possible"));
+            }
+        }
+        let private = |text: &String| name(text).map_err(|what| Problem::new("protection.private_names", what));
+        let network = |text: &String| text.parse().map_err(|what| Problem::new("protection.block_networks", what));
+        Ok(Settings {
+            upstream,
+            checks,
+            clients: clients.collect::<Result<_, _>>()?,
+            private_names: protection.private_names.iter().map(private).collect::<Result<_, _>>()?,
+            block_networks: protection.block_networks.iter().map(network).collect::<Result<_, _>>()?,
+            log,
+        })
     }
 
     /// Everything of the policy except the names on the lists. List number `n` is `self.list[n]`.

@@ -13,7 +13,7 @@ use pacod_gate_control::{
     Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top,
     UpstreamState, listen,
 };
-use pacod_gate_dns::{Handle, Network, Server, Settings, Step};
+use pacod_gate_dns::{Guard, Handle, Network, Server, Settings, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
 use pacod_gate_resolver::tls::{self, Roots};
@@ -61,10 +61,18 @@ fn prepare(store: &Store, version: u64, roots: Option<Roots>) -> Result<Prepared
     if config.server.workers > 0 {
         settings.workers = config.server.workers as usize;
     }
+    let networks = |list: &[pacod_gate_config::Network]| {
+        let networks = list.iter().map(|network| Network::new(network.address, network.prefix));
+        networks.collect::<Option<Vec<_>>>().ok_or("a network has a wrong prefix")
+    };
     if !found.clients.is_empty() {
-        let networks = found.clients.iter().map(|network| Network::new(network.address, network.prefix));
-        settings.clients = networks.collect::<Option<_>>().ok_or("a network has a wrong prefix")?;
+        settings.clients = networks(&found.clients)?;
     }
+    settings.guard = Guard {
+        rebinding: config.protection.rebinding,
+        private_names: found.private_names,
+        networks: networks(&found.block_networks)?,
+    };
     Ok(Prepared { config, settings, level: found.log })
 }
 

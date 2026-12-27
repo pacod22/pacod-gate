@@ -15,6 +15,8 @@ pub struct Config {
     pub upstream: Vec<Upstream>,
     /// Client groups. The group `default` always exists.
     pub group: Vec<Group>,
+    /// Protection against harmful answers.
+    pub protection: Protection,
     /// The query log.
     pub log: Log,
     /// When lists are loaded.
@@ -71,6 +73,24 @@ impl Default for Server {
             trust_anchors: Vec::new(),
             time_servers: vec!["pool.ntp.org".into(), "ntp.ubuntu.com".into()],
         }
+    }
+}
+
+/// `[protection]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Protection {
+    /// Refuses private addresses in answers of public servers.
+    pub rebinding: bool,
+    /// Names, with everything below, that may lead to private addresses.
+    pub private_names: Vec<String>,
+    /// Networks whose addresses are refused in every answer of public servers.
+    pub block_networks: Vec<String>,
+}
+
+impl Default for Protection {
+    fn default() -> Protection {
+        Protection { rebinding: true, private_names: Vec::new(), block_networks: Vec::new() }
     }
 }
 

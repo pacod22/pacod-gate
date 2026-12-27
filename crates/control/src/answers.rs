@@ -12,7 +12,8 @@ use crate::update::{Attempts, Copy};
 /// The entry of the configuration behind a decision.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Reason {
-    /// `none`, `default`, `rule`, `list`, `zone`, `redirect` or `safe-search`.
+    /// `none`, `default`, `rule`, `list`, `zone`, `redirect`, `safe-search`,
+    /// `private-address` or `network`.
     pub kind: String,
     /// The number of the entry, counted from 1 as in messages about the configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,14 +33,17 @@ impl Reason {
             Cause::List(number) => ("list", Some(number)),
             Cause::Zone(number) => ("zone", Some(number)),
             Cause::Redirect(number) => ("redirect", Some(number)),
+            Cause::Private => ("private-address", None),
+            Cause::Network(number) => ("network", Some(number)),
         };
         let index = number.unwrap_or(0) as usize;
         let text = config.and_then(|config| match cause {
-            Cause::None | Cause::Default => None,
+            Cause::None | Cause::Default | Cause::Private => None,
             Cause::Rule(_) => config.rule.get(index).map(|rule| rule.matches.clone()),
             Cause::List(_) => config.list.get(index).map(|list| list.name.clone()),
             Cause::Zone(_) => config.zone.get(index).map(|zone| zone.name.clone()),
             Cause::Redirect(_) => config.redirect.get(index).map(|entry| format!("{} to {}", entry.matches, entry.to)),
+            Cause::Network(_) => config.protection.block_networks.get(index).cloned(),
         });
         // Behind the own ones, the compiler has added those for the filtered search.
         if matches!(cause, Cause::Redirect(_)) && config.is_some() && text.is_none() {
@@ -54,6 +58,7 @@ impl fmt::Display for Reason {
         match (self.kind.as_str(), self.number, &self.text) {
             ("none", ..) => Ok(()),
             ("default", ..) => f.write_str("default of the group"),
+            ("private-address", ..) => f.write_str("private address from a public server (protection.rebinding)"),
             ("list" | "zone", _, Some(text)) => write!(f, "{} {}", self.kind, printable(text)),
             (kind, Some(number), Some(text)) => write!(f, "{kind} {number} ({})", printable(text)),
             (kind, Some(number), None) => write!(f, "{kind} {number} of an earlier configuration"),

@@ -599,12 +599,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pacod-gate-dns"
+version = "0.1.0"
+dependencies = [
+ "pacod-gate-policy",
+ "pacod-gate-qlog",
+ "pacod-gate-resolver",
+ "pacod-gate-sys",
+ "pacod-gate-wire",
+ "tokio",
+]
+
+[[package]]
 name = "pacod-gate-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "pacod-gate-config",
  "pacod-gate-control",
+ "pacod-gate-dns",
  "pacod-gate-lists",
  "pacod-gate-policy",
  "pacod-gate-qlog",

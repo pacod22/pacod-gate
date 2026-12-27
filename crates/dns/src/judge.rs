@@ -4,11 +4,14 @@ use std::sync::Arc;
 use pacod_gate_policy::{Action, BlockAnswer, Cause, Decision, Matches, Policy, Route, stays_local};
 use pacod_gate_wire::{Header, Name, Question, Records, qtype};
 
+use crate::guard::{Guard, Objection};
+
 const ALLOWED: Route =
     Route::Decided(Decision { action: Action::Allow, cause: Cause::Default, answer: BlockAnswer::Null });
 
 /// The policy for one client.
 pub(crate) struct Judge<'a> {
+    pub(crate) guard: Arc<Guard>,
     pub(crate) policy: Option<Arc<Policy>>,
     pub(crate) group: u8,
     /// Nothing is blocked for this group at the moment.
@@ -37,6 +40,8 @@ pub(crate) enum Finding {
     Fine,
     /// It leads to a blocked name.
     Blocked(Decision),
+    /// It contains an address that must not be there.
+    Address(Objection),
     /// It leads to a name that does not exist for this client.
     Missing(Name),
     /// It leads to a name that this program answers itself, or asks another server for.
@@ -68,8 +73,13 @@ impl Judge<'_> {
         }
     }
 
-    /// Examines the answer to a question that had this route.
-    pub(crate) fn examine(&self, route: &Route, qtype: u16, message: &[u8]) -> Finding {
+    /// The answer of the group to blocked queries.
+    pub(crate) fn block_answer(&self) -> BlockAnswer {
+        self.policy.as_ref().map(|policy| policy.block_answer(self.group)).unwrap_or_default()
+    }
+
+    /// Examines the answer to a question for `name` that had this route.
+    pub(crate) fn examine(&self, name: &Name, route: &Route, qtype: u16, message: &[u8]) -> Finding {
         let targets = || {
             let (header, question) = (Header::parse(message).ok()?, Question::parse(message).ok()?);
             let answers = Records::new(message, question.end, header.counts[1].into()).flatten();
@@ -104,6 +114,15 @@ impl Judge<'_> {
                     return Finding::Continue(target);
                 }
                 _ => {}
+            }
+        }
+        // The servers of own zones may name own devices.
+        if let Route::Decided(asked) = route {
+            // Private addresses stay out also during a pause, and for allowed names: this is no filter
+            // but protects the devices in this network.
+            let networks = !self.paused && asked.cause == Cause::Default;
+            if let Some(objection) = self.guard.object(name, message, networks) {
+                return Finding::Address(objection);
             }
         }
         Finding::Fine

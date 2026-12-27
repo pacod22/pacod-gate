@@ -504,6 +504,12 @@ impl Policy {
         Matches { allow: found.allow, block: found.block.map(|(rule, _)| rule), lists }
     }
 
+    /// The answer of a group to blocked queries.
+    pub fn block_answer(&self, group: u8) -> BlockAnswer {
+        let settings = self.groups.get(&self.map, group.into(), GROUP);
+        settings.and_then(|settings| BlockAnswer::read(&settings[24..])).unwrap_or_default()
+    }
+
     fn conclude(&self, mut found: Found, group: u8, name: &Name, qtype: u16) -> Decision {
         // Only an own allow rule cannot be overruled any more.
         if self.regexes.count > 0 && found.allow.is_none() {
@@ -517,7 +523,7 @@ impl Policy {
         let (Some(allowing), Some(blocking), Some(default)) = (field(0), field(8), field(16)) else {
             return block(Cause::Default, BlockAnswer::Null);
         };
-        let own = settings.and_then(|settings| BlockAnswer::read(&settings[24..])).unwrap_or_default();
+        let own = self.block_answer(group);
         if let Some(rule) = found.allow {
             return allow(Cause::Rule(rule));
         }

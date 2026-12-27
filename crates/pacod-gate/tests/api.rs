@@ -237,7 +237,7 @@ fn the_api_answers_over_http() {
     };
     let wrong = put("nonsense", 8);
     assert!(wrong.starts_with("HTTP/1.1 422 ") && wrong.contains("{\"error\":\"line 1: "), "{wrong}");
-    let config = format!("{SERVER}[[upstream]]\nurl = \"udp://{}\"\n", world.dns);
+    let config = format!("{}{SERVER}[[upstream]]\nurl = \"udp://{}\"\n", world.protection, world.dns);
     assert!(put(&config, config.len()).starts_with("HTTP/1.1 200 "));
     assert!(get(&world, "/v1/config").contains(&config));
     let (_dns, address) = dns(&world);
@@ -419,6 +419,28 @@ fn wrong_signatures_are_refused_and_explained() {
     assert!(damaged.contains("the signatures of the answer are wrong or missing (DNSSEC): "), "{damaged}");
     assert!(!text(&world.run(&["status"])).contains("DNSSEC"), "the clock is right");
     assert!(get(&world, "/metrics").contains("\npacod_gate_dnssec_bogus_total 1\n"));
+}
+
+/// Work package 5.2 with the real processes. The server of the test answers every name with 127.0.0.1.
+#[test]
+fn refused_addresses_are_explained() {
+    let mut world = World::new();
+    let open = std::mem::take(&mut world.protection);
+    assert!(world.apply(&[], SERVER).status.success());
+    let control = Role::start(&world, CONTROL);
+    control.wait_for("started");
+    let (_server, _) = dns(&world);
+    let explain = |world: &World| text(&world.run(&["explain", "a.example", "--client", "127.0.0.1"]));
+    let found = explain(&world);
+    assert!(found.contains("refused: private address from a public server (protection.rebinding)"), "{found}");
+    assert!(found.contains("answer: no data"), "{found}");
+    world.protection = format!("{open}protection.block_networks = [\"192.88.99.0/24\", \"127.0.0.0/8\"]\n");
+    assert!(world.apply(&[], SERVER).status.success());
+    let found = explain(&world);
+    assert!(found.contains("refused: network 2 (127.0.0.0/8)"), "{found}");
+    world.protection = open;
+    assert!(world.apply(&[], SERVER).status.success());
+    assert!(explain(&world).contains("answer: A 127.0.0.1"));
 }
 
 /// Without a protection, `control` needs consent; with it, every thread of both processes has it.

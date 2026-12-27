@@ -87,14 +87,15 @@ fn addresses(last: u8) -> Fake {
             builder.record(1, &owner, 1, 1, 300, |data| data.bytes(&[198, 51, 100, last])).expect("room");
         } else {
             // A lasting answer for every type: the test checks where it comes from.
-            let length = match parsed.question.qtype {
-                2 | 5 | 12 => 1,
-                6 => 22,
-                15 => 3,
-                33 => 7,
-                _ => 4,
+            let data = match parsed.question.qtype {
+                2 | 5 | 12 => &[0; 1][..],
+                6 => &[0; 22],
+                15 => &[0; 3],
+                28 => &[0x26, 0x20, 0, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe],
+                33 => &[0; 7],
+                64 | 65 => &[0, 1, 0],
+                _ => &[0; 4],
             };
-            let data = &[0; 22][..length];
             builder.record(1, &owner, parsed.question.qtype, 1, 300, |builder| builder.bytes(data)).expect("room");
         }
         let length = builder.finish();

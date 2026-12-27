@@ -320,6 +320,10 @@ fn show_explained(explained: &Explained) -> String {
         Some(code) => code_name(code),
     };
     text += &format!("result for type {}: {}; answer: {answer}\n", explained.qtype, explained.status);
+    // No name is the reason here, so no step mentions it.
+    if matches!(explained.reason.kind.as_str(), "private-address" | "network") {
+        text += &format!("the answer contains an address that is refused: {}\n", explained.reason);
+    }
     if let Some(problem) = &explained.problem {
         text += &format!("the signatures of the answer are wrong or missing (DNSSEC): {}\n", printable(problem));
     }

@@ -3,11 +3,13 @@
 
 mod answer;
 mod clients;
+mod guard;
 mod judge;
 mod limit;
 mod network;
 mod server;
 
+pub use guard::{Guard, Objection};
 pub use judge::Step;
 pub use network::Network;
 pub use server::{Explanation, Handle, Server, Settings};

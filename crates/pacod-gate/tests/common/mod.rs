@@ -28,6 +28,8 @@ pub struct World {
     pub requests: Arc<Mutex<Vec<String>>>,
     /// The part of the configuration with the upstream servers.
     pub upstream: String,
+    /// The first lines. The DNS server answers with 127.0.0.1, which is refused otherwise.
+    pub protection: String,
     /// The DNS server with encryption.
     secure: SocketAddr,
     /// Queries that arrived without and with encryption.
@@ -124,7 +126,8 @@ impl World {
             }
         });
         let upstream = format!("[[upstream]]\nurl = \"udp://{dns}\"\n");
-        World { place, dns, web, pages, requests, upstream, secure, asked }
+        let protection = "protection.rebinding = false\n".to_string();
+        World { place, dns, web, pages, requests, upstream, protection, secure, asked }
     }
 
     /// An entry for the encrypted DNS server, which has a certificate for `lists.example`.
@@ -149,8 +152,12 @@ impl World {
 
     /// Applies a configuration with these lists.
     pub fn apply(&self, lists: &[(&str, &str)], more: &str) -> Output {
-        let mut text =
-            format!("{}[updates]\nca_file = \"{}\"\n{more}\n", self.upstream, self.place.join("ca.pem").display());
+        let mut text = format!(
+            "{}{}[updates]\nca_file = \"{}\"\n{more}\n",
+            self.protection,
+            self.upstream,
+            self.place.join("ca.pem").display()
+        );
         let mut names = Vec::new();
         for (name, url) in lists {
             let private = if url.contains("public") { "" } else { "private = true\n" };
