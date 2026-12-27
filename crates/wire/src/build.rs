@@ -86,6 +86,31 @@ impl<'a> Builder<'a> {
         self.bytes(name.as_bytes())
     }
 
+    /// Adds the answers of another message that this program has built, up to the first record of
+    /// `end`. Without `end`, also adds its authority section. Lifetimes become `age` seconds shorter,
+    /// but never longer than `limit`.
+    pub fn join(&mut self, message: &[u8], age: u32, limit: u32, end: Option<&Name>) -> Result<(), Error> {
+        let (header, question) = (Header::parse(message)?, Question::parse(message)?);
+        let [answers, authorities] = [header.counts[1], header.counts[2]].map(usize::from);
+        let mut at = question.end;
+        for (section, count) in [(1, answers), (2, authorities)] {
+            let mut records = Records::new(message, at, count);
+            for record in records.by_ref() {
+                let mut record = record?;
+                if end == Some(&record.owner) {
+                    return Ok(());
+                }
+                record.ttl = lifetime(&record).saturating_sub(age).min(limit);
+                copy(self, message, section, &record)?;
+            }
+            if end.is_some() {
+                break;
+            }
+            at = records.position();
+        }
+        Ok(())
+    }
+
     /// The length of the finished message.
     pub fn finish(self) -> usize {
         self.length

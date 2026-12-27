@@ -1,0 +1,373 @@
+//! Own records, redirections, forwarded zones and hidden zones on the running server.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use common::{Fake, exchange, records, request, upstream};
+use pacod_gate_dns::{Server, Settings};
+use pacod_gate_policy::{
+    Action, BlockAnswer, Compiler, Group, Policy, RecordData, Rule, SafeSearch, Target, Types, Zone,
+};
+use pacod_gate_wire::{Builder, HEADER, Header, Name, Query, qtype};
+
+const OPEN: Group = Group { allow: 0, block: 1, default: Action::Allow, answer: BlockAnswer::Null };
+const ALL: [u64; 4] = [1, 0, 0, 0];
+const TYPES: [u16; 14] = [1, 2, 5, 6, 12, 15, 16, 28, 33, 43, 48, 64, 65, 255];
+
+fn name(text: &str) -> Name {
+    Name::from_text(text).expect("a valid name")
+}
+
+fn policy(group: Group, fill: impl FnOnce(&mut Compiler)) -> Arc<Policy> {
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let path: PathBuf = std::env::temp_dir().join(format!("pacod-gate-local-{}-{number}", std::process::id()));
+    let mut compiler = Compiler::new(group);
+    fill(&mut compiler);
+    compiler.write(&path).expect("written");
+    let policy = Policy::open(&path).expect("sound");
+    std::fs::remove_file(&path).expect("removed");
+    Arc::new(policy)
+}
+
+fn start(upstream: &Fake, policy: Option<Arc<Policy>>) -> Server {
+    Server::start(&Settings {
+        listen: vec!["127.0.0.1:0".parse().expect("an address")],
+        upstream: vec![upstream.address],
+        rate: 0,
+        policy,
+        ..Settings::default()
+    })
+    .expect("the server starts")
+}
+
+fn ask(server: &Server, text: &str, qtype: u16) -> Vec<u8> {
+    let mut query = request(text, 1, Some(1232));
+    let end = Query::parse(&query).expect("valid").question.end;
+    query[end - 4..end - 2].copy_from_slice(&qtype.to_be_bytes());
+    exchange(server, &query)
+}
+
+/// Response code, then type and data of each record, names written out.
+fn content(reply: &[u8]) -> (u8, Vec<(u16, String)>) {
+    let data = records(reply).into_iter().map(|record| {
+        let data = match record.rtype {
+            1 => Ipv4Addr::from(*reply[record.data].first_chunk().expect("four bytes")).to_string(),
+            5 | 12 => Name::parse(reply, record.data.start).expect("a name").0.to_string(),
+            _ => format!("{:?}", &reply[record.data]),
+        };
+        (record.rtype, data)
+    });
+    (Header::parse(reply).expect("a header").rcode(), data.collect())
+}
+
+fn addresses(last: u8) -> Fake {
+    upstream(move |query, _| {
+        let parsed = Query::parse(query).expect("valid");
+        let mut out = vec![0; 1000];
+        let question = &query[HEADER..parsed.question.end];
+        let mut builder = Builder::new(&mut out, parsed.header.id, 0x8180, question).expect("room");
+        let owner = parsed.question.name;
+        // Names that start with "to-" lead to what follows, with "--" for a dot.
+        let label = owner.labels().next().map(|label| String::from_utf8_lossy(label).into_owned()).unwrap_or_default();
+        let target = label.strip_prefix("to-").map(|target| name(&target.replace("--", ".")));
+        if let Some(target) = target {
+            builder.record(1, &owner, 5, 1, 300, |data| data.name(&target)).expect("room");
+            builder.record(1, &target, 1, 1, 300, |data| data.bytes(&[198, 51, 100, last])).expect("room");
+        } else if parsed.question.qtype == 1 {
+            builder.record(1, &owner, 1, 1, 300, |data| data.bytes(&[198, 51, 100, last])).expect("room");
+        } else {
+            // A lasting answer for every type: the test checks where it comes from.
+            let length = match parsed.question.qtype {
+                2 | 5 | 12 => 1,
+                6 => 22,
+                15 => 3,
+                33 => 7,
+                _ => 4,
+            };
+            let data = &[0; 22][..length];
+            builder.record(1, &owner, parsed.question.qtype, 1, 300, |builder| builder.bytes(data)).expect("room");
+        }
+        let length = builder.finish();
+        out.truncate(length);
+        vec![out]
+    })
+}
+
+fn record(compiler: &mut Compiler, owner: &str, rtype: &str, data: &str) {
+    compiler.add_record(&name(owner), RecordData::parse(rtype, data).expect("valid"), 300);
+}
+
+fn zone(name_: &str, groups: u64) -> Zone {
+    Zone { name: name(name_), reverse: Vec::new(), groups: [groups, 0, 0, 0], public: false, forward: None }
+}
+
+/// Work package 2.4: A, AAAA, CNAME and HTTPS queries agree about where a redirected name leads.
+#[test]
+fn redirections_are_consistent() {
+    let fake = addresses(1);
+    let server = start(
+        &fake,
+        Some(policy(OPEN, |compiler| {
+            let own = Target::Address(Some([192, 0, 2, 7].into()), None);
+            compiler.add_redirect(&name("old.example"), true, ALL, own);
+            compiler.add_redirect(&name("wiki.example"), false, ALL, Target::Name(name("new.wiki.example")));
+            compiler.add_redirect(&name("loop.example"), true, ALL, Target::Name(name("safe.loop.example")));
+            compiler.add_redirect(&name("bad.example"), false, ALL, Target::Name(name("listed.example")));
+            compiler.add(0, &name("listed.example"), true);
+            compiler.add(0, &name("wiki.example"), false);
+            compiler.add_safe_search(ALL, SafeSearch::Search);
+        })),
+    );
+    let get = |text, qtype| content(&ask(&server, text, qtype));
+    let a = |address: &str| (1, address.to_string());
+    let cname = |target: &str| (5, target.to_string());
+    for text in ["old.example", "a.b.old.example"] {
+        assert_eq!(get(text, 1), (0, vec![a("192.0.2.7")]));
+        for other in [28, 5, 64, 65] {
+            assert_eq!(get(text, other), (0, vec![]), "type {other}");
+        }
+    }
+    // Before the block list, and only for the name itself.
+    assert_eq!(get("wiki.example", 1), (0, vec![cname("new.wiki.example"), a("198.51.100.1")]));
+    assert_eq!(get("wiki.example", 5), (0, vec![cname("new.wiki.example")]));
+    for other in [28, 65] {
+        let (code, found) = get("wiki.example", other);
+        assert_eq!((code, &found[0], found[1].0), (0, &cname("new.wiki.example"), other));
+    }
+    assert_eq!(get("x.wiki.example", 1), (0, vec![a("198.51.100.1")]));
+    // The target is itself below the redirected name.
+    assert_eq!(get("loop.example", 1), (0, vec![cname("safe.loop.example"), a("198.51.100.1")]));
+    assert_eq!(get("bad.example", 1), (0, vec![a("0.0.0.0")]), "a blocked target blocks");
+    assert_eq!(get("www.google.co.uk", 1).1[0], cname("forcesafesearch.google.com"));
+    // Mail and other services of the name stay as they are.
+    assert_eq!(get("duckduckgo.com", 15).1[0].0, 15);
+    // The second time from the cache, with the same content.
+    assert_eq!(get("wiki.example", 1), (0, vec![cname("new.wiki.example"), a("198.51.100.1")]));
+}
+
+#[test]
+fn safe_search_works_in_a_strict_group_and_own_redirections_win() {
+    let fake = addresses(1);
+    let strict = Group { default: Action::Block, answer: BlockAnswer::NxDomain, ..OPEN };
+    let server = start(
+        &fake,
+        Some(policy(strict, |compiler| {
+            compiler.add_safe_search(ALL, SafeSearch::Search);
+            compiler.add_redirect(&name("www.bing.com"), false, ALL, Target::Name(name("own.example")));
+        })),
+    );
+    let first = |text| content(&ask(&server, text, 1));
+    assert_eq!(first("www.google.com").1[0].1, "forcesafesearch.google.com");
+    assert_eq!(first("www.google.com").1[1].1, "198.51.100.1");
+    assert_eq!(first("www.bing.com").1[0].1, "own.example");
+    assert_eq!(first("google.com").0, 3, "all else stays blocked");
+}
+
+#[test]
+fn own_records_answer_and_lead_on() {
+    let fake = addresses(1);
+    let server = start(
+        &fake,
+        Some(policy(OPEN, |compiler| {
+            compiler.add_zone(Zone {
+                reverse: vec![("192.168.1.0".parse().expect("an address"), 24)],
+                ..zone("home.arpa", 1)
+            });
+            record(compiler, "nas.home.arpa", "A", "192.168.1.5");
+            record(compiler, "nas.home.arpa", "A", "192.168.1.6");
+            record(compiler, "web.home.arpa", "CNAME", "nas.home.arpa");
+            record(compiler, "out.home.arpa", "CNAME", "www.example");
+            record(compiler, "ads.home.arpa", "CNAME", "listed.example");
+            record(compiler, "gone.home.arpa", "CNAME", "nothing.home.arpa");
+            record(compiler, "one.home.arpa", "CNAME", "two.home.arpa");
+            record(compiler, "two.home.arpa", "CNAME", "one.home.arpa");
+            record(compiler, "_ldap._tcp.home.arpa", "SRV", "0 5 389 nas.home.arpa");
+            record(compiler, "public.example", "A", "192.0.2.9");
+            compiler.add(0, &name("listed.example"), true);
+            compiler.add(0, &name("home.arpa"), true);
+        })),
+    );
+    let get = |text, qtype| content(&ask(&server, text, qtype));
+    let a = |address: &str| (1, address.to_string());
+    let cname = |target: &str| (5, target.to_string());
+    let both = [a("192.168.1.5"), a("192.168.1.6")];
+    assert_eq!(get("NAS.home.arpa", 1), (0, both.to_vec()), "block lists do not apply to a local zone");
+    assert_eq!(get("nas.home.arpa", 28), (0, vec![]));
+    assert_eq!(get("nothing.home.arpa", 1), (3, vec![]));
+    assert_eq!(get("web.home.arpa", 1), (0, [&[cname("nas.home.arpa")], &both[..]].concat()));
+    assert_eq!(get("web.home.arpa", 5), (0, vec![cname("nas.home.arpa")]));
+    assert_eq!(get("gone.home.arpa", 1), (3, vec![cname("nothing.home.arpa")]));
+    assert_eq!(get("one.home.arpa", 1).0, 2, "a circle ends");
+    assert_eq!(get("_tcp.home.arpa", 1), (0, vec![]), "a name exists if one below it does");
+    assert_eq!(get("home.arpa", 1), (0, vec![]));
+    assert_eq!(get("5.1.168.192.in-addr.arpa", 12), (0, vec![(12, "nas.home.arpa".into())]));
+    assert_eq!(get("7.1.168.192.in-addr.arpa", 12), (3, vec![]));
+    assert_eq!(fake.udp.load(Ordering::SeqCst), 0, "all of this stays here");
+
+    assert_eq!(get("out.home.arpa", 1), (0, vec![cname("www.example"), a("198.51.100.1")]));
+    assert_eq!(get("ads.home.arpa", 1), (0, vec![a("0.0.0.0")]));
+    // A record without a zone: the name is answered here for all types, names below it are not.
+    assert_eq!(get("public.example", 1), (0, vec![a("192.0.2.9")]));
+    assert_eq!(get("public.example", 28), (0, vec![]));
+    assert_eq!(get("sub.public.example", 1), (0, vec![a("198.51.100.1")]));
+}
+
+/// Work package 2.10: no query for a local zone reaches the public upstream.
+#[test]
+fn local_names_never_reach_the_public_upstream() {
+    let (public, office) = (addresses(1), addresses(2));
+    let filled = policy(OPEN, |compiler| {
+        compiler.add_zone(Zone {
+            forward: Some(office.address),
+            reverse: vec![("10.9.0.0".parse().expect("an address"), 16)],
+            ..zone("office.example", 1)
+        });
+        compiler.add_zone(zone("corp.example", 1));
+        record(compiler, "own.office.example", "A", "192.0.2.3");
+        record(compiler, "app.corp.example", "A", "192.0.2.4");
+    });
+    let names = [
+        "nas.home.arpa",
+        "home.arpa",
+        "x.internal",
+        "printer",
+        "printer.local",
+        "1.1.168.192.in-addr.arpa",
+        "1.0.d.f.ip6.arpa",
+    ];
+    for policy in [None, Some(filled.clone())] {
+        let server = start(&public, policy);
+        for (text, qtype) in names.iter().flat_map(|text| TYPES.map(|qtype| (text, qtype))) {
+            // Validating clients need these about top-level domains.
+            if !(*text == "printer" && matches!(qtype, 2 | 6 | 43 | 48)) {
+                assert_eq!(content(&ask(&server, text, qtype)), (3, vec![]), "{text} {qtype}");
+            }
+        }
+    }
+    let server = start(&public, Some(filled));
+    for text in ["a.office.example", "office.example", "1.2.9.10.in-addr.arpa"] {
+        assert_eq!(content(&ask(&server, text, 1)), (0, vec![(1, "198.51.100.2".into())]), "{text}");
+    }
+    assert_eq!(content(&ask(&server, "own.office.example", 1)).1[0].1, "192.0.2.3", "own records come first");
+    assert_eq!(content(&ask(&server, "x.corp.example", 1)), (3, vec![]));
+    // The server of a zone may point to a zone of this program.
+    let (code, found) = content(&ask(&server, "to-app--corp--example.office.example", 1));
+    assert_eq!((code, &found[1].1[..]), (0, "192.0.2.4"));
+    assert_eq!(public.udp.load(Ordering::SeqCst), 0);
+    // If the server of a zone is silent, nobody else is asked.
+    office.silent.store(true, Ordering::SeqCst);
+    assert_eq!(content(&ask(&server, "new.office.example", 1)).0, 2);
+    assert_eq!(public.udp.load(Ordering::SeqCst), 0);
+    // A public name cannot lead into a local zone, not even a visible one.
+    let expected = (3, vec![(5, "app.corp.example".to_string())]);
+    assert_eq!(content(&ask(&server, "to-app--corp--example.evil.example", 1)), expected);
+}
+
+/// Work package 2.10: a hidden zone gives the same bytes as a missing one, for every type.
+#[test]
+fn a_hidden_zone_looks_like_a_missing_one() {
+    let public = addresses(1);
+    let make = |hidden: bool| {
+        policy(OPEN, |compiler| {
+            let managed = compiler.add_group(OPEN).expect("room");
+            assert_eq!(managed, 1);
+            compiler.add_zone(Zone {
+                reverse: vec![("192.168.1.0".parse().expect("an address"), 24)],
+                ..zone("home.arpa", 0b11)
+            });
+            record(compiler, "nas.home.arpa", "A", "192.168.1.5");
+            record(compiler, "alias.home.arpa", "CNAME", "db.deep.lab.home.arpa");
+            if hidden {
+                compiler.add_zone(zone("deep.lab.home.arpa", 0b10));
+                record(compiler, "db.deep.lab.home.arpa", "A", "192.168.1.9");
+                record(compiler, "db.deep.lab.home.arpa", "TXT", "secret");
+                // The same address has a visible and a hidden name.
+                record(compiler, "too.deep.lab.home.arpa", "A", "192.168.1.5");
+                record(compiler, "8.1.168.192.in-addr.arpa", "PTR", "db.deep.lab.home.arpa");
+            }
+        })
+    };
+    let (hidden, missing) = (start(&public, Some(make(true))), start(&public, Some(make(false))));
+    let names = [
+        "deep.lab.home.arpa",
+        "db.deep.lab.home.arpa",
+        "x.deep.lab.home.arpa",
+        "lab.home.arpa",
+        "alias.home.arpa",
+        "home.arpa",
+        "nas.home.arpa",
+        "5.1.168.192.in-addr.arpa",
+        "8.1.168.192.in-addr.arpa",
+        "9.1.168.192.in-addr.arpa",
+        "1.168.192.in-addr.arpa",
+        "to-db--deep--lab--home--arpa.example",
+    ];
+    // The second round finds the public answer in the cache.
+    for _ in 0..2 {
+        for text in names {
+            for qtype in TYPES {
+                let query = |server| ask(server, text, qtype);
+                assert_eq!(query(&hidden), query(&missing), "{text} {qtype}");
+            }
+        }
+    }
+    let shown = make(true);
+    let see = |text: &str, qtype| shown.route(1, &name(text), qtype, true);
+    for text in ["db.deep.lab.home.arpa", "lab.home.arpa", "9.1.168.192.in-addr.arpa"] {
+        assert!(matches!(see(text, 1), pacod_gate_policy::Route::Local { .. }), "{text} is there for others");
+    }
+}
+
+#[test]
+fn a_zone_that_also_exists_on_the_internet_shows_its_public_side() {
+    let (public, office) = (addresses(1), addresses(2));
+    let make = |groups| {
+        policy(OPEN, |compiler| {
+            compiler.add_group(OPEN).expect("room");
+            compiler.add_zone(Zone { public: true, forward: Some(office.address), ..zone("corp.example", groups) });
+            record(compiler, "app.corp.example", "A", "192.0.2.4");
+        })
+    };
+    let server = start(&public, Some(make(0b10)));
+    assert_eq!(content(&ask(&server, "app.corp.example", 1)).1[0].1, "198.51.100.1");
+    assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.1");
+    // Other groups: the public answer in the cache is not theirs.
+    server.activate(make(0b01));
+    assert_eq!(content(&ask(&server, "app.corp.example", 1)).1[0].1, "192.0.2.4");
+    assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.2");
+    server.activate(make(0b10));
+    assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.1");
+}
+
+/// The order of decisions: zone, redirection, own rules, lists.
+#[test]
+fn the_order_of_decisions() {
+    let fake = addresses(1);
+    let block = Rule { groups: ALL, action: Action::Block, answer: Some(BlockAnswer::Refused) };
+    let own = |last| Target::Address(Some([192, 0, 2, last].into()), None);
+    let server = start(
+        &fake,
+        Some(policy(OPEN, |compiler| {
+            compiler.add_zone(zone("corp.example", 1));
+            compiler.add_zone(zone("hidden.example", 0));
+            record(compiler, "a.corp.example", "A", "192.0.2.1");
+            for text in ["corp.example", "hidden.example", "b.example"] {
+                compiler.add_redirect(&name(text), true, ALL, own(2));
+                compiler.add_rule(&name(text), true, block);
+                compiler.add(0, &name(text), true);
+            }
+            compiler.add_regex(r"corp\.example$", Types::all(), false, block);
+        })),
+    );
+    let get = |text| content(&ask(&server, text, qtype::A));
+    assert_eq!(get("a.corp.example"), (0, vec![(1, "192.0.2.1".into())]));
+    assert_eq!(get("x.corp.example"), (3, vec![]));
+    assert_eq!(get("a.hidden.example"), (3, vec![]));
+    assert_eq!(get("b.example"), (0, vec![(1, "192.0.2.2".into())]));
+}

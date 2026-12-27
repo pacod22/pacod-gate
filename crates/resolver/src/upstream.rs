@@ -37,6 +37,9 @@ pub struct Ask {
     pub dnssec_ok: bool,
     /// Ask the server not to check DNSSEC.
     pub checking_disabled: bool,
+    /// Who is asked: 0 for the upstream servers, otherwise a number from
+    /// [`Forwarder::source`](crate::forward::Forwarder::source).
+    pub source: u16,
 }
 
 /// An answer, written anew by this program.

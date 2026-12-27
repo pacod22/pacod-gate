@@ -3,6 +3,7 @@
 
 mod answer;
 mod clients;
+mod judge;
 mod limit;
 mod network;
 mod server;

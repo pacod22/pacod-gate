@@ -9,9 +9,16 @@ use std::path::Path;
 use pacod_gate_sys::neighbour::{InterfaceName, Mac};
 use pacod_gate_wire::Name;
 
-use crate::file::{BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, REGEX, SET, STARTS, STRICT, VERSION, checksum, hash};
+use crate::file::{
+    BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, NODE, RECORD, REDIRECT, REGEX, SET, STARTS, STRICT, VERSION, ZONE, checksum,
+    hash,
+};
+use crate::local::{Local, Place, Redirect, Tables};
 use crate::model::{Action, BlockAnswer, Group, Rule, Types, number};
+use crate::record::RecordData;
 use crate::regex::{self, MAX_REGEX};
+use crate::safesearch::{self, SafeSearch};
+use crate::zone::{Target, Zone};
 use crate::{MAX_GROUPS, MAX_LISTS};
 
 /// In place of a list number, for a name that no list contains. Lists end at 127.
@@ -31,8 +38,9 @@ pub struct Compiler {
     groups: Vec<Group>,
     networks: Vec<(u128, u32, u8)>,
     macs: Vec<(Mac, u8)>,
-    hosts: Vec<(u64, u8)>,
+    hosts: Vec<(Name, u8)>,
     interfaces: Vec<(InterfaceName, u8)>,
+    local: Local,
 }
 
 #[derive(Debug)]
@@ -56,6 +64,8 @@ pub enum CompileError {
     Regex(u32, String),
     /// A list, network or rule names a group or list that does not exist.
     Unknown(&'static str),
+    /// A zone, record or redirection is not possible.
+    Local(String),
 }
 
 impl fmt::Display for CompileError {
@@ -66,6 +76,7 @@ impl fmt::Display for CompileError {
             CompileError::Contradiction(a, b) => write!(f, "rules {a} and {b} contradict each other"),
             CompileError::Regex(rule, error) => write!(f, "the regular expression of rule {rule}: {error}"),
             CompileError::Unknown(what) => write!(f, "{what} does not exist"),
+            CompileError::Local(what) => f.write_str(what),
         }
     }
 }
@@ -93,6 +104,7 @@ impl Compiler {
             macs: Vec::new(),
             hosts: Vec::new(),
             interfaces: Vec::new(),
+            local: Local::default(),
         }
     }
 
@@ -131,9 +143,11 @@ impl Compiler {
     }
 
     /// Puts a device into a group by its host name. Anybody can choose a host name.
+    ///
+    /// Own address records with this name count as well. There, a name without a dot is enough.
     pub fn add_host(&mut self, name: &Name, group: u8) -> Result<(), CompileError> {
         self.known(group)?;
-        self.hosts.push((hash(self.key, name.as_bytes()), group));
+        self.hosts.push((*name, group));
         Ok(())
     }
 
@@ -176,6 +190,39 @@ impl Compiler {
         number
     }
 
+    /// Adds a local zone.
+    pub fn add_zone(&mut self, zone: Zone) {
+        self.local.zones.push(zone);
+    }
+
+    /// Adds an own record with a lifetime in seconds. It may be in a zone or not.
+    ///
+    /// The name is then answered here for all types. An address record in a network that a zone lists
+    /// under `reverse` also creates the entry for the reverse lookup.
+    pub fn add_record(&mut self, name: &Name, data: RecordData, ttl: u32) {
+        self.local.records.push((*name, data, ttl));
+    }
+
+    /// Redirects a name, with `subdomains` also all names below it.
+    pub fn add_redirect(&mut self, name: &Name, subdomains: bool, groups: [u64; 4], target: Target) {
+        self.local.redirects.push(Redirect { name: *name, below: subdomains, groups, target, weak: false });
+    }
+
+    /// Redirects search engines to their filtered version. Own redirections come first.
+    pub fn add_safe_search(&mut self, groups: [u64; 4], kind: SafeSearch) {
+        for (name, target) in safesearch::names(kind) {
+            let target = Target::Name(target);
+            self.local.redirects.push(Redirect { name, below: false, groups, target, weak: true });
+        }
+    }
+
+    /// The groups that exist, one bit for each.
+    fn known_groups(&self) -> [u64; 4] {
+        std::array::from_fn(|word| {
+            (0..64).filter(|bit| word * 64 + bit < self.groups.len()).fold(0, |mask, bit| mask | 1 << bit)
+        })
+    }
+
     /// The table of expressions and their texts.
     fn compile_regexes(&self) -> Result<Vec<u8>, CompileError> {
         if self.regexes.len() > MAX_REGEX {
@@ -204,9 +251,7 @@ impl Compiler {
     /// the first one for each name.
     #[expect(clippy::type_complexity)]
     fn link_rules(&self) -> Result<(Vec<u8>, HashMap<u64, [u32; 2]>), CompileError> {
-        let known: [u64; 4] = std::array::from_fn(|word| {
-            (0..64).filter(|bit| word * 64 + bit < self.groups.len()).fold(0, |mask, bit| mask | 1 << bit)
-        });
+        let known = self.known_groups();
         let mut next = vec![0u32; self.rules.len()];
         let mut first: HashMap<u64, [u32; 2]> = HashMap::new();
         for (index, (name, rule)) in self.rules.iter().enumerate().rev() {
@@ -243,19 +288,26 @@ impl Compiler {
     pub fn write(mut self, path: &Path) -> Result<(), CompileError> {
         let (rules, first) = self.link_rules()?;
         let regexes = self.compile_regexes()?;
-        // A name that only rules mention needs a place in the table as well.
-        self.names.extend(first.keys().map(|&hash| (hash, ONLY_RULES)));
+        let Tables { places, zones, nodes, records, redirects, data } = self.local.compile(self.known_groups())?;
+        u32::try_from(data.len()).map_err(|_| CompileError::TooMany("records"))?;
+        let places: HashMap<u64, Place> =
+            places.into_iter().map(|(name, place)| (hash(self.key, name.as_bytes()), place)).collect();
+        // A name that no list mentions needs a place in the table as well.
+        self.names.extend(first.keys().chain(places.keys()).map(|&hash| (hash, ONLY_RULES)));
         self.names.sort_unstable();
         let count = self.names.chunk_by(|a, b| a.0 == b.0).count();
         u32::try_from(count).map_err(|_| CompileError::TooMany("names"))?;
 
         let mut file = vec![0; NAMES + count * NAME];
-        let mut sets: Vec<[u64; 3]> = Vec::new();
-        let mut numbers: HashMap<[u64; 3], u16> = HashMap::new();
+        let mut sets: Vec<[u64; 5]> = Vec::new();
+        let mut numbers: HashMap<[u64; 5], u16> = HashMap::new();
         let mut sizes = vec![0u32; BUCKETS];
         for (same, place) in self.names.chunk_by(|a, b| a.0 == b.0).zip(file[NAMES..].as_chunks_mut::<NAME>().0) {
             let [exact, below] = first.get(&same[0].0).copied().unwrap_or_default();
-            let mut set = [0, 0, u64::from(below) << 32 | u64::from(exact)];
+            let local = places.get(&same[0].0).copied().unwrap_or_default();
+            let pair = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
+            let mut set =
+                [0, 0, pair(exact, below), pair(local.zone, local.node), pair(local.redirects[0], local.redirects[1])];
             for (_, list) in same.iter().filter(|(_, list)| *list != ONLY_RULES) {
                 set[usize::from(list & 1)] |= 1 << (list >> 1);
             }
@@ -302,7 +354,7 @@ impl Compiler {
             file.extend(u16::from(*group).to_le_bytes());
         }
         for (name, group) in &self.hosts {
-            file.extend(name.to_le_bytes());
+            file.extend(hash(self.key, name.as_bytes()).to_le_bytes());
             file.extend(u64::from(*group).to_le_bytes());
         }
         for (name, group) in &self.interfaces {
@@ -310,7 +362,17 @@ impl Compiler {
             file.extend(self.marked(*group));
             file.extend([0; 4]);
         }
-        file.extend(&regexes);
+        let mut host_addresses = 0;
+        for (name, group) in &self.hosts {
+            for address in self.local.addresses(name) {
+                file.extend(number(address).to_le_bytes());
+                file.extend(u64::from(*group).to_le_bytes());
+                host_addresses += 1;
+            }
+        }
+        for table in [&zones, &nodes, &records, &redirects, &data, &regexes] {
+            file.extend(table);
+        }
         let counts = [
             self.rules.len(),
             self.groups.len(),
@@ -319,6 +381,12 @@ impl Compiler {
             self.macs.len(),
             self.hosts.len(),
             self.interfaces.len(),
+            host_addresses,
+            zones.len() / ZONE,
+            nodes.len() / NODE,
+            records.len() / RECORD,
+            redirects.len() / REDIRECT,
+            data.len(),
         ];
         for (at, count) in (48..).step_by(4).zip(counts) {
             file[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());

@@ -8,20 +8,26 @@
 //! | 16 | number of names, 8 bytes |
 //! | 24 | key of the hash, 16 bytes |
 //! | 40 | checksum of everything else, 8 bytes |
-//! | 48 | number of rules, groups, networks, regular expressions, MAC addresses, host names and interfaces, 4 bytes each, then zeros |
+//! | 48 | number of rules, groups, networks, regular expressions, MAC addresses, host names, interfaces, addresses of host names, zones, nodes, records, redirections and bytes of data, 4 bytes each, then zeros |
 //! | 128 | 65,537 bucket starts of 4 bytes, then 4 bytes of zero |
 //! | then | names, 8 bytes each: lower 48 bits of the hash above 16 bits of list-set number |
-//! | then | list sets, 24 bytes each: lists for the name, lists for all names below it too (8 bytes each), first rule for the name, first rule for all names below it too (4 bytes each) |
+//! | then | list sets, 40 bytes each: lists for the name, lists for all names below it too (8 bytes each), first rule for the name, first rule for all names below it too, zone, node, first redirection for the name, first redirection for all names below it too (4 bytes each) |
 //! | then | rules, 64 bytes each: groups (32), next rule for the same name (4), action (4), answer (24) |
 //! | then | groups, 48 bytes each: allowing lists (8), blocking lists (8), default (8), answer (24) |
 //! | then | networks, 24 bytes each: address (16), length of the prefix (4), group (4); longest prefix first |
 //! | then | MAC addresses, 8 bytes each: address (6), group (2) |
 //! | then | host names, 16 bytes each: hash (8), group (8) |
 //! | then | interfaces, 24 bytes each: name, filled with zeros (16), group (4), zero (4) |
+//! | then | addresses of host names, 24 bytes each: address (16), group (8) |
+//! | then | zones, 64 bytes each: groups that see it (32), has a server (1), others get the public answer (1), port (2), zeros (12), address of the server (16) |
+//! | then | nodes, which are names that exist, 40 bytes each: groups for which it exists (32), first record, counted from 0 (4), number of records (4) |
+//! | then | records, 16 bytes each: type (2), length of the data (2), position of the data (4), lifetime (4), zone that must be visible too (4) |
+//! | then | redirections, 48 bytes each: groups (32), next one for the same name (4), kind (4): 1 name, 2 and 4 IPv4 and IPv6 address, position of the data (4), length of the data (4) |
+//! | then | data of records and redirections |
 //! | then | regular expressions, 40 bytes each: rule, counted from 0 (4), inverted (1), all types but the listed ones (1), number of types (1), zero (1), types (32) |
 //! | then | text of each regular expression: length (4), content |
 //!
-//! Rules are numbered from 1; 0 is no rule. The highest bit of the group of a network or an interface
+//! Rules, zones, nodes and redirections are numbered from 1; 0 is none. The highest bit of the group of a network or an interface
 //! says that the group is strict.
 //!
 //! The upper 16 bits of the hash are the number of the bucket. Within a bucket, names are sorted.
@@ -30,6 +36,7 @@ use std::fmt;
 use std::fs::File;
 use std::hash::Hasher;
 use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use pacod_gate_sys::map::Map;
@@ -39,15 +46,16 @@ use siphasher::sip::SipHasher13;
 
 use crate::model::{Action, BlockAnswer, Cause, Client, Decision, number};
 use crate::regex::Expressions;
+use crate::zone::{Route, Target, redirects, stays_local};
 
 pub(crate) const MAGIC: &[u8; 8] = b"PACODPOL";
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 pub(crate) const CHECKSUM: usize = 40;
 pub(crate) const BUCKETS: usize = 1 << 16;
 pub(crate) const STARTS: usize = 128;
 pub(crate) const NAMES: usize = STARTS + (BUCKETS + 2) * 4;
 pub(crate) const NAME: usize = 8;
-pub(crate) const SET: usize = 24;
+pub(crate) const SET: usize = 40;
 pub(crate) const RULE: usize = 64;
 pub(crate) const GROUP: usize = 48;
 pub(crate) const NETWORK: usize = 24;
@@ -55,6 +63,11 @@ pub(crate) const REGEX: usize = 40;
 pub(crate) const MAC: usize = 8;
 pub(crate) const HOST: usize = 16;
 pub(crate) const INTERFACE: usize = 24;
+pub(crate) const HOST_ADDRESS: usize = 24;
+pub(crate) const ZONE: usize = 64;
+pub(crate) const NODE: usize = 40;
+pub(crate) const RECORD: usize = 16;
+pub(crate) const REDIRECT: usize = 48;
 pub(crate) const STRICT: u32 = 1 << 31;
 
 /// A set of lists, one bit for each.
@@ -109,6 +122,12 @@ pub struct Policy {
     macs: Table,
     hosts: Table,
     interfaces: Table,
+    host_addresses: Table,
+    zones: Table,
+    nodes: Table,
+    records: Table,
+    redirects: Table,
+    data: Table,
     regexes: Table,
     expressions: Expressions,
 }
@@ -137,6 +156,21 @@ struct Found {
     /// The first matching allow rule and block rule.
     allow: Option<u32>,
     block: Option<(u32, Option<BlockAnswer>)>,
+    /// The most specific zone, the node of the name itself, and the first redirection, from 1.
+    zone: u32,
+    node: u32,
+    redirect: u32,
+}
+
+/// An own record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalRecord<'a> {
+    /// Its type.
+    pub rtype: u16,
+    /// Its lifetime in seconds.
+    pub ttl: u32,
+    /// Its data. Names are complete and in lower case.
+    pub data: &'a [u8],
 }
 
 impl Policy {
@@ -171,12 +205,19 @@ impl Policy {
         let macs = table(4, MAC)?;
         let hosts = table(5, HOST)?;
         let interfaces = table(6, INTERFACE)?;
+        let host_addresses = table(7, HOST_ADDRESS)?;
+        let zones = table(8, ZONE)?;
+        let nodes = table(9, NODE)?;
+        let records = table(10, RECORD)?;
+        let redirects = table(11, REDIRECT)?;
+        let data = table(12, 1)?;
         let regexes = table(3, REGEX)?;
         let texts = end;
         if texts > map.len() || (regexes.count == 0 && texts != map.len()) {
             return Err(damaged("its length is wrong"));
         }
-        if u64_at(&map, CHECKSUM) != Some(checksum(&map)) {
+        // A fuzzer could never guess it, and would test nothing behind it.
+        if !cfg!(fuzzing) && u64_at(&map, CHECKSUM) != Some(checksum(&map)) {
             return Err(damaged("its checksum is wrong"));
         }
         // The checksum finds accidents. These find mistakes of the compiler.
@@ -194,7 +235,26 @@ impl Policy {
         }
         let expressions =
             Expressions::read(&map[texts..], regexes.count).ok_or(damaged("a regular expression is wrong"))?;
-        Ok(Policy { map, key, names, sets, rules, groups, networks, macs, hosts, interfaces, regexes, expressions })
+        Ok(Policy {
+            map,
+            key,
+            names,
+            sets,
+            rules,
+            groups,
+            networks,
+            macs,
+            hosts,
+            interfaces,
+            host_addresses,
+            zones,
+            nodes,
+            records,
+            redirects,
+            data,
+            regexes,
+            expressions,
+        })
     }
 
     /// Number of different names.
@@ -222,6 +282,7 @@ impl Policy {
             .or_else(|| network(false))
             .or_else(|| self.mac(client.mac?))
             .or_else(|| self.host(client.host?))
+            .or_else(|| self.host_address(address))
             .or_else(|| self.interface(client.interface.as_ref(), false))
             .unwrap_or(crate::DEFAULT_GROUP)
     }
@@ -265,13 +326,122 @@ impl Policy {
         })
     }
 
+    fn host_address(&self, address: u128) -> Option<u8> {
+        (0..self.host_addresses.count).find_map(|index| {
+            let entry = self.host_addresses.get(&self.map, index, HOST_ADDRESS)?;
+            (u128::from_le_bytes(*entry.first_chunk()?) == address).then(|| entry[16])
+        })
+    }
+
+    /// Goes through the order of decisions for one name: local zone, redirection, then
+    /// [`decide`](Policy::decide). With `redirect` false, redirections are left out.
+    ///
+    /// Does not read files, and allocates no more than `decide`.
+    pub fn route(&self, group: u8, name: &Name, qtype: u16, redirect: bool) -> Route {
+        let found = self.find(name, Some(group));
+        if let Some(number) = found.zone.checked_sub(1) {
+            let Some(zone) = self.zones.get(&self.map, number as usize, ZONE) else { return Route::Missing(None) };
+            if member(zone, group) {
+                return self.visible(number, zone, found.node, group);
+            }
+            if zone[33] == 0 {
+                return Route::Missing(Some(number));
+            }
+        } else if let Some(node) = found.node.checked_sub(1)
+            && self.records(node, group).next().is_some()
+        {
+            return Route::Local { zone: None, node };
+        }
+        if redirect
+            && redirects(qtype)
+            && let Some((number, target)) = self.redirect(found.redirect, group)
+        {
+            return Route::Redirect { number, target };
+        }
+        if stays_local(name, qtype) {
+            return Route::Missing(None);
+        }
+        Route::Decided(self.conclude(found, group, name, qtype))
+    }
+
+    fn visible(&self, number: u32, zone: &[u8], node: u32, group: u8) -> Route {
+        let local = |node| Route::Local { zone: Some(number), node };
+        let node = node.checked_sub(1);
+        if let Some(node) = node.filter(|&node| self.records(node, group).next().is_some()) {
+            return local(node);
+        }
+        if zone[32] == 1 {
+            let port = u16::from_le_bytes([zone[34], zone[35]]);
+            let address = zone[48..].first_chunk().map_or(0, |bytes| u128::from_le_bytes(*bytes));
+            let server = SocketAddr::new(IpAddr::from(Ipv6Addr::from(address)).to_canonical(), port);
+            return Route::Forward { zone: number, server };
+        }
+        let exists =
+            |node: &u32| self.nodes.get(&self.map, *node as usize, NODE).is_some_and(|node| member(node, group));
+        node.filter(exists).map_or(Route::Missing(Some(number)), local)
+    }
+
+    /// The records of a node that a group may see.
+    pub fn records(&self, node: u32, group: u8) -> impl Iterator<Item = LocalRecord<'_>> {
+        let node = self.nodes.get(&self.map, node as usize, NODE);
+        let field = |at| node.and_then(|node| u32_at(node, at)).unwrap_or(0) as usize;
+        let (first, count) = (field(32), field(36));
+        (first..first.saturating_add(count).min(self.records.count)).filter_map(move |index| {
+            let record = self.records.get(&self.map, index, RECORD)?;
+            if let Some(zone) = u32_at(record, 12)?.checked_sub(1)
+                && !member(self.zones.get(&self.map, zone as usize, ZONE)?, group)
+            {
+                return None;
+            }
+            let data = self.data(u32_at(record, 4)?, u16::from_le_bytes([record[2], record[3]]).into())?;
+            Some(LocalRecord { rtype: u16::from_le_bytes([record[0], record[1]]), ttl: u32_at(record, 8)?, data })
+        })
+    }
+
+    fn data(&self, at: u32, length: u32) -> Option<&[u8]> {
+        let data = self.map.get(self.data.at..self.data.at + self.data.count)?;
+        data.get(at as usize..(at as usize).checked_add(length as usize)?)
+    }
+
+    fn redirect(&self, found: u32, group: u8) -> Option<(u32, Target)> {
+        let number = found.checked_sub(1)?;
+        let redirect = self.redirects.get(&self.map, number as usize, REDIRECT)?;
+        debug_assert!(member(redirect, group));
+        let (kind, data) = (u32_at(redirect, 36)?, self.data(u32_at(redirect, 40)?, u32_at(redirect, 44)?)?);
+        let target = if kind == 1 {
+            Target::Name(Name::parse(data, 0).ok()?.0)
+        } else {
+            let (v4, v6): (&[u8; 4], &[u8; 16]) = (data.first_chunk()?, data.get(4..)?.first_chunk()?);
+            Target::Address((kind & 2 != 0).then(|| (*v4).into()), (kind & 4 != 0).then(|| (*v6).into()))
+        };
+        Some((number, target))
+    }
+
+    /// The first redirection for this group in a chain.
+    fn first_redirect(&self, first: Option<u32>, group: u8) -> u32 {
+        let mut next = first.unwrap_or(0);
+        // Weak ones are linked last, so numbers do not always rise. The count ends every loop.
+        for _ in 0..self.redirects.count {
+            let Some(index) = next.checked_sub(1) else { break };
+            let Some(redirect) = self.redirects.get(&self.map, index as usize, REDIRECT) else { break };
+            if member(redirect, group) {
+                return next;
+            }
+            next = u32_at(redirect, 32).unwrap_or(0);
+        }
+        0
+    }
+
     /// Decides about a name for a client group: own allow rule, own block rule, allowing list,
     /// blocking list, default of the group.
     ///
     /// Rules for a name are named as the cause before those with a regular expression. Does not
     /// read files, and allocates only until the regular expressions have seen some names.
     pub fn decide(&self, group: u8, name: &Name, qtype: u16) -> Decision {
-        let mut found = self.find(name, Some(group));
+        self.conclude(self.find(name, Some(group)), group, name, qtype)
+    }
+
+    fn conclude(&self, mut found: Found, group: u8, name: &Name, qtype: u16) -> Decision {
         // Only an own allow rule cannot be overruled any more.
         if self.regexes.count > 0 && found.allow.is_none() {
             self.find_regexes(name, qtype, group, &mut found);
@@ -313,8 +483,16 @@ impl Policy {
             let Some(group) = group else { continue };
             if parents == 0 {
                 self.follow(u32_at(set, 16), group, &mut found);
+                found.node = u32_at(set, 28).unwrap_or(0);
+                found.redirect = self.first_redirect(u32_at(set, 32), group);
             }
             self.follow(u32_at(set, 20), group, &mut found);
+            if found.zone == 0 {
+                found.zone = u32_at(set, 24).unwrap_or(0);
+            }
+            if found.redirect == 0 {
+                found.redirect = self.first_redirect(u32_at(set, 36), group);
+            }
         }
         found
     }
@@ -361,9 +539,14 @@ impl Policy {
     }
 }
 
+/// Whether an entry that starts with a set of groups is for this one.
+fn member(entry: &[u8], group: u8) -> bool {
+    entry[usize::from(group / 8)] >> (group % 8) & 1 == 1
+}
+
 /// Notes a matching rule if it is for this group. The first one of each kind counts.
 fn apply(rule: &[u8], index: u32, group: u8, found: &mut Found) {
-    if rule[usize::from(group / 8)] >> (group % 8) & 1 == 0 {
+    if !member(rule, group) {
         return;
     }
     if rule[36] == 0 {

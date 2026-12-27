@@ -3,12 +3,19 @@
 
 mod compile;
 mod file;
+mod local;
 mod model;
+mod record;
 mod regex;
+mod safesearch;
+mod zone;
 
 pub use compile::{CompileError, Compiler};
-pub use file::{Error, Lists, Policy};
+pub use file::{Error, Lists, LocalRecord, Policy};
 pub use model::{Action, BlockAnswer, Cause, Client, Decision, Group, Rule, Types};
+pub use record::RecordData;
+pub use safesearch::SafeSearch;
+pub use zone::{MAX_ZONES, Route, Target, Zone, stays_local};
 
 /// Most lists in one policy.
 pub const MAX_LISTS: usize = 64;

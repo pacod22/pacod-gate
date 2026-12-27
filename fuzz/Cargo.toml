@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 pacod-gate-lists = { path = "../crates/lists" }
+pacod-gate-policy = { path = "../crates/policy" }
 pacod-gate-wire = { path = "../crates/wire" }
 
 [[bin]]
@@ -23,6 +24,20 @@ bench = false
 [[bin]]
 name = "list"
 path = "fuzz_targets/list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record"
+path = "fuzz_targets/record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
 test = false
 doc = false
 bench = false

@@ -9,12 +9,12 @@ use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use pacod_gate_policy::{Action, BlockAnswer, Cause, Policy};
+use pacod_gate_policy::{Action, Cause, Policy, Route, Target};
 use pacod_gate_resolver::forward::Forwarder;
-use pacod_gate_resolver::upstream::{Ask, Upstream};
+use pacod_gate_resolver::upstream::{Ask, Reply, Upstream};
 use pacod_gate_sys::neighbour::Neighbours;
 use pacod_gate_sys::socket::{self, Batch, Peer, RECEIVE, SEND};
-use pacod_gate_wire::{Header, MAX_MESSAGE, Name, Query, Question, Records, qtype, rcode};
+use pacod_gate_wire::{Builder, Error, HEADER, Header, MAX_CHAIN, MAX_MESSAGE, Name, Query, qtype, rcode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -23,6 +23,7 @@ use tokio::time::timeout;
 
 use crate::answer::{self, Transport};
 use crate::clients::{Clients, Identity};
+use crate::judge::{Finding, Judge};
 use crate::limit::RateLimit;
 use crate::network::Network;
 
@@ -30,6 +31,11 @@ use crate::network::Network;
 const STORED: usize = 4096;
 /// Longest lifetime in an ended answer that is used because no server answers (RFC 8767).
 const STALE: u32 = 30;
+/// Lifetime of redirections in seconds.
+const REDIRECTED: u32 = 60;
+/// Most questions to other servers for one answer: more is needed only if own records, redirections
+/// and zones on other servers lead to each other.
+const ASKED: usize = 4;
 /// Questions to upstream at the same time, for each worker and for each client.
 const WAITING: usize = 2048;
 const WAITING_PER_CLIENT: usize = 256;
@@ -166,6 +172,8 @@ struct Worker {
     known: RefCell<Clients<Neighbours>>,
     /// Room for a stored answer before it is adapted to the client.
     stored: RefCell<Box<[u8; STORED]>>,
+    /// Room for an answer that is put together. Memory that is never used costs nothing.
+    joined: RefCell<Vec<u8>>,
     /// Room for answers that had to wait for upstream.
     late: RefCell<Batch<SEND>>,
     waiting: Counter,
@@ -177,7 +185,7 @@ struct Worker {
 enum Next {
     Reply(usize),
     Ignore,
-    Ask(Box<Query>),
+    Ask(Box<Ask>),
 }
 
 impl Worker {
@@ -195,6 +203,7 @@ impl Worker {
             limit: RefCell::new(RateLimit::new(rate)),
             known: RefCell::new(Clients::new(neighbours)),
             stored: RefCell::new(Box::new([0; STORED])),
+            joined: RefCell::new(vec![0; MAX_MESSAGE]),
             late: RefCell::default(),
             waiting: Counter::new(WAITING, WAITING_PER_CLIENT),
             connections: Counter::new(CONNECTIONS, CONNECTIONS_PER_CLIENT),
@@ -229,8 +238,8 @@ impl Worker {
                     next = self.handle(request, &from, Transport::Udp, out);
                     if let Next::Reply(length) = next { Some(length) } else { None }
                 });
-                if let Next::Ask(query) = next {
-                    self.clone().answer_later(socket.clone(), request, peer, from, query);
+                if let Next::Ask(ask) = next {
+                    self.clone().answer_later(socket.clone(), request, peer, from, ask);
                 }
             }
             replies.send(&*socket);
@@ -239,20 +248,13 @@ impl Worker {
         }
     }
 
-    fn answer_later(
-        self: Rc<Self>,
-        socket: Rc<UdpSocket>,
-        request: &[u8],
-        peer: Peer,
-        from: Identity,
-        query: Box<Query>,
-    ) {
+    fn answer_later(self: Rc<Self>, socket: Rc<UdpSocket>, request: &[u8], peer: Peer, from: Identity, ask: Box<Ask>) {
         let Some(place) = self.waiting.enter(from.number()) else { return };
         let request: Box<[u8]> = request.into();
         spawn_local(async move {
             let _place = place;
             let mut out = [0; SEND];
-            let Some(length) = self.ask(&request, &from, &query, Transport::Udp, &mut out).await else {
+            let Some(length) = self.ask(&request, &from, *ask, Transport::Udp, &mut out).await else {
                 return;
             };
             let mut late = self.late.borrow_mut();
@@ -305,9 +307,9 @@ impl Worker {
             let length = match self.handle(&request, from, Transport::Tcp, &mut out[2..]) {
                 Next::Reply(length) => length,
                 Next::Ignore => return Ok(()),
-                Next::Ask(query) => {
+                Next::Ask(ask) => {
                     let Some(_place) = self.waiting.enter(from.number()) else { return Ok(()) };
-                    match self.ask(&request, from, &query, Transport::Tcp, &mut out[2..]).await {
+                    match self.ask(&request, from, *ask, Transport::Tcp, &mut out[2..]).await {
                         Some(length) => length,
                         None => return Ok(()),
                     }
@@ -338,55 +340,180 @@ impl Worker {
             (1, _) => {}
             _ => return reply(answer::empty(request, &query, rcode::REFUSED, out)),
         }
-        let judge = self.judge(from);
-        if let Some(blocked) = judge.question(&query.question) {
-            return reply(answer::blocked(request, &query, blocked, out));
-        }
-        if query.question.qtype == qtype::ANY {
-            return reply(answer::any(request, &query, out));
-        }
-        let mut stored = self.stored.borrow_mut();
-        match self.forwarder.stored(&ask(&query), &mut stored[..]) {
-            Some(hit) if !hit.stale => {
-                let stored = &mut stored[..hit.length];
-                if let Some(blocked) = judge.answer(&query.question, stored) {
-                    return reply(answer::blocked(request, &query, blocked, out));
-                }
-                reply(answer::finish(request, &query, transport, stored, hit.age, u32::MAX, out))
-            }
-            _ => Next::Ask(Box::new(query)),
-        }
+        self.resolve(request, &query, from, transport, &[], out)
     }
 
-    /// Asks upstream. Without an answer from there, an ended one is better than none.
+    /// Goes from the name in the question to the answer, over own records, redirections and stored
+    /// answers. Starts again from the beginning when `given` has another answer from outside, so that
+    /// everything in the final answer follows from one policy. Must not allocate if nothing is asked.
+    fn resolve(
+        &self,
+        request: &[u8],
+        query: &Query,
+        from: &Identity,
+        transport: Transport,
+        given: &[(Ask, Option<Arc<Reply>>)],
+        out: &mut [u8],
+    ) -> Next {
+        let reply = |length: Option<usize>| length.map_or(Next::Ignore, Next::Reply);
+        let failed = |out: &mut [u8]| reply(answer::empty(request, query, rcode::SERVFAIL, out));
+        let judge = self.judge(from);
+        let qtype = query.question.qtype;
+        let mut name = query.question.name;
+        let (mut stored, mut joined) = (self.stored.borrow_mut(), self.joined.borrow_mut());
+        let question = &request[HEADER..query.question.end];
+        let Ok(mut builder) = Builder::new(&mut joined[..], query.header.id, 0x8000, question) else {
+            return failed(out);
+        };
+        let mut code = rcode::NOERROR;
+        let mut redirected = false;
+        for step in 0.. {
+            // A circle, or a chain that no client would follow.
+            if step == MAX_CHAIN {
+                return failed(out);
+            }
+            let route = judge.route(&name, qtype, !redirected);
+            let source = match &route {
+                Route::Missing(_) => {
+                    code = rcode::NXDOMAIN;
+                    break;
+                }
+                Route::Decided(decision) if decision.action == Action::Block => {
+                    // A strict group allows a name, not the one it leads to.
+                    if step == 0 || decision.cause != Cause::Default {
+                        return reply(answer::blocked(request, query, decision.answer, out));
+                    }
+                    Some(0)
+                }
+                Route::Decided(_) => Some(0),
+                Route::Forward { server, .. } => self.forwarder.source(*server),
+                Route::Local { .. } | Route::Redirect { .. } => None,
+            };
+            if qtype == qtype::ANY {
+                return reply(answer::any(request, query, out));
+            }
+            match route {
+                Route::Local { node, .. } => {
+                    match self.add_records(&mut builder, &judge, node, &name, qtype) {
+                        Ok(None) => break,
+                        Ok(Some(target)) => name = target,
+                        Err(_) => return failed(out),
+                    }
+                    continue;
+                }
+                Route::Redirect { target, .. } => {
+                    match add_target(&mut builder, &target, &name, qtype) {
+                        Ok(None) => break,
+                        Ok(Some(target)) => name = target,
+                        Err(_) => return failed(out),
+                    }
+                    // Often the target is a name below the redirected one.
+                    redirected = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(source) = source else { return failed(out) };
+            let ask = Ask {
+                name,
+                qtype,
+                dnssec_ok: query.edns.as_ref().is_some_and(|edns| edns.dnssec_ok),
+                checking_disabled: query.header.checking_disabled(),
+                source,
+            };
+            let earlier = given.iter().find(|(asked, _)| *asked == ask).map(|(_, reply)| reply.as_deref());
+            let hit = self.forwarder.stored(&ask, &mut stored[..]);
+            let mut fresh: Box<[u8]>;
+            let (message, age, longest) = match (earlier, hit) {
+                (Some(Some(reply)), _) if matches!(reply.info.rcode, 0 | 3) => {
+                    fresh = reply.message.clone();
+                    (&mut fresh[..], 0, u32::MAX)
+                }
+                // Without an answer from there, an ended one is better than none.
+                (Some(_), Some(hit)) => (&mut stored[..hit.length], 0, STALE),
+                (Some(failure), None) => {
+                    let code = failure.map_or(rcode::SERVFAIL, |reply| reply.info.rcode);
+                    return reply(answer::empty(request, query, code, out));
+                }
+                (None, Some(hit)) if !hit.stale => (&mut stored[..hit.length], hit.age, u32::MAX),
+                (None, _) => return Next::Ask(Box::new(ask)),
+            };
+            match judge.examine(&route, qtype, message) {
+                Finding::Fine if step == 0 => {
+                    return reply(answer::finish(request, query, transport, message, age, longest, out));
+                }
+                Finding::Fine => {
+                    if builder.join(message, age, longest, None).is_err() {
+                        return failed(out);
+                    }
+                    code = Header::parse(message).map_or(rcode::SERVFAIL, |header| header.rcode());
+                    break;
+                }
+                Finding::Blocked(blocked) => return reply(answer::blocked(request, query, blocked, out)),
+                Finding::Missing(target) => {
+                    if builder.join(message, age, longest, Some(&target)).is_err() {
+                        return failed(out);
+                    }
+                    code = rcode::NXDOMAIN;
+                    break;
+                }
+                Finding::Continue(target) => {
+                    if builder.join(message, age, longest, Some(&target)).is_err() {
+                        return failed(out);
+                    }
+                    name = target;
+                }
+            }
+        }
+        let length = builder.finish();
+        joined[3] = code;
+        reply(answer::finish(request, query, transport, &mut joined[..length], 0, u32::MAX, out))
+    }
+
+    /// Adds own records of the type that was asked for, or the CNAME record in their place. Returns
+    /// the name to continue with.
+    fn add_records(
+        &self,
+        builder: &mut Builder,
+        judge: &Judge,
+        node: u32,
+        owner: &Name,
+        qtype: u16,
+    ) -> Result<Option<Name>, Error> {
+        let Some(policy) = &judge.policy else { return Ok(None) };
+        for record in policy.records(node, judge.group) {
+            if record.rtype == qtype || record.rtype == qtype::CNAME {
+                builder.record(1, owner, record.rtype, 1, record.ttl, |builder| builder.bytes(record.data))?;
+            }
+            if record.rtype == qtype::CNAME && qtype != qtype::CNAME {
+                return Ok(Some(Name::parse(record.data, 0)?.0));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Asks other servers until the answer is complete.
     async fn ask(
         &self,
         request: &[u8],
         from: &Identity,
-        query: &Query,
+        first: Ask,
         transport: Transport,
         out: &mut [u8],
     ) -> Option<usize> {
-        let ask = ask(query);
-        let reply = self.forwarder.ask(ask).await;
-        if let Some(reply) = reply.as_ref().filter(|reply| matches!(reply.info.rcode, 0 | 3)) {
-            let mut stored = reply.message.clone();
-            // With the policy of this moment, which may be newer than the question.
-            if let Some(blocked) = self.judge(from).answer(&query.question, &stored) {
-                return answer::blocked(request, query, blocked, out);
+        let query = Query::parse(request).ok()?;
+        let mut given = Vec::new();
+        let mut ask = first;
+        while given.len() < ASKED {
+            let reply = self.forwarder.ask(ask).await;
+            given.push((ask, reply));
+            match self.resolve(request, &query, from, transport, &given, out) {
+                Next::Reply(length) => return Some(length),
+                Next::Ignore => return None,
+                Next::Ask(next) => ask = *next,
             }
-            return answer::finish(request, query, transport, &mut stored, 0, u32::MAX, out);
         }
-        let mut stored = self.stored.borrow_mut();
-        if let Some(hit) = self.forwarder.stored(&ask, &mut stored[..]) {
-            let stored = &mut stored[..hit.length];
-            if let Some(blocked) = self.judge(from).answer(&query.question, stored) {
-                return answer::blocked(request, query, blocked, out);
-            }
-            return answer::finish(request, query, transport, stored, 0, STALE, out);
-        }
-        let code = reply.map_or(rcode::SERVFAIL, |reply| reply.info.rcode);
-        answer::empty(request, query, code, out)
+        answer::empty(request, &query, rcode::SERVFAIL, out)
     }
 
     /// Milliseconds since the start, never 0.
@@ -410,45 +537,23 @@ impl Worker {
     }
 }
 
-/// The policy for one client.
-struct Judge {
-    policy: Option<Arc<Policy>>,
-    group: u8,
-}
-
-impl Judge {
-    /// The answer if this name is blocked.
-    fn question(&self, question: &Question) -> Option<BlockAnswer> {
-        let decision = self.policy.as_ref()?.decide(self.group, &question.name, question.qtype);
-        (decision.action == Action::Block).then_some(decision.answer)
-    }
-
-    /// The answer if a CNAME leads to a blocked name. Whoever allows a name by an own rule or an
-    /// allowing list means the page behind it, so its targets are not examined.
-    fn answer(&self, asked: &Question, message: &[u8]) -> Option<BlockAnswer> {
-        let policy = self.policy.as_ref()?;
-        if policy.decide(self.group, &asked.name, asked.qtype).cause != Cause::Default {
-            return None;
+/// Adds what a redirection answers. Returns the name to continue with.
+fn add_target(builder: &mut Builder, target: &Target, owner: &Name, qtype: u16) -> Result<Option<Name>, Error> {
+    match (target, qtype) {
+        (Target::Address(Some(v4), _), qtype::A) => {
+            builder.record(1, owner, qtype, 1, REDIRECTED, |builder| builder.bytes(&v4.octets()))?;
         }
-        let (header, question) = (Header::parse(message).ok()?, Question::parse(message).ok()?);
-        Records::new(message, question.end, header.counts[1].into())
-            .flatten()
-            .filter(|record| record.rtype == qtype::CNAME)
-            .filter_map(|record| Name::parse(message, record.data.start).ok())
-            .map(|(target, _)| policy.decide(self.group, &target, asked.qtype))
-            // A strict group allows a name, not the servers it points to: only rules and lists count.
-            .find(|decision| decision.action == Action::Block && decision.cause != Cause::Default)
-            .map(|decision| decision.answer)
+        (Target::Address(_, Some(v6)), qtype::AAAA) => {
+            builder.record(1, owner, qtype, 1, REDIRECTED, |builder| builder.bytes(&v6.octets()))?;
+        }
+        // No data, so that a client neither finds the original address in an HTTPS record nor fails.
+        (Target::Address(..), _) => {}
+        (Target::Name(target), _) => {
+            builder.record(1, owner, qtype::CNAME, 1, REDIRECTED, |builder| builder.name(target))?;
+            return Ok((qtype != qtype::CNAME).then_some(*target));
+        }
     }
-}
-
-fn ask(query: &Query) -> Ask {
-    Ask {
-        name: query.question.name,
-        qtype: query.question.qtype,
-        dnssec_ok: query.edns.as_ref().is_some_and(|edns| edns.dnssec_ok),
-        checking_disabled: query.header.checking_disabled(),
-    }
+    Ok(None)
 }
 
 /// Limits how many things run at the same time, in total and for each client.
@@ -500,7 +605,6 @@ impl Drop for Place {
 #[cfg(test)]
 mod tests {
     use pacod_gate_sys::counting::allocations;
-    use pacod_gate_wire::{Builder, Name};
 
     use super::*;
 
@@ -516,12 +620,17 @@ mod tests {
 
     /// A policy that blocks bad.example.
     fn policy() -> Arc<Policy> {
-        use pacod_gate_policy::{Compiler, Group, Rule, Types};
+        use pacod_gate_policy::{BlockAnswer, Compiler, Group, Rule, Types};
         let path = std::env::temp_dir().join(format!("pacod-gate-worker-{}", std::process::id()));
         let group = Group { allow: 0, block: 1, default: Action::Allow, answer: BlockAnswer::Null };
         let mut compiler = Compiler::new(group);
         compiler.add(0, &Name::from_text("bad.example").expect("valid"), true);
-        let rule = Rule { groups: [1, 0, 0, 0], action: Action::Block, answer: None };
+        let everybody = [1, 0, 0, 0];
+        let cached = Target::Name(Name::from_text("www.example.com").expect("valid"));
+        compiler.add_redirect(&Name::from_text("old.example").expect("valid"), true, everybody, cached);
+        let record = pacod_gate_policy::RecordData::parse("CNAME", "www.example.com").expect("valid");
+        compiler.add_record(&Name::from_text("alias.example").expect("valid"), record, 60);
+        let rule = Rule { groups: everybody, action: Action::Block, answer: None };
         compiler.add_regex(r"^ads?[0-9]*\.", Types::all(), false, rule);
         compiler.write(&path).expect("written");
         let policy = Policy::open(&path).expect("sound");
@@ -554,13 +663,13 @@ mod tests {
             Neighbours::open().expect("a connection"),
         );
         let request = query("www.example.com");
-        let blocked = [query("www.bad.example"), query("ad7.example")];
+        let blocked = ["www.bad.example", "ad7.example", "a.old.example", "alias.example", "x.home.arpa"].map(query);
         let mut out = [0; SEND];
         let from = &worker.identify([127, 0, 0, 1].into(), 1);
         let Next::Ask(first) = worker.handle(&request, from, Transport::Udp, &mut out) else { panic!("not stored") };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
         let expected =
-            runtime.block_on(worker.ask(&request, from, &first, Transport::Udp, &mut out)).expect("an answer");
+            runtime.block_on(worker.ask(&request, from, *first, Transport::Udp, &mut out)).expect("an answer");
         // The states of the regular expressions are computed when a name first needs them.
         for blocked in &blocked {
             worker.handle(blocked, from, Transport::Udp, &mut out);

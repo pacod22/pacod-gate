@@ -1,7 +1,8 @@
 //! Cache, merging of identical queries and upstream servers together.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use tokio::sync::watch;
@@ -20,6 +21,9 @@ type Waiting = watch::Receiver<Option<Arc<Reply>>>;
 pub struct Forwarder {
     cache: Cache,
     upstream: Upstream,
+    /// Servers for single domains. Entries are only added, so that a number, which is also part of
+    /// every key in the cache, never gets another meaning.
+    others: RwLock<Vec<(SocketAddr, Arc<Upstream>)>>,
     running: Mutex<HashMap<Ask, Waiting>>,
     start: Instant,
 }
@@ -30,9 +34,26 @@ impl Forwarder {
         Forwarder {
             cache: Cache::new(cache, STALE),
             upstream,
+            others: RwLock::default(),
             running: Mutex::new(HashMap::new()),
             start: Instant::now(),
         }
+    }
+
+    /// The number of a server for single domains. Allocates only for a new one.
+    pub fn source(&self, server: SocketAddr) -> Option<u16> {
+        let number = |others: &[(SocketAddr, _)]| {
+            let index = others.iter().position(|(address, _)| *address == server)?;
+            u16::try_from(index + 1).ok()
+        };
+        if let Some(number) = number(&self.others.read().unwrap_or_else(PoisonError::into_inner)) {
+            return Some(number);
+        }
+        let mut others = self.others.write().unwrap_or_else(PoisonError::into_inner);
+        if number(&others).is_none() && others.len() < usize::from(u16::MAX) {
+            others.push((server, Arc::new(Upstream::new([server]))));
+        }
+        number(&others)
     }
 
     /// Copies a stored answer into `out`. Does not wait and does not allocate.
@@ -64,7 +85,14 @@ impl Forwarder {
         };
         // Also when this future is dropped halfway.
         let _entry = Entry { running: &self.running, ask };
-        let reply = Arc::new(self.upstream.ask(&ask).await?);
+        let reply = match usize::from(ask.source).checked_sub(1) {
+            None => self.upstream.ask(&ask).await?,
+            Some(index) => {
+                let other = self.others.read().unwrap_or_else(PoisonError::into_inner).get(index)?.1.clone();
+                other.ask(&ask).await?
+            }
+        };
+        let reply = Arc::new(reply);
         if let Some(ttl) = reply.info.ttl {
             self.cache.put(&key(&ask), self.now(), ttl.min(LONGEST), &reply.message);
         }
@@ -95,6 +123,6 @@ fn key(ask: &Ask) -> Key<'_> {
         qclass: 1,
         dnssec_ok: ask.dnssec_ok,
         checking_disabled: ask.checking_disabled,
-        source: 0,
+        source: ask.source,
     }
 }
