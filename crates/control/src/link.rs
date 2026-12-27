@@ -98,6 +98,12 @@ pub struct State {
     pub restart: Vec<String>,
     /// Protections that the system lacks.
     pub unprotected: Vec<String>,
+    /// Whether the signatures of answers are checked.
+    pub dnssec: bool,
+    /// Answers that were not used because their signatures were wrong or missing.
+    pub bogus: u64,
+    /// No signature could be verified since the start of the DNS process.
+    pub unproven: bool,
     /// The upstream servers in order of preference.
     pub upstream: Vec<UpstreamState>,
 }

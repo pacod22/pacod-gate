@@ -21,3 +21,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 pacod-gate-sys = { workspace = true, features = ["counting-allocator"] }
+ring.workspace = true

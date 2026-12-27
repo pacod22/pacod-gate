@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route, Target};
 use pacod_gate_qlog::{self as qlog, Log, Status};
+use pacod_gate_resolver::checked::{Checked, Checking, Checks};
 use pacod_gate_resolver::endpoint::Endpoint;
 use pacod_gate_resolver::forward::Forwarder;
 use pacod_gate_resolver::tls::Roots;
@@ -57,6 +58,8 @@ pub struct Settings {
     pub upstream: Vec<Endpoint>,
     /// The certificate authorities that the system trusts.
     pub roots: Option<Roots>,
+    /// How the answers of the upstream servers are checked.
+    pub checks: Checks,
     /// Who may ask. Queries from elsewhere get no answer.
     pub clients: Vec<Network>,
     /// Memory for stored answers, in bytes.
@@ -82,6 +85,7 @@ impl Default for Settings {
             listen: Vec::new(),
             upstream: Vec::new(),
             roots: None,
+            checks: Checks::default(),
             clients: Network::private(),
             cache: 4 << 20,
             rate: 1000,
@@ -170,7 +174,7 @@ impl Handle {
     /// to listen on, memory and threads stay as they are, and the log too. After an error, a text for
     /// administrators, nothing has changed.
     pub fn activate(&self, settings: &Settings) -> Result<(), String> {
-        self.forwarder.replace(&settings.upstream, settings.roots.as_ref())?;
+        self.forwarder.replace(&settings.upstream, settings.roots.as_ref(), &settings.checks)?;
         self.active.send_replace(Active::new(settings));
         Ok(())
     }
@@ -178,6 +182,16 @@ impl Handle {
     /// How the upstream servers are doing.
     pub fn health(&self) -> Vec<Health> {
         self.forwarder.health()
+    }
+
+    /// How the checks of their answers are going.
+    pub fn checking(&self) -> Checking {
+        self.forwarder.checking()
+    }
+
+    /// Why the last answer for this name was not used, if its signatures were wrong.
+    pub fn problem(&self, name: &Name) -> Option<String> {
+        self.forwarder.problem(name)
     }
 
     /// Stops blocking for these groups until the given moments, and for no others.
@@ -248,6 +262,7 @@ impl Server {
     /// Opens all sockets and starts the threads.
     pub fn start(settings: &Settings) -> io::Result<Server> {
         let upstream = Upstream::new(&settings.upstream, settings.roots.as_ref()).map_err(io::Error::other)?;
+        let upstream = Checked::new(upstream, &settings.checks).map_err(io::Error::other)?;
         let forwarder = Arc::new(Forwarder::new(settings.cache, upstream));
         let (stop, stopped) = watch::channel(());
         let (active, _) = watch::channel(Active::new(settings));
@@ -255,7 +270,7 @@ impl Server {
         let mut server = Server { addresses: Vec::new(), stop: Some(stop), handle, threads: Vec::new() };
         // With port 0, the first worker finds a free port and the others use the same.
         for &address in &settings.listen {
-            server.addresses.push(socket::bind(address)?.local_addr()?);
+            server.addresses.push(free(address)?);
         }
         for number in 0..settings.workers.max(1) {
             let sockets =
@@ -293,6 +308,19 @@ impl Drop for Server {
         self.stop = None;
         for thread in self.threads.drain(..) {
             let _ = thread.join();
+        }
+    }
+}
+
+/// The address with its port, or with one that is free for UDP and TCP if its port is 0.
+fn free(address: SocketAddr) -> io::Result<SocketAddr> {
+    let mut tries = if address.port() == 0 { 20 } else { 1 };
+    loop {
+        let found = socket::bind(address)?.local_addr()?;
+        tries -= 1;
+        match socket::listen(found) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && tries > 0 => {}
+            result => return result.map(|_| found),
         }
     }
 }
@@ -690,6 +718,10 @@ impl Worker {
             };
             if given.is_empty() && note.status == Status::Forwarded {
                 note.status = Status::Cached;
+            }
+            // The place of an answer with wrong signatures.
+            if message[3] & 15 == rcode::SERVFAIL {
+                note.status = Status::Failed;
             }
             match judge.examine(&route, qtype, message) {
                 Finding::Fine if step == 0 => {

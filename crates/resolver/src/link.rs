@@ -39,6 +39,8 @@ pub(crate) enum Failure {
     Encryption(String),
     /// The connection ended before the answer.
     Lost,
+    /// No answer in time.
+    Silent,
     /// An answer that is of no use.
     Useless(String),
 }
@@ -49,6 +51,7 @@ impl fmt::Display for Failure {
             Failure::Unreachable(error) => write!(f, "no connection: {error}"),
             Failure::Encryption(error) => write!(f, "no safe connection: {error}"),
             Failure::Lost => f.write_str("the connection is lost again and again"),
+            Failure::Silent => f.write_str("no answer in time"),
             Failure::Useless(error) => f.write_str(error),
         }
     }
@@ -103,8 +106,9 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    /// `None` for a server without encryption. An error is a text for administrators.
-    pub(crate) fn new(endpoint: &Endpoint, system: Option<&Roots>) -> Result<Option<Link>, String> {
+    /// `None` for a server without encryption. With `undated`, certificates are checked by
+    /// [`tls::undated`]. An error is a text for administrators.
+    pub(crate) fn new(endpoint: &Endpoint, system: Option<&Roots>, undated: bool) -> Result<Option<Link>, String> {
         let (identity, way) = match &endpoint.transport {
             Transport::Plain => return Ok(None),
             Transport::Tls(identity) => (identity, Way::Tls),
@@ -126,7 +130,7 @@ impl Link {
             address: endpoint.address,
             name: identity.name.clone(),
             way,
-            tls: tls::client(roots, protocols)?,
+            tls: if undated { tls::undated(roots, protocols)? } else { tls::client(roots, protocols)? },
             slot: Mutex::new(None),
         }))
     }

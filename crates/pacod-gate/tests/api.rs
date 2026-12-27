@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "../../resolver/tests/signed/mod.rs"]
+mod signed;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::UdpSocket;
@@ -116,7 +118,8 @@ fn ask(address: &str, name: &str) -> [u8; 4] {
 const CONTROL: &[&str] = &["control", "--allow-missing-protection"];
 const BLOCKED: [u8; 4] = [0; 4];
 const OPEN: [u8; 4] = [127, 0, 0, 1];
-const SERVER: &str = "[server]\nlisten = [\"127.0.0.1:0\"]\n";
+/// The DNS servers of these tests have no signatures.
+const SERVER: &str = "[server]\nlisten = [\"127.0.0.1:0\"]\ndnssec = false\n";
 
 fn http(world: &World, request: &str) -> String {
     let mut stream = UnixStream::connect(world.store().api_socket()).expect("connected");
@@ -387,6 +390,35 @@ fn encrypted_servers_can_be_used_from_one_moment_to_the_next() {
     receive(&socket, &mut reply).expect("an answer");
     assert_eq!(reply[3] & 15, 2, "SERVFAIL, and nothing without encryption");
     assert_eq!(asked(&world), [plain, 4]);
+}
+
+/// Work package 4.3 with the real processes.
+#[test]
+fn wrong_signatures_are_refused_and_explained() {
+    let signed = signed::World::new(0);
+    let mut world = World::new();
+    world.upstream = format!("[[upstream]]\nurl = \"udp://{}\"\n", signed.address);
+    let config = |anchor: &str| {
+        format!("[server]\nlisten = [\"127.0.0.1:0\"]\ntrust_anchors = [\"{anchor}\"]\ntime_servers = []\n")
+    };
+    // An anchor that fits to nothing, as with a wrong clock.
+    let wrong = signed::World::new(0).anchor;
+    assert!(world.apply(&[], &config(&wrong)).status.success());
+    let control = Role::start(&world, CONTROL);
+    control.wait_for("started");
+    let (_server, _) = dns(&world);
+    let explain = |name: &str| text(&world.run(&["explain", name, "--client", "127.0.0.1"]));
+    assert!(explain("www.good").contains("answer: SERVFAIL"));
+    assert!(text(&world.run(&["status"])).contains("attention: DNSSEC: no signature could be verified yet"));
+
+    assert!(world.apply(&[], &config(&signed.anchor)).status.success());
+    let good = explain("www.good");
+    assert!(good.contains("answer: A 192.0.2.7") && !good.contains("DNSSEC"), "{good}");
+    let damaged = explain("www.damaged");
+    assert!(damaged.contains("result for type A: failed; answer: SERVFAIL"), "{damaged}");
+    assert!(damaged.contains("the signatures of the answer are wrong or missing (DNSSEC): "), "{damaged}");
+    assert!(!text(&world.run(&["status"])).contains("DNSSEC"), "the clock is right");
+    assert!(get(&world, "/metrics").contains("\npacod_gate_dnssec_bogus_total 1\n"));
 }
 
 /// Without a protection, `control` needs consent; with it, every thread of both processes has it.

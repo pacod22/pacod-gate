@@ -99,6 +99,8 @@ pub struct Explained {
     pub code: Option<u8>,
     /// The records of the answer.
     pub answer: Vec<String>,
+    /// What is wrong with the signatures of the answer (DNSSEC).
+    pub problem: Option<String>,
 }
 
 /// One name on the way to an answer.

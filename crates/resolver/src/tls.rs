@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rustls::client::Resumption;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 
 /// Where systems keep the certificate authorities they trust.
 pub const ROOTS: [&str; 4] = [
@@ -16,6 +17,8 @@ pub const ROOTS: [&str; 4] = [
     "/etc/ssl/ca-bundle.pem",
     "/etc/ssl/cert.pem",
 ];
+/// A moment that has certainly passed: 27 December 2026. Moved forward with each release.
+const RELEASED: u64 = 1_798_329_600;
 /// Servers that are remembered for a shorter start of the next connection.
 const SESSIONS: usize = 8;
 
@@ -56,4 +59,66 @@ pub fn client(roots: Roots, protocols: &[&[u8]]) -> Result<Arc<ClientConfig>, St
     config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     config.resumption = Resumption::in_memory_sessions(SESSIONS);
     Ok(Arc::new(config))
+}
+
+/// Like [`client`], for devices that do not know the right time yet. Everything is checked as usual,
+/// but against the first moment since the release of this program at which all certificates are valid.
+/// So a certificate that ended before the release is still refused.
+pub(crate) fn undated(roots: Roots, protocols: &[&[u8]]) -> Result<Arc<ClientConfig>, String> {
+    let verifier = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider()).build();
+    let verifier = Undated(verifier.map_err(|error| error.to_string())?);
+    let mut config = ClientConfig::clone(&*client(roots, protocols)?);
+    config.dangerous().set_certificate_verifier(Arc::new(verifier));
+    // Sessions remember when they began.
+    config.resumption = Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct Undated(Arc<WebPkiServerVerifier>);
+
+impl ServerCertVerifier for Undated {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let mut time = UnixTime::since_unix_epoch(std::time::Duration::from_secs(RELEASED));
+        loop {
+            match self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, time) {
+                // Moves forward each time, at most once for each certificate.
+                Err(Error::InvalidCertificate(CertificateError::NotValidYetContext { not_before, .. }))
+                    if not_before > time =>
+                {
+                    time = not_before;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
 }

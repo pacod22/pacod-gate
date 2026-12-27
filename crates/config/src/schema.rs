@@ -49,6 +49,12 @@ pub struct Server {
     pub rate: u32,
     /// Threads; 0 chooses by the number of processor cores.
     pub workers: u32,
+    /// Whether the signatures of answers are checked.
+    pub dnssec: bool,
+    /// Other trust anchors than the keys of the root zone, as DS or DNSKEY records.
+    pub trust_anchors: Vec<String>,
+    /// Names, with everything below, that a device with a wrong clock may look up.
+    pub time_servers: Vec<String>,
 }
 
 impl Default for Server {
@@ -61,6 +67,9 @@ impl Default for Server {
             cache_mb: 4,
             rate: 1000,
             workers: 0,
+            dnssec: true,
+            trust_anchors: Vec::new(),
+            time_servers: vec!["pool.ntp.org".into(), "ntp.ubuntu.com".into()],
         }
     }
 }

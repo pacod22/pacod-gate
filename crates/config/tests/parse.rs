@@ -97,6 +97,8 @@ fn mistakes_are_found_and_named() {
         ("[server]\nlisten = []".into(), "server.listen"),
         ("[server]\nclients = [\"192.168.1.1/24\"]".into(), "server.clients: the address has bits after"),
         ("[server]\ncache_mb = 0".into(), "server.cache_mb"),
+        ("[server]\ntrust_anchors = [\"x\"]".into(), "server.trust_anchors"),
+        ("[server]\ntime_servers = [\"*.a\"]".into(), "server.time_servers"),
         ("[[upstream]]\nurl = \"tls://dns.quad9.net\"".into(), "upstream 1: it is not the IP address"),
         ("[[upstream]]\nurl = \"tls://9.9.9.9\"\nca = \"x\"".into(), "upstream 1: ca contains no"),
         ("[[upstream]]\nurl = \"udp://9.9.9.9\"\n[[upstream]]\nurl = \"tls://9.9.9.9\"".into(), "without encryption"),

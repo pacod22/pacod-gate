@@ -319,7 +319,11 @@ fn show_explained(explained: &Explained) -> String {
         Some(0) => explained.answer.join(", "),
         Some(code) => code_name(code),
     };
-    text + &format!("result for type {}: {}; answer: {answer}\n", explained.qtype, explained.status)
+    text += &format!("result for type {}: {}; answer: {answer}\n", explained.qtype, explained.status);
+    if let Some(problem) = &explained.problem {
+        text += &format!("the signatures of the answer are wrong or missing (DNSSEC): {}\n", printable(problem));
+    }
+    text
 }
 
 fn code_name(code: u8) -> String {

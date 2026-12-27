@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pacod_gate_resolver::checked::{Checked, Checks};
 use pacod_gate_resolver::endpoint::Endpoint;
 use pacod_gate_resolver::forward::Forwarder;
 use pacod_gate_resolver::upstream::{Ask, Reply, Upstream};
@@ -60,12 +61,18 @@ impl Authority {
         Authority { issuer: rcgen::Issuer::new(parameters, key), pem }
     }
 
+    /// `expired`: the certificate was valid in 2020.
     fn server(&self, names: &[&str], expired: bool, protocols: &[&[u8]]) -> rustls::ServerConfig {
+        self.server_of(names, if expired { Some(2020) } else { None }, protocols)
+    }
+
+    /// With a certificate that is valid only in this year.
+    fn server_of(&self, names: &[&str], year: Option<i32>, protocols: &[&[u8]]) -> rustls::ServerConfig {
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let mut leaf = rcgen::CertificateParams::new(names).expect("names");
-        if expired {
-            leaf.not_before = rcgen::date_time_ymd(2020, 1, 1);
-            leaf.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        if let Some(year) = year {
+            leaf.not_before = rcgen::date_time_ymd(year, 1, 1);
+            leaf.not_after = rcgen::date_time_ymd(year + 1, 1, 1);
         }
         let key = rcgen::KeyPair::generate().expect("a key");
         let leaf = leaf.signed_by(&key, &self.issuer).expect("signed");
@@ -97,6 +104,10 @@ struct Seen {
     script: Mutex<VecDeque<Act>>,
 }
 
+/// All QUIC servers of this program. They send late packets to clients that are gone, and the system
+/// may have given the port of such a client to another server here.
+static QUIC_SERVERS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+
 struct Fake {
     kind: Kind,
     address: SocketAddr,
@@ -120,6 +131,7 @@ impl Fake {
         let address = listener.local_addr().expect("an address");
         let seen: Arc<Seen> = Arc::default();
         if kind == Kind::Quic {
+            QUIC_SERVERS.lock().expect("no panic").push(address);
             let (tcp, shared) = (seen.clone(), seen.clone());
             thread::spawn(move || {
                 while listener.accept().is_ok() {
@@ -131,8 +143,10 @@ impl Fake {
         }
         let plain = seen.clone();
         thread::spawn(move || {
-            while udp.recv(&mut [0; 1500]).is_ok() {
-                plain.plain.fetch_add(1, Ordering::SeqCst);
+            while let Ok((_, sender)) = udp.recv_from(&mut [0; 1500]) {
+                if !QUIC_SERVERS.lock().expect("no panic").contains(&sender) {
+                    plain.plain.fetch_add(1, Ordering::SeqCst);
+                }
             }
         });
         let shared = seen.clone();
@@ -632,6 +646,35 @@ fn plain_servers_are_never_mixed_with_encrypted_ones() {
     let mixed = [server.endpoint(Some(NAME), &authority), server.address.into()];
     assert!(Upstream::new(&mixed, None).is_err_and(|error| error.contains("without encryption")));
     let forwarder = Forwarder::new(1 << 16, upstream(&mixed[..1]));
-    assert!(forwarder.replace(&mixed, None).is_err());
+    assert!(forwarder.replace(&mixed, None, &Default::default()).is_err());
     assert!(right(runtime().block_on(forwarder.ask(ask("one.example"))).map(|reply| Reply::clone(&reply))));
+}
+
+/// Work package 4.3: with a wrong clock, no certificate seems to be valid. Only time servers are looked
+/// up anyway, and only at a server whose certificate is right except for the date.
+#[test]
+fn a_wrong_clock_only_lets_time_servers_through() {
+    let (authority, other) = (Authority::new(), Authority::new());
+    let checks = Checks { time_servers: vec![Name::from_text("time.example").expect("valid")], ..Checks::default() };
+    for kind in KINDS {
+        for (what, server, works) in [
+            ("a later date", authority.server_of(&[NAME], Some(2035), protocols(kind)), true),
+            ("ended before the release", authority.server(&[NAME], true, protocols(kind)), false),
+            ("name", authority.server_of(&["other.example"], Some(2035), protocols(kind)), false),
+            ("issuer", other.server_of(&[NAME], Some(2035), protocols(kind)), false),
+        ] {
+            let server = Fake::with(kind, server);
+            let checked =
+                Checked::new(upstream(&[server.endpoint(Some(NAME), &authority)]), &checks).expect("possible");
+            runtime().block_on(async {
+                assert!(checked.ask(&ask("www.example")).await.is_none(), "{kind:?} {what}");
+                for name in ["time.example", "0.time.example"] {
+                    assert_eq!(right(checked.ask(&ask(name)).await), works, "{kind:?} {what}");
+                }
+                assert!(checked.ask(&ask("www.example")).await.is_none(), "{kind:?} {what}");
+            });
+            assert!(!checked.checking().proven);
+            server.assert_nothing_readable();
+        }
+    }
 }

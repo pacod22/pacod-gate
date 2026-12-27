@@ -46,7 +46,7 @@ fn message(asked: &str, qtype: u16, flags: u16, records: &[Entry]) -> Vec<u8> {
 fn run(asked: &str, qtype: u16, answer: &[u8]) -> Result<(Rebuilt, Vec<u8>), Error> {
     let wanted = Question::parse(&[&[0; HEADER][..], &question(asked, qtype)].concat()).expect("a question");
     let mut out = vec![0; 65_535];
-    let rebuilt = rebuild(answer, &wanted, &mut out)?;
+    let rebuilt = rebuild(answer, &wanted, true, &mut out)?;
     out.truncate(rebuilt.length);
     Ok((rebuilt, out))
 }

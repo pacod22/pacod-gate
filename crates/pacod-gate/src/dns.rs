@@ -51,6 +51,7 @@ fn prepare(store: &Store, version: u64, roots: Option<Roots>) -> Result<Prepared
         listen: config.server.listen.clone(),
         upstream: found.upstream,
         roots,
+        checks: found.checks,
         cache: config.server.cache_mb as usize * (1 << 20),
         rate: config.server.rate,
         version,
@@ -292,6 +293,7 @@ impl Role {
 
     fn state(&self) -> State {
         let counters = self.log.counters();
+        let checking = self.handle.checking();
         let now = Instant::now();
         let left = |until: &Instant| until.saturating_duration_since(now).as_secs();
         let paused = self.paused.borrow();
@@ -306,6 +308,9 @@ impl Role {
             paused: paused.map(|(name, until)| (name.clone(), left(until))).collect(),
             restart: self.restart(),
             unprotected: self.unprotected.clone(),
+            dnssec: checking.dnssec,
+            bogus: checking.bogus,
+            unproven: !checking.proven,
             upstream: self.handle.health().into_iter().map(upstream).collect(),
         }
     }
@@ -344,6 +349,7 @@ impl Role {
             status: found.status.word().into(),
             reason: Reason::new(found.cause, Some(&config)),
             code: header.map(|header| header.rcode()),
+            problem: self.handle.problem(&name).filter(|_| found.status == Status::Failed),
             answer: records(&found.answer),
         })
     }

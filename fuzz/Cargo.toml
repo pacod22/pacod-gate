@@ -15,6 +15,8 @@ pacod-gate-control = { path = "../crates/control" }
 pacod-gate-lists = { path = "../crates/lists" }
 pacod-gate-policy = { path = "../crates/policy" }
 pacod-gate-qlog = { path = "../crates/qlog" }
+pacod-gate-resolver = { path = "../crates/resolver" }
+tokio = { version = "1.55", default-features = false, features = ["net", "rt", "time"] }
 pacod-gate-wire = { path = "../crates/wire" }
 
 [[bin]]
@@ -62,6 +64,13 @@ bench = false
 [[bin]]
 name = "api"
 path = "fuzz_targets/api.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dnssec"
+path = "fuzz_targets/dnssec.rs"
 test = false
 doc = false
 bench = false

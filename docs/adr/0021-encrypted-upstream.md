@@ -17,7 +17,7 @@
 ## Consequences
 
 - A server that does not answer at all costs up to 2.5 seconds for the first queries.
-- A wrong clock makes every certificate invalid. The exception for time servers follows in work package 4.3. Until then, such a device needs the right time before `dns` can answer.
+- A wrong clock makes every certificate invalid. ADR 0022 describes the exception for time servers.
 - Post-quantum key exchange is open (ADR 0017).
 
 ## Dependencies and size

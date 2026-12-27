@@ -3,6 +3,8 @@ use pacod_gate_policy::{
 };
 
 use pacod_gate_qlog::Level;
+use pacod_gate_resolver::checked::Checks;
+use pacod_gate_resolver::dnssec;
 use pacod_gate_resolver::endpoint::Endpoint;
 use pacod_gate_resolver::upstream::MIXED;
 
@@ -14,6 +16,8 @@ use crate::{Config, Network, Problem};
 pub struct Settings {
     /// Upstream servers in order of preference.
     pub upstream: Vec<Endpoint>,
+    /// How the answers of these servers are checked.
+    pub checks: Checks,
     /// Who may ask; empty for all private networks.
     pub clients: Vec<Network>,
     /// How much of each query is noted.
@@ -56,7 +60,14 @@ impl Config {
         if !(16..=1 << 20).contains(&self.log.max_mb) {
             return Err(Problem::new("log.max_mb", "it must be between 16 and 1048576"));
         }
-        Ok(Settings { upstream, clients: clients.collect::<Result<_, _>>()?, log })
+        dnssec::are_anchors(&self.server.trust_anchors).map_err(|what| Problem::new("server.trust_anchors", what))?;
+        let time_server = |text: &String| name(text).map_err(|what| Problem::new("server.time_servers", what));
+        let checks = Checks {
+            dnssec: self.server.dnssec,
+            anchors: self.server.trust_anchors.clone(),
+            time_servers: self.server.time_servers.iter().map(time_server).collect::<Result<_, _>>()?,
+        };
+        Ok(Settings { upstream, checks, clients: clients.collect::<Result<_, _>>()?, log })
     }
 
     /// Everything of the policy except the names on the lists. List number `n` is `self.list[n]`.

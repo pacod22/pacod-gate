@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use crate::cache::{Cache, Hit, Key};
+use crate::checked::{Checked, Checking, Checks};
 use crate::endpoint::Endpoint;
 use crate::tls::Roots;
 use crate::upstream::{Ask, Health, Reply, Upstream};
@@ -22,7 +23,7 @@ type Waiting = watch::Receiver<Option<Arc<Reply>>>;
 /// Answers questions from the cache or from upstream.
 pub struct Forwarder {
     cache: Cache,
-    upstream: RwLock<Arc<Upstream>>,
+    upstream: RwLock<Arc<Checked>>,
     /// Servers for single domains. Entries are only added, so that a number, which is also part of
     /// every key in the cache, never gets another meaning.
     others: RwLock<Vec<(SocketAddr, Arc<Upstream>)>>,
@@ -32,10 +33,10 @@ pub struct Forwarder {
 
 impl Forwarder {
     /// Reserves `cache` bytes.
-    pub fn new(cache: usize, upstream: Upstream) -> Forwarder {
+    pub fn new(cache: usize, upstream: impl Into<Checked>) -> Forwarder {
         Forwarder {
             cache: Cache::new(cache, STALE),
-            upstream: RwLock::new(Arc::new(upstream)),
+            upstream: RwLock::new(Arc::new(upstream.into())),
             others: RwLock::default(),
             running: Mutex::new(HashMap::new()),
             start: Instant::now(),
@@ -44,10 +45,10 @@ impl Forwarder {
 
     /// Asks other upstream servers from now on. Stored answers are forgotten, because the new servers
     /// may answer differently on purpose. Does nothing if the servers are the same or cannot be used.
-    pub fn replace(&self, servers: &[Endpoint], roots: Option<&Roots>) -> Result<(), String> {
+    pub fn replace(&self, servers: &[Endpoint], roots: Option<&Roots>, checks: &Checks) -> Result<(), String> {
         let mut upstream = self.upstream.write().unwrap_or_else(PoisonError::into_inner);
-        if !upstream.servers().eq(servers) {
-            *upstream = Arc::new(Upstream::new(servers, roots)?);
+        if !upstream.upstream().servers().eq(servers) || upstream.checks() != checks {
+            *upstream = Arc::new(Checked::new(Upstream::new(servers, roots)?, checks)?);
             // While nobody can store an answer; see `ask`.
             self.cache.clear();
         }
@@ -56,7 +57,21 @@ impl Forwarder {
 
     /// How the upstream servers are doing.
     pub fn health(&self) -> Vec<Health> {
-        self.upstream.read().unwrap_or_else(PoisonError::into_inner).health()
+        self.main().upstream().health()
+    }
+
+    /// How the checks of answers are going.
+    pub fn checking(&self) -> Checking {
+        self.main().checking()
+    }
+
+    /// Why the last answer for this name was not used, if its signatures were wrong.
+    pub fn problem(&self, name: &pacod_gate_wire::Name) -> Option<String> {
+        self.main().problem(name)
+    }
+
+    fn main(&self) -> Arc<Checked> {
+        self.upstream.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The number of a server for single domains. Allocates only for a new one.
@@ -104,7 +119,7 @@ impl Forwarder {
         };
         // Also when this future is dropped halfway.
         let _entry = Entry { running: &self.running, ask };
-        let main = self.upstream.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let main = self.main();
         let reply = match usize::from(ask.source).checked_sub(1) {
             None => main.ask(&ask).await?,
             Some(index) => {

@@ -167,7 +167,8 @@ pub struct Rebuilt {
 ///
 /// Everything else, the additional section included, is left out: it does not belong to the question.
 /// All names are written by this program, so lifetimes can be changed later without touching a name.
-pub fn rebuild(answer: &[u8], question: &Question, out: &mut [u8]) -> Result<Rebuilt, Error> {
+/// Without `proofs`, signatures and DNSSEC proofs are left out too, unless they were asked for.
+pub fn rebuild(answer: &[u8], question: &Question, proofs: bool, out: &mut [u8]) -> Result<Rebuilt, Error> {
     let header = Header::parse(answer)?;
     if !header.is_response() || header.opcode() != 0 || header.counts[0] != 1 {
         return Err(Error::Mismatch);
@@ -195,8 +196,12 @@ pub fn rebuild(answer: &[u8], question: &Question, out: &mut [u8]) -> Result<Reb
             if record.class != question.qclass || record.rtype == qtype::OPT {
                 continue;
             }
+            if !proofs && is_proof(record.rtype) && record.rtype != question.qtype {
+                continue;
+            }
             // A DNAME stands above the name it changes. The CNAME made from it follows separately.
-            let dname = record.rtype == qtype::DNAME && owner != record.owner && owner.is_within(&record.owner);
+            let rtype = covered(answer, &record).unwrap_or(record.rtype);
+            let dname = rtype == qtype::DNAME && owner != record.owner && owner.is_within(&record.owner);
             if record.owner != owner && !dname {
                 continue;
             }
@@ -231,8 +236,12 @@ pub fn rebuild(answer: &[u8], question: &Question, out: &mut [u8]) -> Result<Reb
                 let minimum = record.data.end.checked_sub(4).ok_or(Error::Length)?;
                 negative = Some(lifetime(&record).min(crate::u32_at(answer, minimum)?));
             }
-            // DS, RRSIG, NSEC, NSEC3. A proof's owner is a neighbour of the name, not above it.
-            43 | qtype::RRSIG | 47 | 50 => {}
+            // A proof's owner is a neighbour of the name, not above it.
+            rtype if !proofs && is_proof(rtype) => continue,
+            // DS, NSEC, NSEC3.
+            43 | 47 | 50 => {}
+            // A signature without its records would only be in the way.
+            qtype::RRSIG if matches!(covered(answer, &record), Some(qtype::SOA | 43 | 47 | 50)) => {}
             _ => continue,
         }
         copy(&mut builder, answer, 2, &record)?;
@@ -246,6 +255,17 @@ pub fn rebuild(answer: &[u8], question: &Question, out: &mut [u8]) -> Result<Reb
         _ => None,
     };
     Ok(Rebuilt { length: builder.finish(), rcode: header.rcode(), ttl, last, answered })
+}
+
+/// RRSIG, NSEC and NSEC3, and DS, which stands in the authority section only as a proof.
+fn is_proof(rtype: u16) -> bool {
+    matches!(rtype, qtype::RRSIG | 43 | 47 | 50)
+}
+
+/// The type that a signature is for.
+fn covered(message: &[u8], record: &Record) -> Option<u16> {
+    let data = message.get(record.data.clone()).filter(|_| record.rtype == qtype::RRSIG)?;
+    data.first_chunk().map(|bytes| u16::from_be_bytes(*bytes))
 }
 
 /// RFC 2181: a lifetime with the highest bit set counts as 0.

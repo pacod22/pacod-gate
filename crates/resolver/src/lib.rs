@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod checked;
+pub mod dnssec;
 mod doh;
 mod doq;
 mod dot;

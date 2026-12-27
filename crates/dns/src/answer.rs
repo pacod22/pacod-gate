@@ -11,6 +11,9 @@ const BLOCKED: u32 = 2;
 /// Extended DNS Error 15, "Blocked" (RFC 8914), as an EDNS option.
 const BLOCKED_OPTION: [u8; 6] = [0, 15, 0, 2, 0, 15];
 
+/// Extended DNS Error 6, "DNSSEC Bogus".
+const BOGUS_OPTION: [u8; 6] = [0, 15, 0, 2, 0, 6];
+
 /// How an answer reaches the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transport {
@@ -44,7 +47,16 @@ pub(crate) fn finish(
         out[6..HEADER].fill(0);
     }
     let code = Header::parse(stored).ok()?.rcode();
-    close(query, code, !fits, 0, length, out)
+    let length = close(query, code, !fits, 0, length, out)?;
+    // Only for clients that know this flag (RFC 6840).
+    if fits
+        && stored[3] & 0x20 != 0
+        && (request[3] & 0x20 != 0 || query.edns.as_ref().is_some_and(|edns| edns.dnssec_ok))
+    {
+        out[3] |= 0x20;
+    }
+    // Other failures are not stored.
+    if code == rcode::SERVFAIL { add_option(query, &BOGUS_OPTION, length, out) } else { Some(length) }
 }
 
 /// An answer without records.
@@ -93,14 +105,19 @@ pub(crate) fn blocked(request: &[u8], query: &Query, answer: BlockAnswer, out: &
         BlockAnswer::Refused => rcode::REFUSED,
         _ => rcode::NOERROR,
     };
-    let mut length = close(query, code, false, 0, builder.finish(), out)?;
-    if query.edns.is_some() {
-        out.get_mut(length..length + BLOCKED_OPTION.len())?.copy_from_slice(&BLOCKED_OPTION);
-        // The EDNS record is the last one, and its length stands at its end.
-        out[length - 1] = BLOCKED_OPTION.len() as u8;
-        length += BLOCKED_OPTION.len();
+    let length = close(query, code, false, 0, builder.finish(), out)?;
+    add_option(query, &BLOCKED_OPTION, length, out)
+}
+
+/// Adds an option to the EDNS record, if there is one.
+fn add_option(query: &Query, option: &[u8; 6], length: usize, out: &mut [u8]) -> Option<usize> {
+    if query.edns.is_none() {
+        return Some(length);
     }
-    Some(length)
+    out.get_mut(length..length + option.len())?.copy_from_slice(option);
+    // The EDNS record is the last one, and its length stands at its end.
+    out[length - 1] = option.len() as u8;
+    Some(length + option.len())
 }
 
 /// The answer to something that is not a proper query. `None`: no answer at all.

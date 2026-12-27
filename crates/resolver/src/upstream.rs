@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use pacod_gate_wire::{Builder, Error, HEADER, Header, MAX_NAME, Name, Question, Rebuilt, Records, qtype, rebuild};
@@ -70,6 +70,8 @@ struct Server {
     endpoint: Endpoint,
     /// For encrypted servers.
     link: Option<Link>,
+    /// The same without regard to the time; see [`Upstream::ask_undated`]. Made when it is needed.
+    undated: OnceLock<Option<Link>>,
     failures: AtomicU32,
     /// Second until which the server is asked last.
     paused_until: AtomicU32,
@@ -102,6 +104,7 @@ impl Server {
         Server {
             endpoint,
             link,
+            undated: OnceLock::new(),
             failures: AtomicU32::new(0),
             paused_until: AtomicU32::new(0),
             trouble: Mutex::default(),
@@ -141,6 +144,7 @@ pub const MIXED: &str = "servers with and without encryption cannot be used toge
 /// The servers, in order of preference.
 pub struct Upstream {
     servers: Box<[Server]>,
+    roots: Option<Roots>,
     random: Random,
     start: Instant,
 }
@@ -156,24 +160,29 @@ impl Upstream {
             return Err(MIXED.into());
         }
         let server = |endpoint: &Endpoint| {
-            let link = Link::new(endpoint, roots).map_err(|error| format!("{endpoint}: {error}"))?;
+            let link = Link::new(endpoint, roots, false).map_err(|error| format!("{endpoint}: {error}"))?;
             Ok(Server::new(endpoint.clone(), link))
         };
-        Ok(Upstream::from(servers.iter().map(server).collect::<Result<_, String>>()?))
+        Ok(Upstream::from(servers.iter().map(server).collect::<Result<_, String>>()?, roots.cloned()))
     }
 
     /// Uses one server without encryption.
     pub fn plain(server: SocketAddr) -> Upstream {
-        Upstream::from(Box::from([Server::new(server.into(), None)]))
+        Upstream::from(Box::from([Server::new(server.into(), None)]), None)
     }
 
-    fn from(servers: Box<[Server]>) -> Upstream {
-        Upstream { servers, random: Random::default(), start: Instant::now() }
+    fn from(servers: Box<[Server]>, roots: Option<Roots>) -> Upstream {
+        Upstream { servers, roots, random: Random::default(), start: Instant::now() }
     }
 
     /// The servers.
     pub fn servers(&self) -> impl Iterator<Item = &Endpoint> {
         self.servers.iter().map(|server| &server.endpoint)
+    }
+
+    /// Whether nobody on the way can read the questions.
+    pub fn is_encrypted(&self) -> bool {
+        self.servers.iter().any(|server| server.endpoint.encrypted())
     }
 
     /// How the servers are doing.
@@ -189,15 +198,17 @@ impl Upstream {
         self.servers.iter().map(health).collect()
     }
 
-    /// Asks one server after another until one gives a usable answer.
+    /// Asks one server after another until one gives a usable answer. Those that stay silent are asked
+    /// a second time, because packets get lost.
     pub async fn ask(&self, ask: &Ask) -> Option<Reply> {
         let end = tokio::time::Instant::now() + TOTAL;
         let now = self.start.elapsed().as_secs() as u32;
         let paused = |server: &&Server| server.paused_until.load(Ordering::Relaxed) > now;
         let order = self.servers.iter().filter(|server| !paused(server)).chain(self.servers.iter().filter(paused));
         let mut refused = None;
+        let mut silent = Vec::new();
         for server in order {
-            match timeout_at(end, self.ask_one(server, ask)).await {
+            match timeout_at(end, self.ask_one(server, server.link.as_ref(), ask)).await {
                 Ok(Ok(reply)) => {
                     server.succeeded();
                     // NOERROR and NXDOMAIN are answers; the rest is a reason to ask somebody else.
@@ -206,40 +217,74 @@ impl Upstream {
                     }
                     refused.get_or_insert(reply);
                 }
-                Ok(Err(failure)) => server.failed(&failure, now),
+                Ok(Err(failure)) => {
+                    server.failed(&failure, now);
+                    if failure == Failure::Silent {
+                        silent.push(server);
+                    }
+                }
+                Err(_) => return refused,
+            }
+        }
+        for server in silent.into_iter().filter(|_| refused.is_none()) {
+            match timeout_at(end, self.ask_one(server, server.link.as_ref(), ask)).await {
+                Ok(Ok(reply)) if matches!(reply.info.rcode, 0 | 3) => {
+                    server.succeeded();
+                    return Some(reply);
+                }
+                Ok(_) => {}
                 Err(_) => break,
             }
         }
         refused
     }
 
-    async fn ask_one(&self, server: &Server, ask: &Ask) -> Result<Reply, Failure> {
+    /// Like [`Upstream::ask`], for devices that do not know the right time yet: a certificate only has
+    /// to have been valid at some moment since the release of this program.
+    pub async fn ask_undated(&self, ask: &Ask) -> Option<Reply> {
+        let end = tokio::time::Instant::now() + TOTAL;
+        for server in &self.servers {
+            let link =
+                server.undated.get_or_init(|| Link::new(&server.endpoint, self.roots.as_ref(), true).ok().flatten());
+            if link.is_none() && server.endpoint.encrypted() {
+                continue;
+            }
+            match timeout_at(end, self.ask_one(server, link.as_ref(), ask)).await {
+                Ok(Ok(reply)) if matches!(reply.info.rcode, 0 | 3) => return Some(reply),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
+    async fn ask_one(&self, server: &Server, link: Option<&Link>, ask: &Ask) -> Result<Reply, Failure> {
         let useless = |error: io::Error| Failure::Useless(error.to_string());
-        if let Some(link) = &server.link {
+        if let Some(link) = link {
             let query = Query::encrypted(ask).map_err(useless)?;
             let answer = timeout(ENCRYPTED, link.exchange(&query.message[..2 + query.length]));
-            let answer = answer.await.map_err(|_| Failure::Useless("no answer in time".into()))??;
+            let answer = answer.await.map_err(|_| Failure::Silent)??;
             if Header::parse(&answer).is_ok_and(|header| header.truncated()) {
                 return Err(Failure::Useless("the server cuts its answers off".into()));
             }
-            return query.read(&answer).map_err(useless);
+            return query.read(&answer, ask.dnssec_ok).map_err(useless);
         }
         self.ask_plain(server.endpoint.address, ask).await.map_err(|error| match error.kind() {
-            io::ErrorKind::TimedOut => Failure::Useless("no answer in time".into()),
+            io::ErrorKind::TimedOut => Failure::Silent,
             _ => useless(error),
         })
     }
 
     async fn ask_plain(&self, server: SocketAddr, ask: &Ask) -> io::Result<Reply> {
         let query = Query::new(&self.random, server, ask)?;
-        match timeout(ATTEMPT, query.over_udp(server)).await {
+        match timeout(ATTEMPT, query.over_udp(server, ask.dnssec_ok)).await {
             Ok(Ok(Some(reply))) => return Ok(reply),
             // Cut off, or too many foreign messages: TCP cannot be forged from outside.
             Ok(Ok(None)) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(io::ErrorKind::TimedOut.into()),
         }
-        timeout(ATTEMPT, query.over_tcp(server)).await.map_err(|_| io::ErrorKind::TimedOut)?
+        timeout(ATTEMPT, query.over_tcp(server, ask.dnssec_ok)).await.map_err(|_| io::ErrorKind::TimedOut)?
     }
 }
 
@@ -318,7 +363,7 @@ impl Query {
     }
 
     /// `None`: must be repeated over TCP.
-    async fn over_udp(&self, server: SocketAddr) -> io::Result<Option<Reply>> {
+    async fn over_udp(&self, server: SocketAddr, proofs: bool) -> io::Result<Option<Reply>> {
         let any: IpAddr = if server.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
         // A new socket has a new random port, and a connected one hears only this server.
         let socket = UdpSocket::bind((any, 0)).await?;
@@ -330,13 +375,13 @@ impl Query {
             let answer = &buffer[..length];
             if self.fits(answer) {
                 let cut = Header::parse(answer).is_ok_and(|header| header.truncated());
-                return if cut { Ok(None) } else { self.read(answer).map(Some) };
+                return if cut { Ok(None) } else { self.read(answer, proofs).map(Some) };
             }
         }
         Ok(None)
     }
 
-    async fn over_tcp(&self, server: SocketAddr) -> io::Result<Reply> {
+    async fn over_tcp(&self, server: SocketAddr, proofs: bool) -> io::Result<Reply> {
         let mut stream = TcpStream::connect(server).await?;
         stream.set_nodelay(true)?;
         stream.write_all(&self.message[..2 + self.length]).await?;
@@ -347,7 +392,7 @@ impl Query {
         if answer.get(..2) != Some(&self.message()[..2]) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.read(&answer)
+        self.read(&answer, proofs)
     }
 
     /// Whether an answer over UDP has the ID, the exact spelling and, if it has one, the cookie.
@@ -369,12 +414,15 @@ impl Query {
         }
     }
 
-    fn read(&self, answer: &[u8]) -> io::Result<Reply> {
+    /// `proofs`: with signatures.
+    fn read(&self, answer: &[u8], proofs: bool) -> io::Result<Reply> {
         // Names can become longer when pointers into dropped records are written out.
         let mut out = vec![0; (answer.len() * 4).clamp(4096, pacod_gate_wire::MAX_MESSAGE)];
-        let info = rebuild(answer, &self.question, &mut out)
+        let info = rebuild(answer, &self.question, proofs, &mut out)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
         out.truncate(info.length);
+        // Whether the data are authentic is not for others to say.
+        out[3] &= !0x20;
         Ok(Reply { message: out.into(), info })
     }
 }

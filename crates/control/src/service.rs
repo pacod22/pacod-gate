@@ -133,6 +133,13 @@ impl Service {
                 let problem = server.problem.as_deref().unwrap_or("it does not work");
                 messages.push(format!("upstream server {}: {problem}", server.server));
             }
+            if dns.dnssec && dns.unproven && dns.bogus > 0 {
+                messages.push(
+                    "DNSSEC: no signature could be verified yet; the clock is wrong, or the upstream servers do not \
+                     deliver signatures (server.dnssec)"
+                        .into(),
+                );
+            }
             if dns.failing {
                 messages.push("the query log cannot be written".into());
             }
@@ -189,6 +196,7 @@ impl Service {
             };
             let servers: Vec<_> = (1..).zip(&dns.upstream).map(server).collect();
             metric("upstream_up", "gauge", "Whether an upstream server works.", &servers);
+            metric("dnssec_bogus_total", "counter", "Answers with wrong or missing signatures.", &one(dns.bogus));
             metric("log_skipped_total", "counter", "Queries that are missing in the log.", &one(dns.skipped));
             metric("log_failing", "gauge", "Whether the log cannot be written.", &one(dns.failing.into()));
         }
