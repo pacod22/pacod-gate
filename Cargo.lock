@@ -214,6 +214,7 @@ name = "pacod-gate"
 version = "0.1.0"
 dependencies = [
  "pacod-gate-dns",
+ "pacod-gate-policy",
 ]
 
 [[package]]
@@ -232,6 +233,7 @@ version = "0.1.0"
 name = "pacod-gate-dns"
 version = "0.1.0"
 dependencies = [
+ "pacod-gate-policy",
  "pacod-gate-resolver",
  "pacod-gate-sys",
  "pacod-gate-wire",

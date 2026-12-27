@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use pacod_gate_dns::{Server, Settings};
+use pacod_gate_policy::Policy;
 
 const USAGE: &str = "\
 Usage: pacod-gate <role> [options]
@@ -21,6 +24,7 @@ Options of dns, until the configuration file exists (work package 3.1):
   --clients <network>        may be repeated; without it, private networks
   --rate <number>            queries per second for each client and thread; 0 is no limit
   --workers <number>         threads
+  --policy <file>            compiled policy; without it, nothing is blocked
 
 Options:
   -h, --help     show this text
@@ -63,6 +67,7 @@ fn settings(options: &[Option<&str>]) -> Option<Settings> {
             ("--clients", value) => networks.push(value.parse().ok()?),
             ("--rate", value) => settings.rate = value.parse().ok()?,
             ("--workers", value) => settings.workers = value.parse().ok().filter(|count| (1..=64).contains(count))?,
+            ("--policy", value) => settings.policy = Some(open(value)?),
             _ => return None,
         }
     }
@@ -70,6 +75,10 @@ fn settings(options: &[Option<&str>]) -> Option<Settings> {
         settings.clients = networks;
     }
     (!settings.listen.is_empty() && !settings.upstream.is_empty()).then_some(settings)
+}
+
+fn open(path: &str) -> Option<Arc<Policy>> {
+    Policy::open(Path::new(path)).map(Arc::new).inspect_err(|error| eprintln!("pacod-gate: {path}: {error}")).ok()
 }
 
 fn dns(settings: &Settings) -> ExitCode {

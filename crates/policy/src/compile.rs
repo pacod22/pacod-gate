@@ -1,13 +1,19 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::Path;
 
 use pacod_gate_wire::Name;
 
-use crate::MAX_LISTS;
 use crate::file::{BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, SET, STARTS, VERSION, checksum, hash};
+use crate::model::{Action, BlockAnswer, Group, Rule, number};
+use crate::{MAX_GROUPS, MAX_LISTS};
+
+/// In place of a list number, for a name that no list contains. Lists end at 127.
+const ONLY_RULES: u8 = u8::MAX;
 
 /// Collects names and writes a policy file.
 ///
@@ -17,19 +23,56 @@ pub struct Compiler {
     key: (u64, u64),
     /// Hash; list number times 2, plus 1 if all names below are meant.
     names: Vec<(u64, u8)>,
+    /// Hash and whether all names below are meant, for each rule.
+    rules: Vec<(u64, bool, Rule)>,
+    groups: Vec<Group>,
+    networks: Vec<(u128, u32, u8)>,
 }
 
-impl Default for Compiler {
-    fn default() -> Self {
-        Compiler::new()
+/// Why no policy was written.
+#[derive(Debug)]
+pub enum CompileError {
+    /// The file could not be written.
+    Io(io::Error),
+    /// More than the format can hold.
+    TooMany(&'static str),
+    /// Two rules, by their numbers, say the opposite about the same name and group.
+    Contradiction(u32, u32),
+    /// A list, network or rule names a group or list that does not exist.
+    Unknown(&'static str),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CompileError::Io(error) => write!(f, "the policy cannot be written: {error}"),
+            CompileError::TooMany(what) => write!(f, "too many {what}"),
+            CompileError::Contradiction(a, b) => write!(f, "rules {a} and {b} contradict each other"),
+            CompileError::Unknown(what) => write!(f, "{what} does not exist"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+impl From<io::Error> for CompileError {
+    fn from(error: io::Error) -> Self {
+        CompileError::Io(error)
     }
 }
 
 impl Compiler {
     /// Starts with a new random key, so that nobody can prepare a name that collides with another.
-    pub fn new() -> Compiler {
+    /// `default` is the group of all clients that no network names.
+    pub fn new(default: Group) -> Compiler {
         let random = || RandomState::new().hash_one(0);
-        Compiler { key: (random(), random()), names: Vec::new() }
+        Compiler {
+            key: (random(), random()),
+            names: Vec::new(),
+            rules: Vec::new(),
+            groups: vec![default],
+            networks: Vec::new(),
+        }
     }
 
     /// Adds a name of list number `list`, which must be below [`MAX_LISTS`].
@@ -38,28 +81,97 @@ impl Compiler {
         self.names.push((hash(self.key, name.as_bytes()), (list * 2) as u8 | u8::from(subdomains)));
     }
 
+    /// Adds a group and returns its number.
+    pub fn add_group(&mut self, group: Group) -> Result<u8, CompileError> {
+        if self.groups.len() == MAX_GROUPS {
+            return Err(CompileError::TooMany("groups"));
+        }
+        self.groups.push(group);
+        Ok((self.groups.len() - 1) as u8)
+    }
+
+    /// Puts the clients of a network into a group. `prefix` counts from the start of the address as
+    /// it is written: up to 32 for IPv4, up to 128 for IPv6.
+    pub fn add_network(&mut self, address: IpAddr, prefix: u8, group: u8) -> Result<(), CompileError> {
+        let (prefix, longest) = if address.is_ipv4() { (u32::from(prefix) + 96, 128) } else { (prefix.into(), 128) };
+        if prefix > longest {
+            return Err(CompileError::Unknown("a network with this prefix"));
+        }
+        if usize::from(group) >= self.groups.len() {
+            return Err(CompileError::Unknown("the group of a network"));
+        }
+        self.networks.push((number(address), prefix, group));
+        Ok(())
+    }
+
+    /// Adds an own rule and returns its number, counted from 0.
+    pub fn add_rule(&mut self, name: &Name, subdomains: bool, rule: Rule) -> u32 {
+        self.rules.push((hash(self.key, name.as_bytes()), subdomains, rule));
+        (self.rules.len() - 1) as u32
+    }
+
+    /// The rules in the order of their numbers, each linked to the next one for the same name, and
+    /// the first one for each name.
+    #[expect(clippy::type_complexity)]
+    fn link_rules(&self) -> Result<(Vec<u8>, HashMap<u64, [u32; 2]>), CompileError> {
+        let known: [u64; 4] = std::array::from_fn(|word| {
+            (0..64).filter(|bit| word * 64 + bit < self.groups.len()).fold(0, |mask, bit| mask | 1 << bit)
+        });
+        let mut next = vec![0u32; self.rules.len()];
+        let mut first: HashMap<u64, [u32; 2]> = HashMap::new();
+        for (index, (hash, below, rule)) in self.rules.iter().enumerate().rev() {
+            if rule.groups.iter().zip(known).any(|(groups, known)| groups & !known != 0) {
+                return Err(CompileError::Unknown("the group of a rule"));
+            }
+            let place = &mut first.entry(*hash).or_default()[usize::from(*below)];
+            let mut other = *place;
+            while let Some(later) = other.checked_sub(1) {
+                let (_, _, against) = &self.rules[later as usize];
+                let common = rule.groups.iter().zip(against.groups).any(|(a, b)| a & b != 0);
+                if common && against.action != rule.action {
+                    return Err(CompileError::Contradiction(index as u32, later));
+                }
+                other = next[later as usize];
+            }
+            next[index] = *place;
+            *place = u32::try_from(index + 1).map_err(|_| CompileError::TooMany("rules"))?;
+        }
+        let mut bytes = Vec::with_capacity(self.rules.len() * 64);
+        for ((_, _, rule), next) in self.rules.iter().zip(next) {
+            bytes.extend(rule.groups.iter().flat_map(|groups| groups.to_le_bytes()));
+            bytes.extend(next.to_le_bytes());
+            bytes.extend(u32::from(rule.action == Action::Block).to_le_bytes());
+            bytes.extend(BlockAnswer::write(rule.answer));
+        }
+        Ok((bytes, first))
+    }
+
     /// Writes the policy to a new file and waits until it is on the disk.
     ///
     /// Fails if the file exists: a file in use must never change.
-    pub fn write(mut self, path: &Path) -> io::Result<()> {
+    pub fn write(mut self, path: &Path) -> Result<(), CompileError> {
+        let (rules, first) = self.link_rules()?;
+        // A name that only rules mention needs a place in the table as well.
+        self.names.extend(first.keys().map(|&hash| (hash, ONLY_RULES)));
         self.names.sort_unstable();
-        let too_many = |what| io::Error::new(io::ErrorKind::InvalidInput, format!("too many {what}"));
         let count = self.names.chunk_by(|a, b| a.0 == b.0).count();
-        u32::try_from(count).map_err(|_| too_many("names"))?;
+        u32::try_from(count).map_err(|_| CompileError::TooMany("names"))?;
 
         let mut file = vec![0; NAMES + count * NAME];
-        let mut sets: Vec<[u64; 2]> = Vec::new();
-        let mut numbers: HashMap<[u64; 2], u16> = HashMap::new();
+        let mut sets: Vec<[u64; 3]> = Vec::new();
+        let mut numbers: HashMap<[u64; 3], u16> = HashMap::new();
         let mut sizes = vec![0u32; BUCKETS];
         for (same, place) in self.names.chunk_by(|a, b| a.0 == b.0).zip(file[NAMES..].as_chunks_mut::<NAME>().0) {
-            let mut set = [0; 2];
-            for (_, list) in same {
+            let [exact, below] = first.get(&same[0].0).copied().unwrap_or_default();
+            let mut set = [0, 0, u64::from(below) << 32 | u64::from(exact)];
+            for (_, list) in same.iter().filter(|(_, list)| *list != ONLY_RULES) {
                 set[usize::from(list & 1)] |= 1 << (list >> 1);
             }
             let number = match numbers.get(&set) {
                 Some(&number) => number,
                 None => {
-                    let number = u16::try_from(sets.len()).map_err(|_| too_many("combinations of lists"))?;
+                    let number =
+                        u16::try_from(sets.len()).map_err(|_| CompileError::TooMany("combinations of lists"))?;
                     sets.push(set);
                     numbers.insert(set, number);
                     number
@@ -77,8 +189,25 @@ impl Compiler {
             let at = STARTS + (bucket + 1) * 4;
             file[at..at + 4].copy_from_slice(&sum.to_le_bytes());
         }
-        file.reserve_exact(sets.len() * SET);
+        // Among equal prefixes, the network that was added first stays first.
+        self.networks.sort_by_key(|&(_, prefix, _)| std::cmp::Reverse(prefix));
+        file.reserve_exact(sets.len() * SET + rules.len() + self.groups.len() * 48 + self.networks.len() * 24);
         file.extend(sets.iter().flatten().flat_map(|lists| lists.to_le_bytes()));
+        file.extend(&rules);
+        for group in &self.groups {
+            file.extend(group.allow.to_le_bytes());
+            file.extend(group.block.to_le_bytes());
+            file.extend(u64::from(group.default == Action::Block).to_le_bytes());
+            file.extend(BlockAnswer::write(Some(group.answer)));
+        }
+        for (address, prefix, group) in &self.networks {
+            file.extend(address.to_le_bytes());
+            file.extend(prefix.to_le_bytes());
+            file.extend(u32::from(*group).to_le_bytes());
+        }
+        for (at, count) in [(48, self.rules.len()), (52, self.groups.len()), (56, self.networks.len())] {
+            file[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());
+        }
         file[..8].copy_from_slice(MAGIC);
         file[8..12].copy_from_slice(&VERSION.to_le_bytes());
         file[12..16].copy_from_slice(&(sets.len() as u32).to_le_bytes());
@@ -93,6 +222,7 @@ impl Compiler {
         target.sync_all()?;
         // The name of the file must be on the disk as well.
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()
+        File::open(parent)?.sync_all()?;
+        Ok(())
     }
 }

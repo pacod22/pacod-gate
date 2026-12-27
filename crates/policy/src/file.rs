@@ -8,9 +8,15 @@
 //! | 16 | number of names, 8 bytes |
 //! | 24 | key of the hash, 16 bytes |
 //! | 40 | checksum of everything else, 8 bytes |
-//! | 48 | 65,537 bucket starts of 4 bytes, then 4 bytes of zero |
+//! | 48 | number of rules, groups and networks, 4 bytes each, then 4 bytes of zero |
+//! | 64 | 65,537 bucket starts of 4 bytes, then 4 bytes of zero |
 //! | then | names, 8 bytes each: lower 48 bits of the hash above 16 bits of list-set number |
-//! | then | list sets, 16 bytes each: lists that mean the name, lists that mean all names below it too |
+//! | then | list sets, 24 bytes each: lists for the name, lists for all names below it too (8 bytes each), first rule for the name, first rule for all names below it too (4 bytes each) |
+//! | then | rules, 64 bytes each: groups (32), next rule for the same name (4), action (4), answer (24) |
+//! | then | groups, 48 bytes each: allowing lists (8), blocking lists (8), default (8), answer (24) |
+//! | then | networks, 24 bytes each: address (16), length of the prefix (4), group (4); longest prefix first |
+//!
+//! Rules are numbered from 1; 0 is no rule.
 //!
 //! The upper 16 bits of the hash are the number of the bucket. Within a bucket, names are sorted.
 
@@ -18,20 +24,26 @@ use std::fmt;
 use std::fs::File;
 use std::hash::Hasher;
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 
 use pacod_gate_sys::map::Map;
 use pacod_gate_wire::Name;
 use siphasher::sip::SipHasher13;
 
+use crate::model::{Action, BlockAnswer, Cause, Decision, number};
+
 pub(crate) const MAGIC: &[u8; 8] = b"PACODPOL";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 pub(crate) const CHECKSUM: usize = 40;
 pub(crate) const BUCKETS: usize = 1 << 16;
-pub(crate) const STARTS: usize = 48;
+pub(crate) const STARTS: usize = 64;
 pub(crate) const NAMES: usize = STARTS + (BUCKETS + 2) * 4;
 pub(crate) const NAME: usize = 8;
-pub(crate) const SET: usize = 16;
+pub(crate) const SET: usize = 24;
+pub(crate) const RULE: usize = 64;
+pub(crate) const GROUP: usize = 48;
+pub(crate) const NETWORK: usize = 24;
 
 /// A set of lists, one bit for each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -79,6 +91,35 @@ pub struct Policy {
     key: (u64, u64),
     names: usize,
     sets: usize,
+    rules: Table,
+    groups: Table,
+    networks: Table,
+}
+
+/// Where records of one size are in the file.
+#[derive(Clone, Copy, Debug)]
+struct Table {
+    at: usize,
+    count: usize,
+}
+
+impl Table {
+    fn get<'a>(&self, file: &'a [u8], index: usize, size: usize) -> Option<&'a [u8]> {
+        if index >= self.count {
+            return None;
+        }
+        let at = self.at + index * size;
+        file.get(at..at + size)
+    }
+}
+
+/// What the table says about a name and its parent domains.
+#[derive(Default)]
+struct Found {
+    lists: u64,
+    /// The first matching allow rule and block rule.
+    allow: Option<u32>,
+    block: Option<(u32, Option<BlockAnswer>)>,
 }
 
 impl Policy {
@@ -97,8 +138,13 @@ impl Policy {
         let sets = u32_at(&map, 12).ok_or_else(short)? as usize;
         let names = u64_at(&map, 16).and_then(|names| usize::try_from(names).ok()).ok_or_else(short)?;
         let key = (u64_at(&map, 24).ok_or_else(short)?, u64_at(&map, 32).ok_or_else(short)?);
-        let length = names.checked_mul(NAME).and_then(|length| length.checked_add(NAMES + sets * SET));
-        if length != Some(map.len()) {
+        let count = |at| u32_at(&map, at).map(|count| count as usize).ok_or_else(short);
+        // Three numbers of 32 bits with small factors cannot overflow; the number of names could.
+        let at = names.checked_mul(NAME).and_then(|length| length.checked_add(NAMES + sets * SET)).ok_or_else(short)?;
+        let rules = Table { at, count: count(48)? };
+        let groups = Table { at: at.saturating_add(rules.count * RULE), count: count(52)? };
+        let networks = Table { at: groups.at.saturating_add(groups.count * GROUP), count: count(56)? };
+        if networks.at.saturating_add(networks.count * NETWORK) != map.len() {
             return Err(damaged("its length is wrong"));
         }
         if u64_at(&map, CHECKSUM) != Some(checksum(&map)) {
@@ -114,7 +160,10 @@ impl Policy {
         if entries.iter().any(|entry| usize::from(u16::from_le_bytes([entry[0], entry[1]])) >= sets) {
             return Err(damaged("a list set is missing"));
         }
-        Ok(Policy { map, key, names, sets })
+        if groups.count == 0 {
+            return Err(damaged("it has no groups"));
+        }
+        Ok(Policy { map, key, names, sets, rules, groups, networks })
     }
 
     /// Number of different names.
@@ -126,19 +175,90 @@ impl Policy {
     ///
     /// Reads only mapped memory, and does not allocate.
     pub fn lists(&self, name: &Name) -> Lists {
-        let mut found = 0;
+        Lists(self.find(name, None).lists)
+    }
+
+    /// The group of a client, by the longest prefix that contains its address.
+    pub fn group(&self, address: IpAddr) -> u8 {
+        let address = number(address);
+        let network = |index| {
+            let network = self.networks.get(&self.map, index, NETWORK)?;
+            let own = u128::from_le_bytes(*network.first_chunk()?);
+            let shift = 128u32.checked_sub(u32_at(network, 16)?)?;
+            let inside = (own ^ address).checked_shr(shift).unwrap_or(0) == 0;
+            inside.then_some(u32_at(network, 20)? as u8)
+        };
+        (0..self.networks.count).find_map(network).unwrap_or(crate::DEFAULT_GROUP)
+    }
+
+    /// Decides about a name for a client group: own allow rule, own block rule, allowing list,
+    /// blocking list, default of the group.
+    ///
+    /// Reads only mapped memory, and does not allocate.
+    pub fn decide(&self, group: u8, name: &Name) -> Decision {
+        let found = self.find(name, Some(group));
+        let block = |cause, answer| Decision { action: Action::Block, cause, answer };
+        let allow = |cause| Decision { action: Action::Allow, cause, answer: BlockAnswer::Null };
+        let settings = self.groups.get(&self.map, group.into(), GROUP);
+        let field = |at| settings.and_then(|settings| u64_at(settings, at));
+        // A group that is missing, which the compiler prevents, must not open anything.
+        let (Some(allowing), Some(blocking), Some(default)) = (field(0), field(8), field(16)) else {
+            return block(Cause::Default, BlockAnswer::Null);
+        };
+        let own = settings.and_then(|settings| BlockAnswer::read(&settings[24..])).unwrap_or_default();
+        if let Some(rule) = found.allow {
+            return allow(Cause::Rule(rule));
+        }
+        if let Some((rule, answer)) = found.block {
+            return block(Cause::Rule(rule), answer.unwrap_or(own));
+        }
+        if let Some(list) = Lists(found.lists & allowing).first() {
+            return allow(Cause::List(list));
+        }
+        if let Some(list) = Lists(found.lists & blocking).first() {
+            return block(Cause::List(list), own);
+        }
+        if default == 0 { allow(Cause::Default) } else { block(Cause::Default, own) }
+    }
+
+    /// Rules are read only if a group is given. The most specific name comes first.
+    fn find(&self, name: &Name, group: Option<u8>) -> Found {
+        let mut found = Found::default();
         for (parents, suffix) in name.suffixes().enumerate() {
             if suffix[0] == 0 {
                 break;
             }
-            if let Some([exact, below]) = self.set(hash(self.key, suffix)) {
-                found |= if parents == 0 { exact | below } else { below };
+            let Some(set) = self.set(hash(self.key, suffix)) else { continue };
+            let (Some(exact), Some(below)) = (u64_at(set, 0), u64_at(set, 8)) else { continue };
+            found.lists |= if parents == 0 { exact | below } else { below };
+            let Some(group) = group else { continue };
+            if parents == 0 {
+                self.follow(u32_at(set, 16), group, &mut found);
             }
+            self.follow(u32_at(set, 20), group, &mut found);
         }
-        Lists(found)
+        found
     }
 
-    fn set(&self, hash: u64) -> Option<[u64; 2]> {
+    /// Goes through the rules for one name.
+    fn follow(&self, first: Option<u32>, group: u8, found: &mut Found) {
+        let mut next = first.unwrap_or(0);
+        while let Some(index) = next.checked_sub(1) {
+            let Some(rule) = self.rules.get(&self.map, index as usize, RULE) else { return };
+            if rule[usize::from(group / 8)] >> (group % 8) & 1 == 1 {
+                if rule[36] == 0 {
+                    found.allow.get_or_insert(index);
+                } else {
+                    found.block.get_or_insert((index, BlockAnswer::read(&rule[40..])));
+                }
+            }
+            // The compiler links every rule to a later one. So this ends.
+            let following = u32_at(rule, 32).unwrap_or(0);
+            next = if following > next { following } else { 0 };
+        }
+    }
+
+    fn set(&self, hash: u64) -> Option<&[u8]> {
         let bucket = (hash >> 48) as usize;
         let (from, to) = (start(&self.map, bucket)?, start(&self.map, bucket + 1)?);
         let names = self.map.get(NAMES + from * NAME..NAMES + to * NAME)?;
@@ -146,12 +266,8 @@ impl Policy {
         // About 13 names: faster one after another than with a binary search.
         let mut entry = names.as_chunks::<NAME>().0.iter().map(|entry| u64::from_le_bytes(*entry));
         let entry = entry.find(|entry| entry >> 16 >= wanted).filter(|entry| entry >> 16 == wanted)?;
-        let set = (entry & 0xffff) as usize;
-        if set >= self.sets {
-            return None;
-        }
-        let at = NAMES + self.names * NAME + set * SET;
-        Some([u64_at(&self.map, at)?, u64_at(&self.map, at + 8)?])
+        let sets = Table { at: NAMES + self.names * NAME, count: self.sets };
+        sets.get(&self.map, (entry & 0xffff) as usize, SET)
     }
 }
 

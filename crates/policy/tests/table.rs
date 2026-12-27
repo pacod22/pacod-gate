@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pacod_gate_policy::{Compiler, Error, Lists, Policy};
+use pacod_gate_policy::{
+    Action, BlockAnswer, Cause, CompileError, Compiler, Decision, Error, Group, Lists, Policy, Rule,
+};
 use pacod_gate_wire::Name;
 use proptest::prelude::*;
 
@@ -29,13 +31,15 @@ impl Drop for Place {
     }
 }
 
+const OPEN: Group = Group { allow: 0, block: 0, default: Action::Allow, answer: BlockAnswer::Null };
+
 fn name(text: &str) -> Name {
     Name::from_text(text).expect("a valid name")
 }
 
 fn compile(entries: &[(usize, &str, bool)]) -> (Place, Policy) {
     let place = Place::new();
-    let mut compiler = Compiler::new();
+    let mut compiler = Compiler::new(OPEN);
     for (list, text, subdomains) in entries {
         compiler.add(*list, &name(text), *subdomains);
     }
@@ -75,7 +79,8 @@ fn an_empty_policy_is_sound() {
 #[test]
 fn a_file_is_never_overwritten() {
     let (place, _policy) = compile(&[(0, "a.example", false)]);
-    assert_eq!(Compiler::new().write(&place.0).expect_err("exists").kind(), std::io::ErrorKind::AlreadyExists);
+    let error = Compiler::new(OPEN).write(&place.0).expect_err("exists");
+    assert!(matches!(error, CompileError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists));
 }
 
 #[test]
@@ -100,8 +105,131 @@ fn damaged_files_are_refused() {
     }
     assert!(open(&[&sound[..], &[0]].concat()).is_err(), "longer");
     let mut other = sound.clone();
-    other[8] = 2;
-    assert!(matches!(open(&other), Err(Error::Version(2))));
+    other[8] = 9;
+    assert!(matches!(open(&other), Err(Error::Version(9))));
+}
+
+fn finish(compiler: Compiler) -> (Place, Policy) {
+    let place = Place::new();
+    compiler.write(&place.0).expect("written");
+    let policy = Policy::open(&place.0).expect("sound");
+    (place, policy)
+}
+
+fn rule(groups: &[u8], action: Action) -> Rule {
+    let mut mask = [0; 4];
+    groups.iter().for_each(|group| mask[usize::from(group / 64)] |= 1 << (group % 64));
+    Rule { groups: mask, action, answer: None }
+}
+
+/// One name for every step of the order, and the conflict with each later step.
+#[test]
+fn the_order_of_decisions() {
+    use Action::{Allow, Block};
+    let mut compiler = Compiler::new(Group { allow: 1, block: 2, ..OPEN });
+    let strict = Group { allow: 1, block: 2, default: Block, answer: BlockAnswer::NxDomain };
+    assert_eq!(compiler.add_group(strict).expect("room"), 1);
+    let both = [0, 1];
+    for text in ["all.example", "rules.example", "block.example", "lists.example", "listed.example"] {
+        compiler.add(1, &name(text), true);
+    }
+    for text in ["all.example", "block.example", "lists.example"] {
+        compiler.add(0, &name(text), true);
+    }
+    // For www.all.example, the allow rule of the parent domain wins over its own block rule.
+    let allow_all = compiler.add_rule(&name("all.example"), true, rule(&both, Allow));
+    let block_www = compiler.add_rule(&name("www.all.example"), false, rule(&both, Block));
+    let allow_rules = compiler.add_rule(&name("rules.example"), false, rule(&both, Allow));
+    let block_block = compiler.add_rule(&name("block.example"), false, rule(&both, Block));
+    let (_place, policy) = finish(compiler);
+
+    let cases = [
+        ("all.example", Allow, Cause::Rule(allow_all)),
+        ("www.all.example", Allow, Cause::Rule(allow_all)),
+        ("rules.example", Allow, Cause::Rule(allow_rules)),
+        ("www.rules.example", Block, Cause::List(1)),
+        ("block.example", Block, Cause::Rule(block_block)),
+        ("www.block.example", Allow, Cause::List(0)),
+        ("lists.example", Allow, Cause::List(0)),
+        ("listed.example", Block, Cause::List(1)),
+    ];
+    assert_ne!(block_www, allow_all);
+    for group in both {
+        for (text, action, cause) in cases {
+            let decision = policy.decide(group, &name(text));
+            assert_eq!((decision.action, decision.cause), (action, cause), "{text} in group {group}");
+        }
+    }
+    assert_eq!(policy.decide(0, &name("other.example")).action, Allow);
+    let expected = Decision { action: Block, cause: Cause::Default, answer: BlockAnswer::NxDomain };
+    assert_eq!(policy.decide(1, &name("other.example")), expected);
+    assert_eq!(policy.decide(1, &Name::ROOT), expected);
+    assert_eq!(policy.decide(9, &name("all.example")).action, Block, "an unknown group opens nothing");
+}
+
+#[test]
+fn a_rule_applies_to_its_groups_with_its_answer() {
+    let mut compiler = Compiler::new(OPEN);
+    for _ in 1..=200 {
+        compiler.add_group(Group { answer: BlockAnswer::NoData, ..OPEN }).expect("room");
+    }
+    let own = BlockAnswer::Address([192, 0, 2, 1].into(), "2001:db8::1".parse().expect("an address"));
+    let answers = [own, BlockAnswer::AddressV4([192, 0, 2, 2].into()), BlockAnswer::Refused, BlockAnswer::Drop];
+    for (group, answer) in [0, 63, 64, 200].into_iter().zip(answers) {
+        let rule = Rule { answer: Some(answer), ..rule(&[group], Action::Block) };
+        compiler.add_rule(&name("a.example"), false, rule);
+    }
+    compiler.add_rule(&name("a.example"), false, rule(&[7], Action::Block));
+    let (_place, policy) = finish(compiler);
+    for (group, answer) in [0, 63, 64, 200].into_iter().zip(answers) {
+        assert_eq!(policy.decide(group, &name("a.example")).answer, answer);
+    }
+    assert_eq!(policy.decide(7, &name("a.example")).answer, BlockAnswer::NoData, "that of the group");
+    assert_eq!(policy.decide(8, &name("a.example")).action, Action::Allow);
+}
+
+#[test]
+fn contradictions_and_unknown_groups_are_refused() {
+    let write = |rules: &[(&str, bool, Rule)]| {
+        let mut compiler = Compiler::new(OPEN);
+        compiler.add_group(OPEN).expect("room");
+        for (text, below, rule) in rules {
+            compiler.add_rule(&name(text), *below, *rule);
+        }
+        compiler.write(&Place::new().0)
+    };
+    let (allow, block) = (rule(&[0, 1], Action::Allow), rule(&[1], Action::Block));
+    let contradiction = write(&[("a.example", true, allow), ("b.example", true, block), ("A.example", true, block)]);
+    assert!(matches!(contradiction, Err(CompileError::Contradiction(0, 2))), "{contradiction:?}");
+    assert!(write(&[("a.example", true, rule(&[0], Action::Allow)), ("a.example", true, block)]).is_ok());
+    assert!(write(&[("a.example", true, allow), ("a.example", false, block)]).is_ok(), "not the same names");
+    assert!(matches!(write(&[("a.example", true, rule(&[2], Action::Allow))]), Err(CompileError::Unknown(_))));
+    assert!(Compiler::new(OPEN).add_network([10, 0, 0, 0].into(), 8, 1).is_err());
+    assert!(Compiler::new(OPEN).add_network([10, 0, 0, 0].into(), 33, 0).is_err());
+}
+
+#[test]
+fn the_longest_prefix_decides() {
+    let mut compiler = Compiler::new(OPEN);
+    for (group, network, prefix) in
+        [(1, "10.0.0.0", 8), (2, "10.1.0.0", 16), (3, "10.1.2.3", 32), (4, "fd00::", 8), (5, "fd00:0:0:1::", 64)]
+    {
+        assert_eq!(compiler.add_group(OPEN).expect("room"), group);
+        compiler.add_network(network.parse().expect("an address"), prefix, group).expect("known");
+    }
+    let (_place, policy) = finish(compiler);
+    for (address, group) in [
+        ("10.9.9.9", 1),
+        ("10.1.9.9", 2),
+        ("10.1.2.3", 3),
+        ("::ffff:10.1.2.3", 3),
+        ("fd00:0:0:2::1", 4),
+        ("fd00:0:0:1::1", 5),
+        ("192.168.1.1", 0),
+        ("2001:db8::1", 0),
+    ] {
+        assert_eq!(policy.group(address.parse().expect("an address")), group, "{address}");
+    }
 }
 
 proptest! {

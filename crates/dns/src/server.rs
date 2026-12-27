@@ -9,10 +9,11 @@ use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use pacod_gate_policy::{Action, BlockAnswer, Cause, Policy};
 use pacod_gate_resolver::forward::Forwarder;
 use pacod_gate_resolver::upstream::{Ask, Upstream};
 use pacod_gate_sys::socket::{self, Batch, Peer, RECEIVE, SEND};
-use pacod_gate_wire::{MAX_MESSAGE, Query, qtype, rcode};
+use pacod_gate_wire::{Header, MAX_MESSAGE, Name, Query, Question, Records, qtype, rcode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -51,6 +52,8 @@ pub struct Settings {
     pub rate: u32,
     /// Number of threads.
     pub workers: usize,
+    /// What is blocked. Without a policy, nothing is.
+    pub policy: Option<Arc<Policy>>,
 }
 
 impl Default for Settings {
@@ -63,6 +66,7 @@ impl Default for Settings {
             cache: 4 << 20,
             rate: 1000,
             workers: cores.min(2),
+            policy: None,
         }
     }
 }
@@ -71,6 +75,7 @@ impl Default for Settings {
 pub struct Server {
     addresses: Vec<SocketAddr>,
     stop: Option<watch::Sender<()>>,
+    policy: watch::Sender<Option<Arc<Policy>>>,
     threads: Vec<JoinHandle<io::Result<()>>>,
 }
 
@@ -80,7 +85,8 @@ impl Server {
         let forwarder = Arc::new(Forwarder::new(settings.cache, Upstream::new(settings.upstream.iter().copied())));
         let clients: Arc<[Network]> = settings.clients.clone().into();
         let (stop, stopped) = watch::channel(());
-        let mut server = Server { addresses: Vec::new(), stop: Some(stop), threads: Vec::new() };
+        let (policy, _) = watch::channel(settings.policy.clone());
+        let mut server = Server { addresses: Vec::new(), stop: Some(stop), policy, threads: Vec::new() };
         // With port 0, the first worker finds a free port and the others use the same.
         for &address in &settings.listen {
             server.addresses.push(socket::bind(address)?.local_addr()?);
@@ -90,8 +96,8 @@ impl Server {
                 server.addresses.iter().map(|&address| Ok((socket::bind(address)?, socket::listen(address)?)));
             let sockets = sockets.collect::<io::Result<Vec<_>>>()?;
             let (forwarder, clients, stopped) = (forwarder.clone(), clients.clone(), stopped.clone());
-            let rate = settings.rate;
-            let run = move || work(sockets, forwarder, clients, rate, stopped);
+            let (rate, policy) = (settings.rate, server.policy.subscribe());
+            let run = move || work(sockets, Worker::new(forwarder, clients, rate, policy), stopped);
             server.threads.push(thread::Builder::new().name(format!("dns-{number}")).spawn(run)?);
         }
         Ok(server)
@@ -100,6 +106,11 @@ impl Server {
     /// The addresses in use, with the real port where 0 was given.
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    /// Uses another policy from the next query on. Queries in progress are not disturbed.
+    pub fn activate(&self, policy: Arc<Policy>) {
+        self.policy.send_replace(Some(policy));
     }
 
     /// Waits until a thread ends, which happens only after an error.
@@ -123,15 +134,9 @@ impl Drop for Server {
 type Sockets = Vec<(StdUdpSocket, StdListener)>;
 
 /// Runs one thread until the server is dropped.
-fn work(
-    sockets: Sockets,
-    forwarder: Arc<Forwarder>,
-    clients: Arc<[Network]>,
-    rate: u32,
-    mut stopped: watch::Receiver<()>,
-) -> io::Result<()> {
+fn work(sockets: Sockets, worker: Worker, mut stopped: watch::Receiver<()>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let worker = Rc::new(Worker::new(forwarder, clients, rate));
+    let worker = Rc::new(worker);
     LocalSet::new().block_on(&runtime, async move {
         let mut loops = JoinSet::new();
         for (udp, tcp) in sockets {
@@ -153,6 +158,7 @@ fn work(
 struct Worker {
     forwarder: Arc<Forwarder>,
     clients: Arc<[Network]>,
+    policy: RefCell<watch::Receiver<Option<Arc<Policy>>>>,
     limit: RefCell<RateLimit>,
     /// Room for a stored answer before it is adapted to the client.
     stored: RefCell<Box<[u8; STORED]>>,
@@ -171,10 +177,16 @@ enum Next {
 }
 
 impl Worker {
-    fn new(forwarder: Arc<Forwarder>, clients: Arc<[Network]>, rate: u32) -> Worker {
+    fn new(
+        forwarder: Arc<Forwarder>,
+        clients: Arc<[Network]>,
+        rate: u32,
+        policy: watch::Receiver<Option<Arc<Policy>>>,
+    ) -> Worker {
         Worker {
             forwarder,
             clients,
+            policy: RefCell::new(policy),
             limit: RefCell::new(RateLimit::new(rate)),
             stored: RefCell::new(Box::new([0; STORED])),
             late: RefCell::default(),
@@ -222,7 +234,9 @@ impl Worker {
         spawn_local(async move {
             let _place = place;
             let mut out = [0; SEND];
-            let Some(length) = self.ask(&request, &query, Transport::Udp, &mut out).await else { return };
+            let Some(length) = self.ask(&request, peer.remote.ip(), &query, Transport::Udp, &mut out).await else {
+                return;
+            };
             let mut late = self.late.borrow_mut();
             late.push(peer, |buffer| {
                 buffer[..length].copy_from_slice(&out[..length]);
@@ -271,7 +285,7 @@ impl Worker {
                 Next::Ignore => return Ok(()),
                 Next::Ask(query) => {
                     let Some(_place) = self.waiting.enter(client(address)) else { return Ok(()) };
-                    match self.ask(&request, &query, Transport::Tcp, &mut out[2..]).await {
+                    match self.ask(&request, address, &query, Transport::Tcp, &mut out[2..]).await {
                         Some(length) => length,
                         None => return Ok(()),
                     }
@@ -307,10 +321,17 @@ impl Worker {
             (1, _) => {}
             _ => return reply(answer::empty(request, &query, rcode::REFUSED, out)),
         }
+        let judge = self.judge(address);
+        if let Some(blocked) = judge.question(&query.question.name) {
+            return reply(answer::blocked(request, &query, blocked, out));
+        }
         let mut stored = self.stored.borrow_mut();
         match self.forwarder.stored(&ask(&query), &mut stored[..]) {
             Some(hit) if !hit.stale => {
                 let stored = &mut stored[..hit.length];
+                if let Some(blocked) = judge.answer(&query.question.name, stored) {
+                    return reply(answer::blocked(request, &query, blocked, out));
+                }
                 reply(answer::finish(request, &query, transport, stored, hit.age, u32::MAX, out))
             }
             _ => Next::Ask(Box::new(query)),
@@ -318,24 +339,77 @@ impl Worker {
     }
 
     /// Asks upstream. Without an answer from there, an ended one is better than none.
-    async fn ask(&self, request: &[u8], query: &Query, transport: Transport, out: &mut [u8]) -> Option<usize> {
+    async fn ask(
+        &self,
+        request: &[u8],
+        address: IpAddr,
+        query: &Query,
+        transport: Transport,
+        out: &mut [u8],
+    ) -> Option<usize> {
         let ask = ask(query);
         let reply = self.forwarder.ask(ask).await;
         if let Some(reply) = reply.as_ref().filter(|reply| matches!(reply.info.rcode, 0 | 3)) {
             let mut stored = reply.message.clone();
+            // With the policy of this moment, which may be newer than the question.
+            if let Some(blocked) = self.judge(address).answer(&query.question.name, &stored) {
+                return answer::blocked(request, query, blocked, out);
+            }
             return answer::finish(request, query, transport, &mut stored, 0, u32::MAX, out);
         }
         let mut stored = self.stored.borrow_mut();
         if let Some(hit) = self.forwarder.stored(&ask, &mut stored[..]) {
             let stored = &mut stored[..hit.length];
+            if let Some(blocked) = self.judge(address).answer(&query.question.name, stored) {
+                return answer::blocked(request, query, blocked, out);
+            }
             return answer::finish(request, query, transport, stored, 0, STALE, out);
         }
         let code = reply.map_or(rcode::SERVFAIL, |reply| reply.info.rcode);
         answer::empty(request, query, code, out)
     }
 
+    fn judge(&self, address: IpAddr) -> Judge {
+        // Copies a pointer; the lock behind it is held only for that moment.
+        let policy = self.policy.borrow().borrow().clone();
+        let group = policy.as_ref().map_or(0, |policy| policy.group(address));
+        Judge { policy, group }
+    }
+
     fn is_client(&self, address: IpAddr) -> bool {
         self.clients.iter().any(|network| network.contains(address))
+    }
+}
+
+/// The policy for one client.
+struct Judge {
+    policy: Option<Arc<Policy>>,
+    group: u8,
+}
+
+impl Judge {
+    /// The answer if this name is blocked.
+    fn question(&self, name: &Name) -> Option<BlockAnswer> {
+        let decision = self.policy.as_ref()?.decide(self.group, name);
+        (decision.action == Action::Block).then_some(decision.answer)
+    }
+
+    /// The answer if a CNAME leads to a blocked name. Whoever allows a name by an own rule or an
+    /// allowing list means the page behind it, so its targets are not examined.
+    fn answer(&self, name: &Name, message: &[u8]) -> Option<BlockAnswer> {
+        let policy = self.policy.as_ref()?;
+        if policy.decide(self.group, name).cause != Cause::Default {
+            return None;
+        }
+        let (header, question) = (Header::parse(message).ok()?, Question::parse(message).ok()?);
+        Records::new(message, question.end, header.counts[1].into())
+            .flatten()
+            .filter(|record| record.rtype == qtype::CNAME)
+            .filter_map(|record| Name::parse(message, record.data.start).ok())
+            .map(|(target, _)| policy.decide(self.group, &target))
+            // A strict group allows a name, not the servers it points to: only rules and lists count.
+            .find(|decision| decision.action == Action::Block && decision.cause != Cause::Default)
+            .map(|decision| decision.answer)
     }
 }
 
@@ -411,9 +485,22 @@ mod tests {
         message
     }
 
+    /// A policy that blocks bad.example.
+    fn policy() -> Arc<Policy> {
+        use pacod_gate_policy::{Compiler, Group};
+        let path = std::env::temp_dir().join(format!("pacod-gate-worker-{}", std::process::id()));
+        let group = Group { allow: 0, block: 1, default: Action::Allow, answer: BlockAnswer::Null };
+        let mut compiler = Compiler::new(group);
+        compiler.add(0, &Name::from_text("bad.example").expect("valid"), true);
+        compiler.write(&path).expect("written");
+        let policy = Policy::open(&path).expect("sound");
+        std::fs::remove_file(&path).expect("removed");
+        Arc::new(policy)
+    }
+
     /// Gate of phase 1. Upstream is a socket of this test, so a real answer goes into the cache.
     #[test]
-    fn a_cached_query_allocates_nothing() {
+    fn cached_and_blocked_queries_allocate_nothing() {
         let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
         let address = upstream.local_addr().expect("an address");
         thread::spawn(move || {
@@ -428,17 +515,21 @@ mod tests {
             upstream.send_to(&answer[..length], client).expect("sent");
         });
         let forwarder = Arc::new(Forwarder::new(1 << 20, Upstream::new([address])));
-        let worker = Worker::new(forwarder, Network::private().into(), 0);
+        let worker = Worker::new(forwarder, Network::private().into(), 0, watch::channel(Some(policy())).1);
         let request = query("www.example.com");
+        let blocked = query("www.bad.example");
         let mut out = [0; SEND];
         let from = IpAddr::from([127, 0, 0, 1]);
         let Next::Ask(first) = worker.handle(&request, from, Transport::Udp, &mut out) else { panic!("not stored") };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-        let expected = runtime.block_on(worker.ask(&request, &first, Transport::Udp, &mut out)).expect("an answer");
+        let expected =
+            runtime.block_on(worker.ask(&request, from, &first, Transport::Udp, &mut out)).expect("an answer");
         let count = allocations(|| {
             for _ in 0..1000 {
                 let next = worker.handle(&request, from, Transport::Udp, &mut out);
                 assert!(matches!(next, Next::Reply(length) if length == expected));
+                let next = worker.handle(&blocked, from, Transport::Udp, &mut out);
+                assert!(matches!(next, Next::Reply(_)));
             }
         });
         assert_eq!(count, 0);

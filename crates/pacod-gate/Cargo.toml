@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 pacod-gate-dns.workspace = true
+pacod-gate-policy.workspace = true

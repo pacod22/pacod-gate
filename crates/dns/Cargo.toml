@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pacod-gate-policy.workspace = true
 pacod-gate-resolver.workspace = true
 pacod-gate-sys.workspace = true
 pacod-gate-wire.workspace = true

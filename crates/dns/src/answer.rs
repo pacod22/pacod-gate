@@ -1,10 +1,15 @@
-use pacod_gate_wire::{Error, HEADER, Header, Query, patch, qtype, rcode};
+use pacod_gate_policy::BlockAnswer;
+use pacod_gate_wire::{Builder, Error, HEADER, Header, Query, patch, qtype, rcode};
 
 /// Size of UDP answers that every client understands.
 const CLASSIC: usize = 512;
 /// Size of UDP answers that is announced and never exceeded.
 pub(crate) const UDP: usize = pacod_gate_sys::socket::SEND;
 const EDNS: usize = 11;
+/// Lifetime of blocking answers in seconds, so that a change of the rules is noticed soon.
+const BLOCKED: u32 = 2;
+/// Extended DNS Error 15, "Blocked" (RFC 8914), as an EDNS option.
+const BLOCKED_OPTION: [u8; 6] = [0, 15, 0, 2, 0, 15];
 
 /// How an answer reaches the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +66,41 @@ pub(crate) fn any(request: &[u8], query: &Query, out: &mut [u8]) -> Option<usize
     out.get_mut(end..end + record.len())?.copy_from_slice(record);
     out[7] = 1;
     close(query, rcode::NOERROR, false, 0, end + record.len(), out)
+}
+
+/// The answer to a blocked query. `None`: no answer at all.
+pub(crate) fn blocked(request: &[u8], query: &Query, answer: BlockAnswer, out: &mut [u8]) -> Option<usize> {
+    let question = request.get(HEADER..query.question.end)?;
+    let mut builder = Builder::new(out, query.header.id, 0, question).ok()?;
+    let (v4, v6) = match answer {
+        BlockAnswer::Null => (Some([0; 4]), Some([0; 16])),
+        BlockAnswer::Address(v4, v6) => (Some(v4.octets()), Some(v6.octets())),
+        BlockAnswer::AddressV4(v4) => (Some(v4.octets()), None),
+        BlockAnswer::NoData | BlockAnswer::NxDomain | BlockAnswer::Refused => (None, None),
+        BlockAnswer::Drop => return None,
+    };
+    let address = match query.question.qtype {
+        qtype::A => v4.as_ref().map(|address| &address[..]),
+        qtype::AAAA => v6.as_ref().map(|address| &address[..]),
+        _ => None,
+    };
+    if let Some(address) = address {
+        let (name, qtype) = (&query.question.name, query.question.qtype);
+        builder.record(1, name, qtype, 1, BLOCKED, |data| data.bytes(address)).ok()?;
+    }
+    let code = match answer {
+        BlockAnswer::NxDomain => rcode::NXDOMAIN,
+        BlockAnswer::Refused => rcode::REFUSED,
+        _ => rcode::NOERROR,
+    };
+    let mut length = close(query, code, false, 0, builder.finish(), out)?;
+    if query.edns.is_some() {
+        out.get_mut(length..length + BLOCKED_OPTION.len())?.copy_from_slice(&BLOCKED_OPTION);
+        // The EDNS record is the last one, and its length stands at its end.
+        out[length - 1] = BLOCKED_OPTION.len() as u8;
+        length += BLOCKED_OPTION.len();
+    }
+    Some(length)
 }
 
 /// The answer to something that is not a proper query. `None`: no answer at all.

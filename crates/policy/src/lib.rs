@@ -3,9 +3,15 @@
 
 mod compile;
 mod file;
+mod model;
 
-pub use compile::Compiler;
+pub use compile::{CompileError, Compiler};
 pub use file::{Error, Lists, Policy};
+pub use model::{Action, BlockAnswer, Cause, Decision, Group, Rule};
 
 /// Most lists in one policy.
 pub const MAX_LISTS: usize = 64;
+/// Most client groups in one policy.
+pub const MAX_GROUPS: usize = 256;
+/// The group of all clients that no network names. Every policy has it.
+pub const DEFAULT_GROUP: u8 = 0;
