@@ -15,3 +15,7 @@ Backups are encrypted with `ring`, which PLAN.md names, not with `chacha20poly13
 ## Consequence
 
 The size effect of each crate is measured when it enters the program. Any other new crate needs a new question.
+
+## Measured size
+
+Static program for aarch64: 921,896 bytes before work package 3.1, 1,380,704 bytes after it. The 458,808 bytes contain `serde`, `toml`, the schema, the list parsers and the version store together.
