@@ -7,8 +7,8 @@ pub const MAX_MESSAGE: usize = 1500;
 /// Shortest answer: some old devices ignore shorter ones, as BOOTP had this size.
 const MIN_REPLY: usize = 300;
 /// The part before the options, with the cookie.
-const HEAD: usize = 240;
-const COOKIE: [u8; 4] = [99, 130, 83, 99];
+pub(crate) const HEAD: usize = 240;
+pub(crate) const COOKIE: [u8; 4] = [99, 130, 83, 99];
 /// Where the fields for the name of the server and for a file are. Options can go on there.
 const SERVER_NAME: std::ops::Range<usize> = 44..108;
 const FILE: std::ops::Range<usize> = 108..236;
@@ -132,16 +132,7 @@ impl Message {
         if head[..4] != [1, 1, 6, 0] || head[24..28] != [0; 4] || head[236..] != COOKIE {
             return None;
         }
-        let mut found = Options::default();
-        found.read(options)?;
-        // Only the options themselves can say so, not what is read then.
-        let overload = found.overload;
-        if overload & 1 != 0 {
-            found.read(&head[FILE])?;
-        }
-        if overload & 2 != 0 {
-            found.read(&head[SERVER_NAME])?;
-        }
+        let found = Options::all(head, options)?;
         let mac: Mac = *head[28..].first_chunk()?;
         // Not a single device: such an address would send the answer to many.
         if mac[0] & 1 != 0 || mac == [0; 6] {
@@ -194,6 +185,15 @@ pub fn is_refused(name: &str) -> bool {
     matches!(name, "wpad" | "isatap" | "autoconf" | "autodiscover" | "localhost")
 }
 
+/// The server that an answer names. `None` if this is no answer of a server.
+pub(crate) fn read_server(bytes: &[u8]) -> Option<Option<Ipv4Addr>> {
+    let (head, options) = bytes.split_first_chunk::<HEAD>()?;
+    if head[..3] != [2, 1, 6] || head[236..] != COOKIE {
+        return None;
+    }
+    crate::search::named(Options::all(head, options)?)
+}
+
 /// `Some(None)` for a missing address, `None` for a wrong one.
 fn optional(bytes: Option<Vec<u8>>) -> Option<Option<Ipv4Addr>> {
     match bytes {
@@ -211,10 +211,10 @@ fn one(bytes: &[u8]) -> Option<u8> {
 
 /// The options that matter. One that is there several times is one long option (RFC 3396).
 #[derive(Default)]
-struct Options {
-    kind: Option<Vec<u8>>,
+pub(crate) struct Options {
+    pub(crate) kind: Option<Vec<u8>>,
     requested: Option<Vec<u8>>,
-    server: Option<Vec<u8>>,
+    pub(crate) server: Option<Vec<u8>>,
     id: Option<Vec<u8>>,
     name: Option<Vec<u8>>,
     wanted: Option<Vec<u8>>,
@@ -224,6 +224,21 @@ struct Options {
 }
 
 impl Options {
+    /// All options of a message.
+    fn all(head: &[u8; HEAD], options: &[u8]) -> Option<Options> {
+        let mut found = Options::default();
+        found.read(options)?;
+        // Only the options themselves can say so, not what is read then.
+        let overload = found.overload;
+        if overload & 1 != 0 {
+            found.read(&head[FILE])?;
+        }
+        if overload & 2 != 0 {
+            found.read(&head[SERVER_NAME])?;
+        }
+        Some(found)
+    }
+
     /// Reads one field with options. `None` if one of them is cut off.
     fn read(&mut self, mut rest: &[u8]) -> Option<()> {
         while let [number, more @ ..] = rest {

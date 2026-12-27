@@ -42,7 +42,8 @@ pub fn import(export: Export, base: &str, fresh: bool) -> Result<Imported, Probl
     }
     let leases = export.leases.map_or(0, |text| text.lines().filter(|line| !line.trim().is_empty()).count());
     if leases > 0 {
-        plan.leave(format!("{leases} DHCP leases"), "this version has no DHCP server yet");
+        let what = "take them over with: pacod-gate leases import <file>, before the DHCP server starts here";
+        plan.leave(format!("{leases} DHCP leases"), what);
     }
     plan.carry_out(base, fresh)
 }
@@ -288,6 +289,13 @@ fn toml(plan: &mut Plan, text: &str) -> Result<(), String> {
     if take("dns.domain.local") == true && !domain.is_empty() && !known {
         plan.local.push(("zone", json!({"name": domain}), format!("own domain {domain}")));
     }
+    let why = if settings.get("dhcp.active") == Some(&Json::Bool(true)) {
+        "this setting is not taken over"
+    } else {
+        "the DHCP server of Pi-hole is switched off"
+    };
+    super::dhcp::dhcp(plan, &mut settings, &domain);
+    let mut take = |key: &str| settings.remove(key).unwrap_or_default();
     local_differences(plan, &domain);
     match take("dns.blocking.mode").as_str() {
         None | Some("NULL") => {}
@@ -312,7 +320,7 @@ fn toml(plan: &mut Plan, text: &str) -> Result<(), String> {
         if key.starts_with("webserver.api.") && is_secret(&key) {
             plan.leave(key, "logins are not taken over; make users with: pacod-gate user code <name>");
         } else if key.starts_with("dhcp.") {
-            plan.leave(shown(&key, &value), "this version has no DHCP server yet");
+            plan.leave(shown(&key, &value), why);
         } else {
             plan.leave(shown(&key, &value), "this setting is not taken over");
         }

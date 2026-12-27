@@ -17,7 +17,7 @@
 - Pi-hole 6 only. Version 5 has another format; an update there comes first.
 - The export must be unpacked before. The program reads no ZIP files.
 - There is no page for it in the web UI.
-- Leases and settings of DHCP are only reported; they belong to phase 7.
+- Leases and settings of DHCP: see ADR 0045. Those of AdGuard Home are only reported.
 - Whoever starts the command reads the files with their own rights, usually as `root`, and without the sandbox. The readers contain no `unsafe` code. Only files from an own installation should be used.
 - `apply` downloads all lists. If one no longer exists, it says which, and changes nothing.
 

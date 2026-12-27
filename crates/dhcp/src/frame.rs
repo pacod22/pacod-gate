@@ -16,6 +16,11 @@ pub const ARP: usize = 28;
 /// A packet from the server to a device, without the part for Ethernet. `None` if the content is too long
 /// for one packet.
 pub fn packet(from: Ipv4Addr, to: Ipv4Addr, content: &[u8]) -> Option<Vec<u8>> {
+    packet_between((from, SERVER_PORT), (to, CLIENT_PORT), content)
+}
+
+/// The same with any ports.
+pub(crate) fn packet_between(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), content: &[u8]) -> Option<Vec<u8>> {
     let length = u16::try_from(IP + UDP + content.len()).ok()?;
     let udp = length - IP as u16;
     let mut out = Vec::with_capacity(length.into());
@@ -23,13 +28,13 @@ pub fn packet(from: Ipv4Addr, to: Ipv4Addr, content: &[u8]) -> Option<Vec<u8>> {
     out.extend([0x45, 0xc0]);
     out.extend(length.to_be_bytes());
     out.extend([0, 0, 0x40, 0, 64, 17, 0, 0]);
-    out.extend(from.octets());
-    out.extend(to.octets());
+    out.extend(from.0.octets());
+    out.extend(to.0.octets());
     let sum = checksum(0, &out);
     out[10..12].copy_from_slice(&sum.to_be_bytes());
 
-    out.extend(SERVER_PORT.to_be_bytes());
-    out.extend(CLIENT_PORT.to_be_bytes());
+    out.extend(from.1.to_be_bytes());
+    out.extend(to.1.to_be_bytes());
     out.extend(udp.to_be_bytes());
     out.extend([0, 0]);
     out.extend(content);

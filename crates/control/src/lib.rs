@@ -39,7 +39,8 @@ pub use audit::{Action, Actor, AuditError, Audited, Entry, MAX_ENTRIES, Shown};
 #[cfg(fuzzing)]
 pub use backup::fuzz_backup;
 pub use backup::{
-    MAX_BACKUP, MAX_LEASE_FILE, Origin, RESTORED_LEASES, Restored, Summary, backup_order, has_newer_lists, read_backup,
+    ImportedLeases, MAX_BACKUP, MAX_LEASE_FILE, Origin, RESTORED_LEASES, Restored, Summary, backup_order,
+    has_newer_lists, read_backup,
 };
 pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};

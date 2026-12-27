@@ -17,6 +17,9 @@ ip link set lo up
 ip link add lan0 type bridge
 ip link set lan0 address 02:00:00:00:00:01 up
 ip addr add 10.77.0.1/24 dev lan0
+# Without any device, a bridge has no connection, and then the server cannot search for others.
+ip link add p-switch type veth peer name switch
+ip link set p-switch master lan0 up; ip link set switch up
 device() {
 	ip netns add "$1"
 	ip link add "p-$1" type veth peer name eth0 netns "$1"

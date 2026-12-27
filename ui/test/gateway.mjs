@@ -2,7 +2,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { createSocket } from 'node:dgram';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createTlsServer } from 'node:https';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -167,6 +167,15 @@ ${more}`;
 			/** What `control` has written. */
 			said: control.said,
 			url: `https://gate.test:${api}`,
+			/** Answers as the DHCP process, which needs Linux and rights that a test does not have. */
+			async dhcp(answers) {
+				const server = createServer((stream) => {
+					stream.on('error', () => {}).once('data', (line) => stream.end(JSON.stringify({ Ok: answers[JSON.parse(line).command] })));
+				});
+				mkdirSync(join(state, 'dhcp'), { recursive: true });
+				await new Promise((done) => server.listen(join(state, 'dhcp/socket'), done));
+				running.push({ stop: () => server.close() });
+			},
 			code: async (name, role) => /^code for [^:]+: (\S+)/.exec(await command('user', 'code', name, '--role', role))[1],
 			/** Sends queries and waits for all answers. */
 			async ask(queries) {

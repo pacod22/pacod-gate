@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::net::IpAddr;
 
 use pacod_gate_config::{MAX_CONFIG, query_type, type_name};
+use pacod_gate_dhcp::dnsmasq;
 use pacod_gate_qlog::Status;
 use pacod_gate_wire::Name;
 
@@ -76,6 +77,8 @@ pub enum Call {
     Devices,
     /// `GET /v1/dhcp/leases`: current and fixed addresses of devices.
     Leases,
+    /// `POST /v1/dhcp/leases`: takes over the leases of Pi-hole. The body is its file `dhcp.leases`.
+    ImportLeases,
     /// `POST /v1/backup`: one encrypted file. The body is a line with the passphrase.
     Backup,
     /// `POST /v1/restore`: the same line, and then the file.
@@ -228,6 +231,7 @@ impl Call {
             ("GET", "/v1/findings") => Call::Findings,
             ("GET", "/v1/devices") => Call::Devices,
             ("GET", "/v1/dhcp/leases") => Call::Leases,
+            ("POST", "/v1/dhcp/leases") => Call::ImportLeases,
             ("POST", "/v1/backup") => Call::Backup,
             ("POST", "/v1/restore") => Call::Restore,
             ("GET", "/v1/users") => Call::Users,
@@ -272,7 +276,7 @@ impl Call {
             | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
-            | (_, "/metrics" | "/v1/backup" | "/v1/restore" | "/v1/debug-report") => {
+            | (_, "/metrics" | "/v1/dhcp/leases" | "/v1/backup" | "/v1/restore" | "/v1/debug-report") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
             _ => return Err(Failure::new(404, "there is nothing at this address")),
@@ -296,6 +300,7 @@ impl Call {
             Call::Config | Call::Check | Call::Apply { .. } | Call::Rollback { .. } => (Role::Administrator, false),
             // It shows how the configuration is built, but no text of it.
             Call::Settings | Call::Edit { .. } | Call::DebugReport => (Role::Administrator, false),
+            Call::ImportLeases => (Role::Administrator, false),
             // It contains the differences of configurations.
             Call::Users | Call::Apps | Call::Audit { .. } => (Role::Administrator, false),
             Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit => (Role::Administrator, true),
@@ -330,6 +335,7 @@ impl Call {
             Call::Check | Call::Apply { .. } => MAX_CONFIG,
             Call::Edit { .. } => MAX_EDIT,
             Call::Backup => MAX_ORDER,
+            Call::ImportLeases => dnsmasq::MAX_LEASES,
             // With a large one, the rest goes to the disk.
             Call::Restore => MAX_ORDER + MAX_BACKUP as usize,
             _ => 0,
@@ -388,6 +394,7 @@ impl Call {
             Call::Findings => out.path("GET", "/v1/findings"),
             Call::Devices => out.path("GET", "/v1/devices"),
             Call::Leases => out.path("GET", "/v1/dhcp/leases"),
+            Call::ImportLeases => out.path("POST", "/v1/dhcp/leases"),
             Call::Backup => out.path("POST", "/v1/backup"),
             Call::Restore => out.path("POST", "/v1/restore"),
             Call::Users => out.path("GET", "/v1/users"),
@@ -600,6 +607,8 @@ mod tests {
             Call::Audit { before: None, limit: 7, known: None },
             Call::Audit { before: Some(9), limit: 1000, known: Some((5, "0a".repeat(32))) },
             Call::AcceptAudit,
+            Call::Leases,
+            Call::ImportLeases,
             Call::NoteFirewall(Firewall::Activate),
             Call::NoteFirewall(Firewall::Failed),
             Call::Status,

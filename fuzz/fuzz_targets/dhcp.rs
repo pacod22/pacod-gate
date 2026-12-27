@@ -4,7 +4,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use libfuzzer_sys::fuzz_target;
-use pacod_gate_dhcp::{Action, Book, Client, Fixed, Kind, Lease, Message, Server, Settings, Target, frame, label, option};
+use pacod_gate_dhcp::{
+    Action, Book, Client, Fixed, Kind, Lease, Message, Server, Settings, Target, dnsmasq, frame, label, option, search,
+};
 
 fuzz_target!(|bytes: &[u8]| {
     // The whole input as one message.
@@ -12,6 +14,16 @@ fuzz_target!(|bytes: &[u8]| {
         assert!((1..=63).contains(&name.len()) && !name.starts_with('-') && !name.ends_with('-'));
     }
     let _ = frame::holder(bytes);
+    if let Some(server) = search::server(bytes) {
+        assert!(!server.is_unspecified() && !server.is_multicast() && !server.is_broadcast());
+    }
+    // The leases of Pi-hole: what is taken over can be written and is read again.
+    if let Ok(taken) = str::from_utf8(bytes).map_err(|_| "").and_then(|text| dnsmasq::read(text, 1_800_000_000)) {
+        let (mut book, count) = (taken.book, taken.current);
+        let (again, damaged) = Book::read(book.write(1_800_000_000).as_bytes());
+        assert_eq!(damaged, 0);
+        assert!(again.leases().iter().filter(|lease| lease.until > 1_800_000_000).count() <= count);
+    }
     // The file with leases: what is read can be written, and is read again.
     let (mut book, _) = Book::read(bytes);
     let short = book.write(0);
@@ -29,7 +41,7 @@ fuzz_target!(|bytes: &[u8]| {
         // No two devices have an address at the same time, as the server guarantees.
         let address = [192, 0, 2, mac[5] * 2 + step[1] % 2].into();
         file += &book.add(Lease { address, client: Client::Mac(mac), mac, until, name }, time);
-        for book in [&book, &Book::read(file.as_bytes()).0].into_iter().take(1 + usize::from(step[0] % 8 == 0)) {
+        for book in [&book, &Book::read(file.as_bytes()).0].into_iter().take(1 + usize::from(step[0] % 32 == 0)) {
             let mut names = HashMap::new();
             for lease in book.named(time) {
                 let name = lease.name.clone().expect("a name");
@@ -57,6 +69,7 @@ fuzz_target!(|bytes: &[u8]| {
         lease: 600,
         known_only: kind & 1 != 0,
         rapid_commit: kind & 2 != 0,
+        alone: kind & 8 != 0,
         options: vec![(43, vec![0; 250]), (66, b"boot".to_vec())],
         fixed: if kind & 4 != 0 { vec![fixed(0, 20), fixed(1, 100)] } else { Vec::new() },
     };

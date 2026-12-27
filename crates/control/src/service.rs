@@ -372,6 +372,7 @@ impl Service {
             Call::Findings => json(&self.findings()?, out),
             Call::Devices => json(&self.overview()?, out),
             Call::Leases => json(&self.leases()?, out),
+            Call::ImportLeases => json(&self.import_leases(by, body)?, out),
             Call::Backup => self.back_up(by, body, out),
             Call::Restore => json(&self.restore(by, &mut &*body)?, out),
             Call::Status => json(&self.status()?, out),
@@ -773,6 +774,20 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
         let text = format!("almost no addresses left on {interface}: {leased} of {size} are in use");
         Some(condition("dhcp-range", interface, level, text))
     };
+    let others = |range: &RangeState| {
+        let RangeState { interface, others, .. } = range;
+        let known: Vec<_> = others.iter().map(ToString::to_string).collect();
+        let known = known.join(", ");
+        let (level, text) = match range {
+            _ if others.is_empty() => return None,
+            RangeState { waits: true, .. } => {
+                let what = "stop it, or set with_others = true";
+                (Severity::Error, format!("no addresses on {interface}: another DHCP server answers ({known}); {what}"))
+            }
+            _ => (Severity::Warning, format!("another DHCP server answers on {interface}: {known}")),
+        };
+        Some(condition("dhcp-others", interface, level, text))
+    };
     let flood = |range: &RangeState| {
         let text = format!("too many new devices at once on {}: only some of them get an address", range.interface);
         range.limited.then(|| condition("dhcp-flood", &range.interface, Severity::Warning, text))
@@ -790,6 +805,7 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
         .chain(ranges().filter_map(wrong6))
         .chain(ranges().filter_map(full))
         .chain(ranges().filter_map(flood))
+        .chain(ranges().filter_map(others))
         .collect()
 }
 
@@ -864,5 +880,31 @@ impl Names<'_> {
             }
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions_of_the_dhcp_server() {
+        let kinds = |range: RangeState| -> Vec<(&str, Severity)> {
+            let state = DhcpState { ranges: vec![range], ..DhcpState::default() };
+            addresses(true, Some(&state)).into_iter().map(|found| (found.kind, found.level)).collect()
+        };
+        let range = RangeState { interface: "eth0".into(), size: 100, ..RangeState::default() };
+        let others = vec![[192, 0, 2, 1].into()];
+        assert_eq!(kinds(range.clone()), []);
+        assert_eq!(kinds(RangeState { leased: 89, ..range.clone() }), []);
+        assert_eq!(kinds(RangeState { leased: 90, ..range.clone() }), [("dhcp-range", Severity::Warning)]);
+        assert_eq!(kinds(RangeState { leased: 100, ..range.clone() }), [("dhcp-range", Severity::Error)]);
+        // The search itself is no reason for a message, only what it finds.
+        assert_eq!(kinds(RangeState { waits: true, size: 0, ..range.clone() }), []);
+        let found = RangeState { waits: true, size: 0, others: others.clone(), ..range.clone() };
+        assert_eq!(kinds(found), [("dhcp-others", Severity::Error)]);
+        assert_eq!(kinds(RangeState { others, ..range }), [("dhcp-others", Severity::Warning)]);
+        assert_eq!(addresses(true, None).len(), 1);
+        assert!(addresses(false, None).is_empty());
     }
 }

@@ -381,3 +381,72 @@ fn names_for_groups_and_lists() {
     assert_eq!(title_of("https://www.a.example/x/hosts.txt?y=1#z"), "a.example-hosts");
     assert_eq!(title_of("https://a.example/"), "a.example");
 }
+
+#[test]
+fn the_dhcp_server_of_pihole() {
+    let text = |more: &str| {
+        format!(
+            "[dns]\ninterface = \"eth1\" ### CHANGED, default = \"\"\n[dns.domain]\nname = \"lan\"\nlocal = true\n\
+             [dhcp]\nactive = true ### CHANGED, default = false\nstart = \"192.168.1.100\"\nend = \"192.168.1.200\"\n{more}\n"
+        )
+    };
+    let import = |text: &str, base: &str| {
+        pihole::import(Export { settings: Some(text), ..Export::default() }, base, false).expect("possible")
+    };
+    let first = text(
+        r#"router = "192.168.1.1"
+leaseTime = "1w"
+rapidCommit = true
+ipv6 = true ### CHANGED, default = false
+logging = true ### CHANGED, default = false
+hosts = ["02:00:00:00:00:01,192.168.1.10,NAS.lan,24h", "id:printer,192.168.1.11", "id:01:02:03,192.168.1.12,cam",
+  "02:00:00:00:00:02,id:*,set:x,192.168.1.13", "02:00:00:00:00:03,laptop", "02:00:00:00:00:04,ignore",
+  "02:00:00:00:00:05,02:00:00:00:00:06,192.168.1.14", "02:00:00:00:00:01,192.168.1.15",
+  "02:00:00:00:00:*,192.168.1.16", "02:00:00:00:00:07,192.168.1.17,a_b"]"#,
+    );
+    let imported = import(&first, BASE);
+    let new = settings(&imported.text).expect("correct");
+    let range = &new["dhcp"][0];
+    let wanted = [("interface", json!("eth1")), ("range", json!(["192.168.1.100", "192.168.1.200"]))];
+    for (key, value) in wanted.into_iter().chain([
+        ("router", json!("192.168.1.1")),
+        ("lease", json!("10080m")),
+        ("rapid_commit", json!(true)),
+        ("domain", json!("lan")),
+    ]) {
+        assert_eq!(range[key], value, "{key}");
+    }
+    let fixed = json!([
+        {"mac": "02:00:00:00:00:01", "address": "192.168.1.10", "name": "nas"},
+        {"id": "7072696e746572", "address": "192.168.1.11"},
+        {"id": "01:02:03", "address": "192.168.1.12", "name": "cam"},
+        {"mac": "02:00:00:00:00:02", "address": "192.168.1.13"},
+    ]);
+    assert_eq!(range["fixed"], fixed, "{:#?}", imported.left);
+    assert_eq!(new["zone"], json!([{"name": "lan", "dhcp": true, "reverse": ["192.168.1.0/24"]}]));
+    assert!(imported.taken.contains(&"1 DHCP range".into()));
+    for what in [":03,laptop", ":04,ignore", ":06,192.168.1.14", "192.168.1.15", ":*,192", "a_b", "IPv6", "logging"] {
+        assert!(is_left(&imported, what), "{what} is not in {:#?}", imported.left);
+    }
+    assert!(!is_left(&imported, "dns.interface"), "{:#?}", imported.left);
+    let different = imported.different.join("\n");
+    assert!(different.contains("192.168.1.13: without set:x") && different.contains("switch off that of Pi-hole"));
+
+    // Once more: everything is there already.
+    let again = import(&first, &imported.text);
+    assert_eq!(settings(&again.text).expect("correct"), new);
+    // What Pi-hole leaves open.
+    let imported = import(&text("leaseTime = \"\"\nignoreUnknownClients = true\n").replace("eth1", ""), BASE);
+    let new = settings(&imported.text).expect("correct");
+    assert_eq!((&new["dhcp"][0]["lease"], &new["dhcp"][0]["known_only"]), (&json!("60m"), &json!(true)));
+    let different = imported.different.join("\n");
+    assert!(different.contains("eth0 is only a guess") && different.contains("no router"), "{different}");
+    // The names of devices already belong to another zone.
+    let base = format!("{BASE}\n[[zone]]\nname = \"home.arpa\"\ndhcp = true\n");
+    let new = settings(&import(&first, &base).text).expect("correct");
+    assert_eq!(new["zone"][1], json!({"name": "lan", "reverse": ["192.168.1.0/24"]}));
+    // Switched off there: nothing is switched on here.
+    let imported = import(&first.replace("active = true", "active = false"), BASE);
+    assert!(settings(&imported.text).expect("correct")["dhcp"].is_null());
+    assert!(is_left(&imported, "switched off"));
+}

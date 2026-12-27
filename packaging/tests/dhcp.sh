@@ -173,6 +173,8 @@ range = ["10.80.0.10", "10.80.3.250"]'
 	mount -t tmpfs -o "size=1200k,mode=750,uid=$(id -u pacod-gate-dhcp),gid=$(getent group pacod-gate | cut -d: -f3)" tmpfs $root/dhcp
 	kill -9 "$(server)"
 	until_ok "a start on a small disk" test -s $root/dhcp/reserve
+	# The new directory knows nothing of the search for other servers either.
+	until_ok "the search for other servers" grep -q "^big0 " $root/dhcp/searched
 	dd if=/dev/zero of=$root/dhcp/rest bs=1k 2> /dev/null || true
 	python3 "$(dirname "$0")/dhcp-load.py" load1 100 10 6000 || fail "no addresses on a full disk"
 	[ ! -e $root/dhcp/reserve ] || fail "the disk was not full"
@@ -185,6 +187,7 @@ fi
 ip link add lan1 type bridge
 ip link set lan1 address 02:00:00:00:00:02 up
 ip addr add 10.78.0.1/24 dev lan1
+ip link add p-lan1 type veth peer name switch1; ip link set p-lan1 master lan1 up; ip link set switch1 up
 config '[[dhcp]]
 interface = "lan1"
 range = ["10.78.0.100", "10.78.0.110"]

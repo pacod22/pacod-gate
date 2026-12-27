@@ -2,6 +2,7 @@
 	import Again from './lib/Again.svelte';
 	import { app, attempt, get, link, loadConfig, logout, look, may, place, rollback } from './lib/state.svelte.js';
 	import { clean } from './lib/text.js';
+	import Addresses from './pages/Addresses.svelte';
 	import Config from './pages/Config.svelte';
 	import Entrance from './pages/Entrance.svelte';
 	import Explain from './pages/Explain.svelte';
@@ -22,6 +23,7 @@
 		{ at: 'groups', title: 'Groups and devices', page: Groups, admin: true },
 		{ at: 'rules', title: 'Rules', page: Rules, admin: true },
 		{ at: 'local', title: 'Local names', page: Local, admin: true },
+		{ at: 'addresses', title: 'Addresses', page: Addresses },
 		{ at: 'config', title: 'Configuration', page: Config, admin: true },
 		{ at: 'users', title: 'Users', page: Users, admin: true },
 		{ at: 'history', title: 'History', page: History, admin: true }

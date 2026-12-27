@@ -255,6 +255,12 @@ fn processes(out: &mut String, now: &Present) -> std::fmt::Result {
         for (number, range) in (1..=MOST).zip(&dhcp.ranges) {
             let (leased, size, works) = (range.leased, range.size, range.problem.is_none());
             writeln!(out, "dhcp {number}: works = {works}, {leased} of {size} addresses in use")?;
+            let (waits, others) = (range.waits, range.others.len());
+            writeln!(out, "dhcp {number}: waits = {waits}, other servers = {others}")?;
+            if let Some(told) = &range.ipv6 {
+                let (works, networks) = (told.problem.is_none(), told.prefixes.len());
+                writeln!(out, "dhcp {number}: works over IPv6 = {works}, {networks} networks")?;
+            }
         }
     }
     let failing = now.receivers.iter().filter(|receiver| receiver.problem.is_some()).count();

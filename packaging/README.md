@@ -39,7 +39,7 @@ Then copy the example (`/usr/share/doc/pacod-gate/examples/` or `/usr/share/paco
 
 ## DHCP server
 
-It is off after the installation: two DHCP servers in one network disturb each other. Switch off the other one first, for example in the router. The machine needs a fixed address of its own.
+It is off after the installation: two DHCP servers in one network disturb each other. Switch off the other one, for example in the router. Until then, this one gives no addresses: it searches for others first, which takes about ten seconds. The machine needs a fixed address of its own.
 
 1. Add the interface and the addresses for devices, then `pacod-gate apply <file>`:
 
@@ -89,6 +89,20 @@ dhcp = true
 Own records and fixed addresses come first. Otherwise the first device with a name keeps it as long as its lease lasts.
 
 `pacod-gate leases` shows which device has which address.
+
+If another DHCP server appears later, `pacod-gate status` and the alerts say so, and devices still get their addresses. If you want two servers in one network, set `with_others = true` for the interface; then their ranges must not overlap.
+
+### From Pi-hole
+
+So that every device keeps its address:
+
+1. In Pi-hole: Settings, Teleporter, Export. Unpack the file into a new directory.
+2. `pacod-gate import pihole <directory> > new.toml`, and read the report. In `new.toml`, check `interface` and `router` of `[[dhcp]]`.
+3. `pacod-gate apply new.toml`, and start the service as above. `pacod-gate status` now says that Pi-hole still answers.
+4. Copy the present file `/etc/pihole/dhcp.leases` from the machine with Pi-hole, because its leases often last only an hour: `pacod-gate leases import dhcp.leases`
+5. Right after that, switch off the DHCP server of Pi-hole. Within half a minute, this one begins by itself.
+
+If this machine gets the address that Pi-hole had, devices need no new DNS server either. Otherwise they learn it when they renew their lease, at the latest after the lease time of Pi-hole.
 
 With `ipv6 = true`, devices hear the DNS server and the domain over IPv6 too, by router advertisements and DHCPv6. They form their own addresses from the networks (/64) that the interface itself has, and follow within seconds if the provider changes them. This needs `[::]:53` in `server.listen`, and `fe80::/10` in `server.clients` if that list is not empty. Three things to know:
 

@@ -6,6 +6,7 @@
 //! left, also what nobody has thought of, goes into the report.
 
 pub mod adguard;
+mod dhcp;
 pub mod pihole;
 pub mod sqlite;
 pub mod yaml;
@@ -52,7 +53,7 @@ struct Plan {
     groups: Vec<PlannedGroup>,
     lists: Vec<PlannedList>,
     rules: Vec<PlannedRule>,
-    /// Entries of `zone`, `record` and `redirect`, with their description.
+    /// Entries of `zone`, `record`, `redirect` and `dhcp`, with their description.
     local: Vec<Local>,
     /// The groups for which redirections count, if not all.
     redirected: Option<BTreeSet<usize>>,
@@ -72,7 +73,7 @@ struct PlannedGroup {
     set: Map<String, Json>,
 }
 
-/// An entry of `zone`, `record` or `redirect`, with its description.
+/// An entry of `zone`, `record`, `redirect` or `dhcp`, with its description.
 type Local = (&'static str, Json, String);
 
 struct PlannedList {
@@ -183,7 +184,17 @@ impl Plan {
             if let (true, Some(groups)) = (table == "redirect", &redirected) {
                 entry["groups"] = json!(groups);
             }
-            let key = if table == "redirect" { "match" } else { "name" };
+            // Only one zone can have the names of devices.
+            if table == "zone"
+                && known["zone"].as_array().is_some_and(|all| all.iter().any(|zone| zone["dhcp"] == true))
+            {
+                entry.as_object_mut().map(|entry| entry.remove("dhcp"));
+            }
+            let key = match table {
+                "redirect" => "match",
+                "dhcp" => "interface",
+                _ => "name",
+            };
             let clash = |other: &Json| {
                 other[key].as_str().zip(entry[key].as_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
             };
@@ -210,6 +221,7 @@ impl Plan {
             ("zone", "local zone", "local zones"),
             ("record", "record", "records"),
             ("redirect", "redirection", "redirections"),
+            ("dhcp", "DHCP range", "DHCP ranges"),
         ] {
             count(added.get(table).copied().unwrap_or(0), one, many);
         }
@@ -566,7 +578,7 @@ fn together(known: &Json, entries: Vec<Local>) -> (Vec<Local>, Vec<(String, Stri
         entry.as_object_mut().map(|entry| entry.remove("groups"));
         entry
     };
-    for table in ["zone", "record", "redirect"] {
+    for table in ["zone", "record", "redirect", "dhcp"] {
         for entry in known[table].as_array().into_iter().flatten() {
             let _ = start.add(table, without_groups(entry));
         }

@@ -56,7 +56,7 @@ impl Book {
     }
 
     /// Returns whether the device has its name.
-    fn insert(&mut self, lease: Lease, written: i64, may_have: bool) -> bool {
+    pub(crate) fn insert(&mut self, lease: Lease, written: i64, may_have: bool) -> bool {
         self.forget(lease.address);
         let mut is_named = false;
         if let Some(name) = lease.name.as_ref().filter(|_| may_have && lease.until > written) {

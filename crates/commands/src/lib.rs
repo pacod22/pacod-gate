@@ -8,6 +8,7 @@ mod dhcp6;
 mod firewall;
 mod import;
 mod leases;
+mod others;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -59,6 +60,9 @@ Commands:
   findings      show what looks like a tunnel or like malware in the whole query log
   devices       show the devices in the network, with first and last contact
   leases        show the addresses that the DHCP server has given, and the fixed ones
+  leases import <file>
+                take over the leases of Pi-hole from its file dhcp.leases, so that devices keep
+                their addresses
   firewall show [--format nftables|iptables|addresses]
                 show the rules that keep devices from using other DNS servers; with a format,
                 for a router

@@ -36,6 +36,7 @@ fn changes(call: &Call) -> Option<Action> {
         Call::Devices | Call::Leases | Call::DebugReport => None,
         Call::Backup => Some(Action::Backup),
         Call::Restore => Some(Action::Restore),
+        Call::ImportLeases => Some(Action::Leases),
         Call::Users | Call::Apps | Call::Audit { .. } | Call::Status | Call::Statistics { .. } | Call::Metrics => None,
         // Only shows what a change would lead to.
         Call::Settings | Call::Edit { .. } => None,
@@ -63,6 +64,7 @@ fn calls() -> Vec<Call> {
         Call::Findings,
         Call::Devices,
         Call::Leases,
+        Call::ImportLeases,
         Call::Users,
         Call::Audit { before: None, limit: 9, known: None },
         Call::Status,
@@ -113,7 +115,11 @@ fn every_change_of_a_user_has_an_entry_with_name_time_and_difference() {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).expect("after 1970").as_secs() as i64;
     for call in calls() {
         let (method, path) = call.address();
-        let body = if matches!(call, Call::Check | Call::Apply { .. }) { &second } else { "" };
+        let body = match call {
+            Call::Check | Call::Apply { .. } => &*second,
+            Call::ImportLeases => "0 02:00:00:00:00:01 192.0.2.7 tv *\n",
+            _ => "",
+        };
         let (before, begun) = (count(&gate.world), now());
         let reply = gate.send(method, &path, Some(&cookie), body);
         assert!(reply.status == 200 || changes(&call).is_none(), "{method} {path}: {}", reply.body);
@@ -131,6 +137,7 @@ fn every_change_of_a_user_has_an_entry_with_name_time_and_difference() {
                     Call::Pause { .. } => ("nothing is blocked for 5 minutes for all groups that are not strict", ""),
                     Call::Invite { role: Some(_), .. } => ("a code for the new user new, role viewer", ""),
                     Call::Invite { .. } => ("a code for user admin", ""),
+                    Call::ImportLeases => ("1 current leases, 0 that are over", ""),
                     Call::AddApp { .. } => ("new app password program, role viewer, for 30 days", ""),
                     Call::RemoveApp { .. } => ("app password program was removed", ""),
                     _ => ("user operator with the role operator was removed", ""),

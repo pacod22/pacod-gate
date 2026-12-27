@@ -55,6 +55,9 @@ pub struct Settings {
     pub known_only: bool,
     /// Devices that ask for it get their address without an offer before (RFC 4039).
     pub rapid_commit: bool,
+    /// No other server gives addresses in this network. Then a device that comes back with an address from
+    /// a server before keeps it.
+    pub alone: bool,
     /// Further options, for devices that ask for them. Each has at most 255 bytes.
     pub options: Vec<(u8, Vec<u8>)>,
     /// Devices with a fixed address.
@@ -285,6 +288,9 @@ impl Server {
         let message = message.clone();
         // The device itself may still use it.
         let Some(other) = by.filter(|mac| *mac != message.mac) else {
+            if message.kind == Kind::Request {
+                return self.lease(&message, address, now, false);
+            }
             (entry.state, entry.until) = (State::Offered, now + OFFER);
             return self.offer(&message, address, now);
         };
@@ -292,7 +298,12 @@ impl Server {
         let before = entry.before.take();
         self.go_back(&self.key(&message.client, message.mac), before);
         let mut actions = vec![Action::Conflict(address, other)];
-        actions.extend(self.search(&message, now));
+        if message.kind == Kind::Request {
+            // It does not have the address any more, and begins from the start.
+            actions.extend(self.refuse(&message));
+        } else {
+            actions.extend(self.search(&message, now));
+        }
         actions
     }
 
@@ -448,10 +459,22 @@ impl Server {
             // It has started again and still knows its address.
             (None, Some(wanted), Ipv4Addr::UNSPECIFIED) => match own {
                 _ if !self.settings.is_local(wanted) => self.refuse(message),
+                // The network is being asked about it.
+                Some(own) if own == wanted && !is_offered => Vec::new(),
                 Some(own) if own == wanted && is_offered && self.suits(&key, own, now) => {
                     self.lease(message, wanted, now, false)
                 }
                 Some(_) => self.refuse(message),
+                // Its lease is from the server that was here before. It keeps the address if nobody else
+                // has it.
+                None if self.settings.alone
+                    && self.suits(&key, wanted, now)
+                    && self.is_free(wanted, now)
+                    && self.admit(&key, now) =>
+                {
+                    self.connect(wanted, message, now + PROBE, State::Probing(Box::new(message.clone())));
+                    vec![Action::Probe(wanted)]
+                }
                 // Another server may know it. If not, the device soon begins from the start.
                 None => Vec::new(),
             },
@@ -698,6 +721,7 @@ mod tests {
             lease: DAY as u32,
             known_only: false,
             rapid_commit: false,
+            alone: true,
             options: Vec::new(),
             fixed: Vec::new(),
         }
@@ -830,6 +854,34 @@ mod tests {
         // From another network: whoever it is.
         assert_eq!(answer(&server.handle(&again(9, [10, 0, 0, 5].into()), NOW)), Some((Kind::Nak, [0; 4].into())));
         // Another server may know this one.
+        server.settings.alone = false;
+        assert_eq!(server.handle(&again(9, ip(103)), NOW), []);
+    }
+
+    #[test]
+    fn a_lease_of_the_server_before() {
+        let mut server = server();
+        let address = lease(&mut server, 1, NOW);
+        let again = |device, address| message(Kind::Request, device, &[(option::REQUESTED, address)]);
+        // Asked first, and only once. Then the device keeps its address.
+        assert_eq!(server.handle(&again(9, ip(103)), NOW), [Action::Probe(ip(103))]);
+        assert_eq!(server.handle(&again(9, ip(103)), NOW), []);
+        let actions = server.probed(ip(103), None, NOW);
+        assert!(matches!(&actions[..], [Action::Store(lease), Action::Send(..)] if lease.address == ip(103)));
+        assert_eq!(answer(&actions), Some((Kind::Ack, ip(103))));
+        // It may answer the question itself.
+        assert_eq!(server.handle(&again(8, ip(102)), NOW), [Action::Probe(ip(102))]);
+        assert_eq!(answer(&server.probed(ip(102), Some(mac(8)), NOW)), Some((Kind::Ack, ip(102))));
+        // Taken, not for devices, or unknown to a server with a list of devices.
+        for taken in [address, ip(50), ROUTER, SERVER] {
+            assert_eq!(server.handle(&again(7, taken), NOW), [], "{taken}");
+        }
+        // Somebody else has it.
+        assert_eq!(server.handle(&again(7, ip(100)), NOW + 2 * DAY), [Action::Probe(ip(100))]);
+        let actions = server.probed(ip(100), Some(mac(66)), NOW + 2 * DAY);
+        assert_eq!(actions[0], Action::Conflict(ip(100), mac(66)));
+        assert_eq!(answer(&actions), Some((Kind::Nak, [0; 4].into())));
+        let mut server = Server::new(Settings { known_only: true, ..settings() }, []).expect("right settings");
         assert_eq!(server.handle(&again(9, ip(103)), NOW), []);
     }
 

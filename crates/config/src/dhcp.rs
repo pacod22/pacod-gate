@@ -43,6 +43,10 @@ pub struct Dhcp {
     /// which this is the only DHCP server.
     #[serde(default)]
     pub rapid_commit: bool,
+    /// Gives addresses although another DHCP server answers in the same network. Without it, this one waits
+    /// until the other one is gone.
+    #[serde(default)]
+    pub with_others: bool,
     /// Tells devices the DNS server over IPv6 too, and from which prefixes they form their own addresses.
     #[serde(default)]
     pub ipv6: bool,
@@ -119,6 +123,8 @@ pub struct Range {
     pub known_only: bool,
     /// Addresses with one question instead of two.
     pub rapid_commit: bool,
+    /// Another DHCP server in the network is no reason to wait.
+    pub with_others: bool,
     /// Settings over IPv6.
     pub ipv6: bool,
     /// DNS servers, or `None` for this machine.
@@ -253,6 +259,7 @@ impl Config {
                 lease,
                 known_only: entry.known_only,
                 rapid_commit: entry.rapid_commit,
+                with_others: entry.with_others,
                 ipv6: entry.ipv6,
                 dns: entry.dns.is_some().then_some(dns),
                 dns6: entry.dns.is_some().then_some(dns6),

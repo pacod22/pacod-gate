@@ -17,6 +17,8 @@ pub struct Interface {
     pub address: Ipv4Addr,
     /// The length of the network prefix.
     pub prefix: u8,
+    /// It has a connection, for example a cable.
+    pub is_connected: bool,
 }
 
 /// Asks the kernel about interfaces. Works also after [`crate::sandbox::enter`].
@@ -46,6 +48,13 @@ pub fn receiver(interface: &str, port: u16) -> io::Result<UdpSocket> {
 /// packets.
 pub fn arp(interface: u32) -> io::Result<UdpSocket> {
     system::arp(interface)
+}
+
+/// Receives what DHCP servers send to devices, only on this interface: whole IPv4 packets. The filter of
+/// the kernel leaves out everything else. The DHCP client of this machine goes on working. As for [`arp`],
+/// the socket can only receive, and needs the right to use raw packets.
+pub fn offers(interface: u32) -> io::Result<UdpSocket> {
+    system::offers(interface)
 }
 
 /// What a packet contains.
@@ -93,6 +102,10 @@ mod system {
         unsupported()
     }
 
+    pub(super) fn offers(_interface: u32) -> io::Result<UdpSocket> {
+        unsupported()
+    }
+
     pub(super) fn open() -> io::Result<std::os::fd::OwnedFd> {
         unsupported()
     }
@@ -131,8 +144,11 @@ pub(crate) mod system {
         let (Some(address), Some(mask)) = (ipv4(&address), ipv4(&mask)) else {
             return Err(io::Error::other(format!("{name} has no IPv4 address")));
         };
+        // SAFETY: `SIOCGIFFLAGS` fills the flags.
+        let flags = unsafe { ask(socket, name, libc::SIOCGIFFLAGS as libc::Ioctl)?.ifru_flags };
+        let is_connected = libc::c_int::from(flags) & libc::IFF_RUNNING != 0;
         let mac = std::array::from_fn(|at| hardware.sa_data[at].to_ne_bytes()[0]);
-        Ok(Interface { index: index as u32, mac, address, prefix: u32::from(mask).leading_ones() as u8 })
+        Ok(Interface { index: index as u32, mac, address, prefix: u32::from(mask).leading_ones() as u8, is_connected })
     }
 
     fn ask(socket: &UdpSocket, name: &str, what: libc::Ioctl) -> io::Result<libc::__c_anonymous_ifr_ifru> {
@@ -193,13 +209,52 @@ pub(crate) mod system {
     pub(super) fn arp(interface: u32) -> io::Result<UdpSocket> {
         // Without a protocol, nothing arrives before the socket belongs to the interface.
         let fd = socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0)?;
-        let address = place(interface, Content::Arp);
+        listen(&fd, interface, Content::Arp)?;
+        Ok(fd.into())
+    }
+
+    /// What a DHCP server sends to a device: UDP from port 67 to port 68, not in parts. The packet begins
+    /// with the header of IPv4. A program for the filter of the kernel (classic BPF); a jump counts from
+    /// the line after it, and 0 at the end means: not this packet.
+    const FROM_SERVERS: [(u32, u8, u8, u32); 9] = [
+        (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS, 0, 0, 9),
+        (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 6, 17),
+        (libc::BPF_LD | libc::BPF_H | libc::BPF_ABS, 0, 0, 6),
+        (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, 4, 0, 0x3fff),
+        // The length of the header of IPv4.
+        (libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH, 0, 0, 0),
+        // Both ports.
+        (libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 0),
+        (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, 67 << 16 | 68),
+        (libc::BPF_RET | libc::BPF_K, 0, 0, 0xffff),
+        (libc::BPF_RET | libc::BPF_K, 0, 0, 0),
+    ];
+
+    pub(super) fn offers(interface: u32) -> io::Result<UdpSocket> {
+        let fd = socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0)?;
+        let mut lines = FROM_SERVERS.map(|(code, jt, jf, k)| libc::sock_filter { code: code as u16, jt, jf, k });
+        let program = libc::sock_fprog { len: lines.len() as u16, filter: lines.as_mut_ptr() };
+        // Before the socket belongs to the interface, so nothing else ever arrives.
+        // SAFETY: `program` and the lines to which it points live during the call, with the sizes given; the
+        // kernel copies and checks them.
+        check(unsafe {
+            let size = size_of::<libc::sock_fprog>() as libc::socklen_t;
+            let program = ptr::from_ref(&program).cast();
+            libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, program, size)
+        })?;
+        listen(&fd, interface, Content::Ipv4)?;
+        Ok(fd.into())
+    }
+
+    /// From now on, the socket receives these packets of the interface.
+    fn listen(fd: &OwnedFd, interface: u32, content: Content) -> io::Result<()> {
+        let address = place(interface, content);
         // SAFETY: `address` lives during the call and has the size given.
         check(unsafe {
             let size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
             libc::bind(fd.as_raw_fd(), ptr::from_ref(&address).cast(), size)
-        })?;
-        Ok(fd.into())
+        })
+        .map(drop)
     }
 
     /// An interface and the kind of packets.

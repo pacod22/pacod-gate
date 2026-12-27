@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pacod_gate_config::{Config, MAX_CONFIG};
-use pacod_gate_dhcp::Book;
+use pacod_gate_dhcp::{Book, dnsmasq};
 use pacod_gate_resolver::certificate::{CERTIFICATE, KEY};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -381,14 +381,15 @@ impl Service {
 
 /// All leases: those that the DHCP process has written, and those of a backup that it has not seen yet.
 fn leases(store: &Store) -> io::Result<String> {
-    let read = |path: &Path| {
-        let mut bytes = Vec::new();
-        may_miss(File::open(path).and_then(|file| file.take(MAX_LEASE_FILE).read_to_end(&mut bytes).map(drop)))?;
-        Ok::<_, io::Error>(Book::read(&bytes).0)
-    };
-    let mut book = read(&store.dhcp_directory().join("leases"))?;
-    book.merge(&read(&store.versions_directory().join(RESTORED_LEASES))?);
-    Ok(book.write(now()))
+    let mut all = book(&store.dhcp_directory().join("leases"))?;
+    all.merge(&book(&store.versions_directory().join(RESTORED_LEASES))?);
+    Ok(all.write(now()))
+}
+
+fn book(path: &Path) -> io::Result<Book> {
+    let mut bytes = Vec::new();
+    may_miss(File::open(path).and_then(|file| file.take(MAX_LEASE_FILE).read_to_end(&mut bytes).map(drop)))?;
+    Ok(Book::read(&bytes).0)
 }
 
 /// Puts the leases of a backup where the DHCP process looks for them.
@@ -402,6 +403,39 @@ fn keep_leases(store: &Store, mut leases: Book) -> Result<(), Error> {
     write_new(&new, text.as_bytes())?;
     fs::rename(&new, &path).map_err(|error| Error::Io(path, error))?;
     sync(&versions)
+}
+
+/// The result of taking over leases.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ImportedLeases {
+    /// Addresses that belong to a device now.
+    pub current: usize,
+    /// Those that are over. Such a device gets the same address again if it is free.
+    pub over: usize,
+    /// What was not taken over, and why.
+    pub left: Vec<String>,
+}
+
+impl Service {
+    /// Takes over the leases of the DHCP server before. What the own one has written counts more.
+    pub(crate) fn import_leases(&self, by: &Actor, body: &[u8]) -> Result<ImportedLeases, Failure> {
+        let text = str::from_utf8(body).map_err(|_| Failure::new(400, "the file is not UTF-8 text"))?;
+        let taken = dnsmasq::read(text, now()).map_err(|what| Failure::new(422, what))?;
+        let (current, all) = (taken.current, taken.book.leases().len());
+        if all == 0 {
+            return Err(Failure::new(422, "there is no lease in this file"));
+        }
+        let store = self.store();
+        let _lock = store.lock()?;
+        let wrong = |error| Failure::new(500, format!("the leases cannot be read: {error}"));
+        // Leases that the DHCP process has not seen yet, for example from a file before.
+        let mut book = book(&store.versions_directory().join(RESTORED_LEASES)).map_err(wrong)?;
+        book.merge(&taken.book);
+        let about = format!("{current} current leases, {} that are over", all - current);
+        store.audit().write(by, Change { action: Action::Leases, about, difference: String::new() })?;
+        keep_leases(store, book)?;
+        Ok(ImportedLeases { current, over: all - current, left: taken.left })
+    }
 }
 
 /// Copies of lists that have taken the place of others.

@@ -121,5 +121,5 @@ ipv6 = true"
 ip -6 addr flush dev lan0
 until_ok "a word about the missing address" sh -c "pacod-gate status | grep -q 'attention: no settings over IPv6 on lan0: the interface has no IPv6 address'"
 pacod-gate status | grep -q 'lan0: 0 of 51 addresses in use' || fail "IPv4 must go on"
-if grep -v 'pacod-gate dhcp: \(uses version\|waiting\|lan0: addresses\|starts again, for IPv6 on lan0\)' /tmp/dhcp.log; then fail "unexpected words"; fi
+if grep -v 'pacod-gate dhcp: \(uses version\|waiting\|lan0: found no other DHCP server\|lan0: addresses\|starts again, for IPv6 on lan0\)' /tmp/dhcp.log; then fail "unexpected words"; fi
 echo "dhcp over IPv6: everything as expected"

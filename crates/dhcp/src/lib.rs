@@ -5,8 +5,10 @@
 
 pub mod advert;
 mod book;
+pub mod dnsmasq;
 pub mod frame;
 mod message;
+pub mod search;
 mod server;
 pub mod stateless;
 

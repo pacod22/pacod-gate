@@ -53,6 +53,7 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::Backup, Right::Administrator),
         (Call::Restore, Right::Administrator),
         (Call::DebugReport, Right::Administrator),
+        (Call::ImportLeases, Right::Administrator),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -83,10 +84,11 @@ fn calls() -> Vec<(Call, Right)> {
         Call::Backup => 25,
         Call::Restore => 26,
         Call::DebugReport => 27,
+        Call::ImportLeases => 28,
         // Not even for administrators in the network; see below.
         Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..28), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..29), "a call is missing");
     calls
 }
 

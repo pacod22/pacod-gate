@@ -260,6 +260,78 @@ test('changes are saved, undone and never applied to something else', async () =
 	assert.deepEqual(admin.problems, []);
 });
 
+test('the page for addresses shows the DHCP server and fixes addresses', async () => {
+	const range = { interface: 'eth0', problem: null, leased: 0, size: 0, limited: false, waits: true, others: ['192.0.2.1'], ipv6: null };
+	const until = Math.floor(Date.now() / 1000) + 3600;
+	const lease = { interface: 'eth0', address: '192.0.2.100', mac: '02:00:00:00:00:01', name: 'tv', fixed: false, until };
+	const hostile = { ...lease, address: '192.0.2.101', mac: '02:00:00:00:00:02', name: `${TAG}\u202e` };
+	const state = { version: 1, uptime: 5, unprotected: [], problem: null, ranges: [range] };
+	const leases = { total: 2, leases: [lease, hostile] };
+
+	await admin.open('addresses', 'Addresses');
+	await admin.shows('The DHCP server is off');
+	await admin.click('Add range');
+	await admin.fill('Interface', 'eth0', 'dialog');
+	await admin.fill('First and last address', '192.0.2.100\n192.0.2.20', 'dialog');
+	await admin.click('Save');
+	await admin.shows('the range ends before it begins');
+	await admin.fill('First and last address', '192.0.2.100\n192.0.2.200', 'dialog');
+	await admin.click('Save');
+	await admin.done();
+	await admin.shows('The DHCP process is not running');
+
+	await gate.dhcp({ state, leases });
+	await admin.shows('No device gets an address, because another DHCP server answers: 192.0.2.1.');
+	await admin.shows(`${TAG}\u{fffd}`);
+	Object.assign(range, { waits: false, leased: 2, size: 101 });
+	await admin.shows('2 of 101 addresses are in use.');
+	await admin.shows('Another DHCP server answers too: 192.0.2.1.');
+	await admin.picture('addresses');
+
+	await admin.run(`[...document.querySelectorAll('tr')].find((row) => row.textContent.includes('192.0.2.100') && row.querySelector('.actions button').textContent.startsWith('Always')).querySelector('.actions button').click()`);
+	await admin.done();
+	const fixed = async () => (await admin.run(`fetch('/v1/settings').then((answer) => answer.json())`)).settings.dhcp[0].fixed;
+	assert.deepEqual(await fixed(), [{ address: '192.0.2.100', mac: '02:00:00:00:00:01', name: 'tv' }]);
+	lease.fixed = true;
+	await admin.click('Not fixed any more');
+	await admin.done();
+	assert.deepEqual(await fixed(), []);
+
+	// The leases of Pi-hole.
+	const take = async (text) => {
+		await admin.run(`{ const files = new DataTransfer(); files.items.add(new File([${string(text)}], 'dhcp.leases')); const node = document.querySelector('input[type=file]'); node.files = files.files; node.dispatchEvent(new Event('change', { bubbles: true })); }`);
+		await admin.click('Take over');
+	};
+	await take(`${until} 02:00:00:00:00:09 192.0.2.109 radio *\n`);
+	await admin.done('1 current leases are taken over');
+	await take(`${until} 02:00:00:00:00:09 192.0.2.109 radio *\nnonsense\n`);
+	await admin.done('Not taken over: line 2');
+
+	// A group that a fixed address needs can still go.
+	const { base } = await admin.run(`fetch('/v1/settings').then((answer) => answer.json())`);
+	const changes = [{ do: 'add', table: 'group', entry: { name: 'cameras' } },
+		{ do: 'change', table: 'dhcp', at: 0, set: { fixed: [{ mac: '02:00:00:00:00:03', address: '192.0.2.9', group: 'cameras' }] } }];
+	const status = await admin.run(`fetch('/v1/config/edit?base=${base}', { method: 'POST', body: ${string(string(changes))} }).then((answer) => answer.json())
+		.then(({ text }) => fetch('/v1/config', { method: 'PUT', body: text })).then((answer) => answer.status)`);
+	assert.equal(status, 200);
+	await admin.run('location.reload()');
+	await admin.open('groups', 'Groups and devices');
+	await admin.shows('cameras');
+	await admin.run(`[...document.querySelectorAll('tr')].find((row) => row.textContent.includes('cameras')).querySelectorAll('button')[1].click()`);
+	await admin.shows('fixed address 192.0.2.9');
+	await admin.click('Remove', 'dialog button');
+	await admin.done();
+	assert.deepEqual(await fixed(), [{ mac: '02:00:00:00:00:03', address: '192.0.2.9' }]);
+
+	// Without any range again.
+	await admin.open('addresses', 'Addresses');
+	await admin.click('Remove', 'td button');
+	await admin.click('Remove', 'dialog button');
+	await admin.done();
+	await admin.shows('The DHCP server is off');
+	assert.deepEqual(admin.problems, []);
+});
+
 test('the text of the configuration is checked and applied', async () => {
 	await admin.open('config', 'Configuration');
 	const area = `document.querySelector('.editor')`;
@@ -362,7 +434,11 @@ test('single sign-on works with the cookies of a real browser, also for a viewer
 	await page.shows('Most frequent names');
 	await page.picture('phone');
 	const links = await page.run(`[...document.querySelectorAll('nav li')].map((node) => node.textContent.trim())`);
-	assert.deepEqual(links, ['Overview', 'Query log', 'Explain', 'Lists']);
+	assert.deepEqual(links, ['Overview', 'Query log', 'Explain', 'Lists', 'Addresses']);
+	await page.open('addresses', 'Addresses');
+	await page.shows('2 of 101 addresses are in use.');
+	assert.ok(!/Add range|Always this address|Take over/.test(await page.text()), 'only an administrator changes addresses');
+	assert.equal(await page.run(`document.documentElement.scrollWidth <= innerWidth`), true, 'nothing is wider than the phone');
 	assert.equal(await page.run(`[...document.querySelectorAll('button')].some((node) => node.textContent === 'Pause')`), false);
 	await page.open('lists', 'Lists');
 	await page.open('config', 'Overview');

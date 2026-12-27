@@ -13,9 +13,11 @@ use pacod_gate_control::{
     Access, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, MAX_LEASES, MAX_REQUEST, RangeIpv6, RangeState, Store,
     listen, now,
 };
-use pacod_gate_dhcp::{Action, Client, Fixed, Kind, MAX_MESSAGE, Mac, Message, Server, Settings, Target, frame};
+use pacod_gate_dhcp::{
+    Action, Client, Fixed, Kind, MAX_MESSAGE, Mac, Message, Server, Settings, Target, frame, search,
+};
 use pacod_gate_sys::ipv6::Addresses;
-use pacod_gate_sys::packet::{Content, Interface, Interfaces, Sender, arp, receiver};
+use pacod_gate_sys::packet::{Content, Interface, Interfaces, Sender, arp, offers, receiver};
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use pacod_gate_sys::signal::End;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -27,6 +29,7 @@ use tokio::time::timeout;
 use crate::Finished;
 use crate::dhcp6::{Six, Sockets};
 use crate::leases::Leases;
+use crate::others::{Connection, Others, Searched, is_on_this_machine, was_just_started};
 
 /// How often the process looks for a new version and at the interfaces.
 const LOOK: Duration = Duration::from_secs(2);
@@ -40,6 +43,13 @@ const QUESTIONS: usize = 2;
 const ANSWER: Duration = Duration::from_millis(250);
 /// If the clock of the system differs by more seconds from the own one, somebody has changed it.
 const DRIFT: i64 = 5;
+/// A search for other servers: this many questions, the time between them, and the time after the last one.
+/// Some servers first look for 3 seconds whether an address is free.
+const SEARCHES: u32 = 3;
+const PAUSE: Duration = Duration::from_secs(2);
+const LAST: Duration = Duration::from_secs(4);
+/// How often there is a search while addresses are given, and for how long another server then counts.
+const HOUR: Duration = Duration::from_secs(3600);
 const EVERYBODY: Mac = [0xff; 6];
 
 /// One interface with its sockets.
@@ -49,6 +59,13 @@ struct Port {
     mac: Cell<Mac>,
     receiver: UdpSocket,
     arp: UdpSocket,
+    /// What other servers send.
+    offers: UdpSocket,
+    others: Others,
+    /// The interface as it was the last time, while there is a range for it.
+    interface: Cell<Option<Interface>>,
+    /// The search must end before anybody gets an address.
+    waits: Cell<bool>,
     /// Who waits for the news that somebody has an address.
     questions: RefCell<HashMap<Ipv4Addr, oneshot::Sender<Mac>>>,
     /// Missing while there is nothing to give, or nobody to give it to.
@@ -74,6 +91,9 @@ struct Role {
     store: Store,
     clock: Clock,
     leases: RefCell<Leases>,
+    searched: RefCell<Searched>,
+    /// The machine has just started, and perhaps its switch too.
+    is_new_connection: bool,
     /// What is to be done, with the number of the port. Many messages wait here for one write to the disk.
     queue: RefCell<Vec<(usize, Action)>>,
     work: Notify,
@@ -96,19 +116,27 @@ pub fn run(store: Store) -> Finished {
     let interfaces = Interfaces::open()?;
     let listener = listen(&store.dhcp_socket(), Access::Group)?;
     let addresses = Addresses::open();
+    let searched = Searched::open(&store.dhcp_directory());
+    let has_other = is_on_this_machine();
+    let is_new_connection = was_just_started();
     let mut sockets = Vec::new();
     for range in &ranges {
         // One that is missing now is no reason to leave the others without addresses.
         if let Ok(interface) = interfaces.find(&range.interface) {
+            if has_other && !range.with_others && !searched.has(&range.interface, &interface) {
+                let what = "another program on this machine is a DHCP server; stop it, or set with_others = true";
+                return Err(format!("{}: {what}", range.interface).into());
+            }
             let wrong = |error| format!("{}: port {}: {error}", range.interface, frame::SERVER_PORT);
             let socket = receiver(&range.interface, frame::SERVER_PORT).map_err(wrong)?;
             let arp = arp(interface.index).map_err(|error| format!("{}: ARP: {error}", range.interface))?;
+            let offers = offers(interface.index).map_err(|error| format!("{}: packets: {error}", range.interface))?;
             // A system can be without IPv6.
             let open = || match &addresses {
                 Ok(_) => Sockets::open(&range.interface, interface.index).map_err(|error| error.to_string()),
                 Err(error) => Err(error.to_string()),
             };
-            sockets.push((range.interface.clone(), interface, socket, arp, range.ipv6.then(open)));
+            sockets.push((range.interface.clone(), interface, socket, arp, offers, range.ipv6.then(open)));
         }
     }
     let sender = Sender::open()?;
@@ -136,7 +164,7 @@ pub fn run(store: Store) -> Finished {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     LocalSet::new().block_on(&runtime, async move {
         let mut ports = Vec::new();
-        for (name, interface, receiver, arp, six) in sockets {
+        for (name, interface, receiver, arp, offers, six) in sockets {
             let ready = |sockets| Six::new(sockets, interface.index).map_err(|error| error.to_string());
             ports.push(Port {
                 name,
@@ -144,6 +172,10 @@ pub fn run(store: Store) -> Finished {
                 mac: Cell::new(interface.mac),
                 receiver: UdpSocket::from_std(receiver)?,
                 arp: UdpSocket::from_std(arp)?,
+                offers: UdpSocket::from_std(offers)?,
+                others: Others::default(),
+                interface: Cell::default(),
+                waits: Cell::new(true),
                 questions: RefCell::default(),
                 server: RefCell::default(),
                 six: six.map(|sockets| sockets.and_then(ready)),
@@ -153,6 +185,8 @@ pub fn run(store: Store) -> Finished {
             store,
             clock,
             leases: RefCell::new(leases),
+            searched: RefCell::new(searched),
+            is_new_connection,
             queue: RefCell::default(),
             work: Notify::new(),
             interfaces,
@@ -170,6 +204,9 @@ pub fn run(store: Store) -> Finished {
         tokio::task::spawn_local(async move { working.work().await });
         for number in 0..role.ports.len() {
             let (serving, listening) = (role.clone(), role.clone());
+            let (searching, hearing) = (role.clone(), role.clone());
+            tokio::task::spawn_local(async move { searching.search(number).await });
+            tokio::task::spawn_local(async move { hearing.hear(number).await });
             tokio::task::spawn_local(async move { serving.serve(number).await });
             tokio::task::spawn_local(async move { listening.ports[number].listen().await });
             if role.ports[number].six().is_some() {
@@ -225,6 +262,7 @@ fn settings(range: &Range, interface: &Interface) -> Settings {
         lease: range.lease,
         known_only: range.known_only,
         rapid_commit: range.rapid_commit,
+        alone: !range.with_others,
         options: range.options.clone(),
         fixed: range.fixed.iter().map(fixed).collect(),
     }
@@ -297,6 +335,7 @@ impl Role {
             let range = ranges.iter().find(|range| range.interface == port.name);
             if range.is_none() {
                 port.server.replace(None);
+                port.interface.set(None);
             }
             if let Some(six) = port.six()
                 && range.is_none_or(|range| !range.ipv6)
@@ -304,6 +343,8 @@ impl Role {
                 six.stop();
             }
         }
+        let mut searched = self.searched.borrow_mut();
+        searched.keep(|name| ranges.iter().any(|range| range.interface == name));
         for range in ranges.iter() {
             let name = &range.interface;
             let port = self.ports.iter().find(|port| port.name == *name);
@@ -312,6 +353,20 @@ impl Role {
                 (Err(error), _) => Err(error.to_string()),
                 (Ok(interface), Some(port)) if port.index == interface.index => {
                     port.mac.set(interface.mac);
+                    port.interface.set(Some(interface));
+                    port.waits.set(!range.with_others && !searched.has(name, &interface));
+                    if port.waits.get() {
+                        port.server.replace(None);
+                        if let Some(six) = port.six() {
+                            six.stop();
+                        }
+                        if !interface.is_connected {
+                            let what = "the interface has no connection, so nobody can search for other DHCP servers";
+                            problems.push((name.clone(), what.into()));
+                        }
+                        continue;
+                    }
+                    searched.add(name, &interface);
                     if range.ipv6 {
                         let mut addresses = self.addresses.borrow_mut();
                         match (&port.six, addresses.as_mut().map(|all| all.of(port.index))) {
@@ -348,15 +403,81 @@ impl Role {
             let mut actions = Vec::new();
             for _ in 0..BATCH {
                 let Ok(length) = port.receiver.try_recv(&mut buffer) else { break };
-                if let Some(message) = Message::parse(&buffer[..length])
-                    && let Some(server) = &mut *port.server.borrow_mut()
-                {
+                let Some(message) = Message::parse(&buffer[..length]) else { continue };
+                if let (Kind::Request, Some(chosen)) = (message.kind, message.server) {
+                    self.note(port, chosen);
+                }
+                if let Some(server) = &mut *port.server.borrow_mut() {
                     actions.extend(server.handle(&message, self.clock.now()));
                 }
             }
             self.add(number, actions);
             // The others too, also if one network sends without end.
             tokio::task::yield_now().await;
+        }
+    }
+
+    /// Somebody has named a server, or is one.
+    fn note(&self, port: &Port, server: Ipv4Addr) {
+        let is_own = |port: &Port| port.interface.get().is_some_and(|interface| interface.address == server);
+        if !self.ports.iter().any(is_own) && port.others.note(server) {
+            eprintln!("pacod-gate dhcp: attention: {}: {server} is another DHCP server", port.name);
+        }
+    }
+
+    /// Hears what other servers send, whoever they answer.
+    async fn hear(&self, number: usize) {
+        let port = &self.ports[number];
+        let mut buffer = [0; search::MAX_PACKET + 1];
+        loop {
+            match port.offers.recv(&mut buffer).await {
+                Ok(length) => {
+                    if let Some(server) = search::server(&buffer[..length]) {
+                        self.note(port, server);
+                    }
+                }
+                // For example while the interface is down.
+                Err(_) => tokio::time::sleep(ANSWER).await,
+            }
+        }
+    }
+
+    /// Asks again and again whether there is another server: without a pause before the first address, and
+    /// then every hour.
+    async fn search(&self, number: usize) {
+        let port = &self.ports[number];
+        let mut last: Option<Instant> = None;
+        let mut connection = Connection::new(self.is_new_connection);
+        loop {
+            let is_due = port.waits.get() || last.is_none_or(|last| last.elapsed() >= HOUR);
+            let interface = port.interface.get().filter(|interface| interface.is_connected);
+            let is_open = connection.is_open(interface.is_some(), Instant::now());
+            let Some(interface) = interface.filter(|_| is_due && is_open) else {
+                tokio::time::sleep(LOOK).await;
+                continue;
+            };
+            let start = Instant::now();
+            last = Some(start);
+            let mut is_asked = true;
+            for count in 0..SEARCHES {
+                let transaction = (self.clock.now() as u32).rotate_left(8) ^ count;
+                let question = search::question(interface.mac, transaction).unwrap_or_default();
+                is_asked &= self.sender.send(port.index, EVERYBODY, Content::Ipv4, &question).is_ok();
+                tokio::time::sleep(PAUSE).await;
+            }
+            tokio::time::sleep(LAST).await;
+            if !port.waits.get() {
+                if let Some(before) = start.checked_sub(HOUR) {
+                    port.others.forget(before);
+                }
+                continue;
+            }
+            port.others.forget(start);
+            // The answer counts only for the network that was asked.
+            if is_asked && port.interface.get() == Some(interface) && port.others.all().is_empty() {
+                eprintln!("pacod-gate dhcp: {}: found no other DHCP server", port.name);
+                self.searched.borrow_mut().add(&port.name, &interface);
+            }
         }
     }
 
@@ -486,6 +607,8 @@ impl Role {
                 leased: server.map_or(0, |server| server.used(now)),
                 size: server.map_or(0, Server::size),
                 limited: server.is_some_and(|server| server.is_limited(now)),
+                waits: port.is_some_and(|port| port.waits.get()),
+                others: port.filter(|_| !range.with_others).map(|port| port.others.all()).unwrap_or_default(),
                 ipv6: port.and_then(|port| port.six.as_ref()).filter(|_| range.ipv6).map(|six| match six {
                     Ok(six) => six.state(),
                     Err(what) => RangeIpv6 { problem: Some(what.clone()), ..RangeIpv6::default() },

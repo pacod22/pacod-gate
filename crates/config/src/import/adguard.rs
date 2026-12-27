@@ -127,7 +127,7 @@ pub fn import(text: &str, base: &str, fresh: bool) -> Result<Imported, Problem> 
         if key == "users" {
             plan.leave(key, "logins are not taken over; make users with: pacod-gate user code <name>");
         } else if key.starts_with("dhcp.") {
-            plan.leave(shown(&key, &value), "this version has no DHCP server yet");
+            plan.leave(shown(&key, &value), "DHCP settings are taken over only from Pi-hole");
         } else {
             plan.leave(shown(&key, &value), "this setting is not taken over");
         }

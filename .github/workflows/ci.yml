@@ -94,6 +94,15 @@ jobs:
           docker run --rm --network none --security-opt apparmor=unconfined \
             --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add NET_BROADCAST --cap-add BPF \
             -v "$PWD:/src:ro" dhcp-clients sh /src/packaging/tests/dhcp-names.sh "/src/dist/pacod-gate-$TARGET"
+      - name: Handover from the real Pi-hole, without any network outside
+        run: |
+          pihole=$(docker create pihole/pihole@sha256:dfc42061ef48df869b8ac128ff7a5d4af021d113419ac1458995f100f870d026)
+          docker cp "$pihole:/usr/bin/pihole-FTL" "$RUNNER_TEMP/pihole-FTL"
+          docker rm "$pihole"
+          docker run --rm --network none --security-opt apparmor=unconfined \
+            --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add NET_BROADCAST --cap-add BPF --cap-add SYS_NICE \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/pihole-FTL:/ftl:ro" dhcp-clients sh /src/packaging/tests/handover.sh \
+            "/src/dist/pacod-gate-$TARGET" /ftl /src/crates/config/src/import/fixtures/pihole.db
       - name: A power cut loses no lease
         run: docker run --rm -v "$PWD:/src:ro" alpine:3.22 sh /src/packaging/tests/power-cut.sh "/src/dist/pacod-gate-$TARGET"
       - name: Package for Debian and Ubuntu, with systemd on this machine

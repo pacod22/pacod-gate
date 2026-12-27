@@ -45,6 +45,7 @@ export const kinds = {
 			{ key: 'forward', label: 'Server that knows it', placeholder: '192.168.1.1', help: 'Empty: only your own records count.' },
 			{ key: 'reverse', label: 'Networks for reverse names', type: 'words' },
 			groups,
+			{ key: 'dhcp', label: 'Contains the names of devices that have their address from here', short: 'Names of devices', type: 'yes' },
 			{ key: 'hidden', label: 'What other groups get', type: 'choice', options: ['', 'nxdomain', 'public'] }
 		]
 	},
@@ -64,6 +65,23 @@ export const kinds = {
 			{ key: 'to', label: 'Leads to', needed: true, help: 'A name or an address.' },
 			groups
 		]
+	},
+	dhcp: {
+		one: 'range', title: 'Ranges', key: 'interface',
+		empty: 'The DHCP server is off: devices get their addresses from another one, for example the router.',
+		fields: [
+			{ key: 'interface', label: 'Interface', needed: true, fixed: true, placeholder: 'eth0', help: 'The network interface of this machine, which needs a fixed address of its own.' },
+			{ key: 'range', label: 'First and last address', type: 'words', wide: true, needed: true, placeholder: '192.168.1.100\n192.168.1.200' },
+			{ key: 'router', label: 'Router', placeholder: '192.168.1.1', help: 'Without it, devices reach only their own network.' },
+			{ key: 'lease', label: 'Lease time', placeholder: '24h', help: 'Such as 30m, 24h or 7d. Empty: 24h.' },
+			{ key: 'known_only', label: 'Only for devices with a fixed address', short: 'Only fixed', type: 'yes' },
+			{ key: 'ipv6', label: 'Settings over IPv6 too', type: 'yes', rare: true },
+			{ key: 'dns', label: 'DNS servers', type: 'words', rare: true, help: 'Empty: this machine. With others, devices go around the filter.' },
+			{ key: 'domain', label: 'Domain', rare: true, help: 'Empty: that of the local zone with the names of devices.' },
+			{ key: 'ntp', label: 'Time servers', type: 'words', rare: true },
+			{ key: 'rapid_commit', label: 'Addresses with one question instead of two', type: 'yes', rare: true },
+			{ key: 'with_others', label: 'Give addresses although another DHCP server answers', type: 'yes', rare: true, help: 'Two servers that do not know of each other can give one address to two devices.' }
+		]
 	}
 };
 
@@ -81,6 +99,15 @@ export function detach(table, name, config) {
 			changes.push({ do: 'change', table: kind, at, set: { [key]: rest } });
 		});
 	if (table === 'list') without('group', 'lists');
-	if (table === 'group') for (const kind of ['rule', 'zone', 'redirect']) without(kind, 'groups');
+	if (table === 'group') {
+		for (const kind of ['rule', 'zone', 'redirect']) without(kind, 'groups');
+		(config.dhcp ?? []).forEach(({ fixed }, at) => {
+			const members = (fixed ?? []).filter((entry) => entry.group === name);
+			if (!members.length) return;
+			used.push(...members.map((entry) => `fixed address ${entry.address}`));
+			const rest = fixed.map(({ group, ...entry }) => (group === name ? entry : { ...entry, ...(group && { group }) }));
+			changes.push({ do: 'change', table: 'dhcp', at, set: { fixed: rest } });
+		});
+	}
 	return { changes, used };
 }

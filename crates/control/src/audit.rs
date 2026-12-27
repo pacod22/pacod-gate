@@ -95,6 +95,8 @@ pub enum Action {
     Restore,
     /// Somebody got a backup.
     Backup,
+    /// Leases of the DHCP server before were taken over.
+    Leases,
     /// Users and what they may do.
     User,
     /// The firewall of this machine.
@@ -119,6 +121,7 @@ impl Action {
             Action::Pause => "pause",
             Action::Restore => "restore",
             Action::Backup => "backup",
+            Action::Leases => "leases",
             Action::User => "user",
             Action::Firewall => "firewall",
             Action::Failed => "failed",

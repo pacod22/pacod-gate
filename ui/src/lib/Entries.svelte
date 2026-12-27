@@ -69,7 +69,7 @@
 		const name = kind.key && all[at][kind.key];
 		try {
 			const { changes, used } = detach(table, name, app.config.settings);
-			gone = { at, changes, used, name: all[at].name ?? all[at].match };
+			gone = { at, changes, used, name: name || (all[at].name ?? all[at].match) };
 		} catch (error) {
 			gone = { at, name, stop: error.message };
 		}
@@ -95,7 +95,7 @@
 		<div class="scroll">
 			<table>
 				<thead><tr>
-					{#each shown as field (field.key)}<th>{field.type === 'yes' || field.key === 'alert' ? field.key : field.label}</th>{/each}
+					{#each shown as field (field.key)}<th>{field.short ?? (field.type === 'yes' || field.key === 'alert' ? field.key : field.label)}</th>{/each}
 					{#if extra}<th>{extraTitle}</th>{/if}<th></th>
 				</tr></thead>
 				<tbody>
@@ -127,6 +127,7 @@
 			{#each kind.fields as field (field.key)}
 				{#if field.type === 'yes'}
 					<label class="check"><input type="checkbox" bind:checked={form.values[field.key]} /> {field.label}</label>
+					{#if field.help}<small>{field.help}</small>{/if}
 				{:else if field.type === 'groups' || field.type === 'lists'}
 					<fieldset>
 						<legend>{field.label}</legend>
@@ -142,7 +143,7 @@
 								{#each field.options as option (option)}<option value={option}>{option || 'as usual'}</option>{/each}
 							</select>
 						{:else if field.type === 'words'}
-							<textarea rows="3" spellcheck="false" bind:value={form.values[field.key]}></textarea>
+							<textarea rows="3" spellcheck="false" required={field.needed} placeholder={field.placeholder} bind:value={form.values[field.key]}></textarea>
 						{:else}
 							<input type={field.type ?? 'text'} min="0" required={field.needed} placeholder={field.placeholder} autocomplete="off" spellcheck="false"
 								disabled={field.fixed && form.at !== undefined} bind:value={form.values[field.key]} />

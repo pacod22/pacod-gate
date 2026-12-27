@@ -11,7 +11,7 @@ use crate::{Config, MAX_CONFIG, Problem};
 /// Most changes at once.
 pub const MAX_CHANGES: usize = 100;
 /// Entries of which there can be several.
-const MANY: [&str; 8] = ["upstream", "group", "list", "rule", "zone", "record", "redirect", "receiver"];
+const MANY: [&str; 9] = ["upstream", "group", "list", "rule", "zone", "record", "redirect", "receiver", "dhcp"];
 /// Sections of which there is one.
 const ONE: [&str; 9] =
     ["server", "encrypted", "protection", "detection", "bypass", "log", "devices", "updates", "oidc"];
@@ -183,13 +183,17 @@ fn entries<'a>(document: &'a mut DocumentMut, table: &str) -> Result<&'a mut Arr
 
 fn fill(table: &mut dyn TableLike, set: &Map<String, Json>) -> Result<(), &'static str> {
     // New settings in the order in which people read them.
-    const FIRST: [&str; 9] = ["name", "match", "type", "data", "url", "to", "action", "clients", "lists"];
+    const FIRST: [&str; 10] = ["interface", "name", "match", "type", "data", "url", "to", "action", "clients", "lists"];
     let place = |key: &str| FIRST.iter().position(|first| *first == key).unwrap_or(FIRST.len());
     let mut set: Vec<(&String, &Json)> = set.iter().collect();
     set.sort_by_key(|(key, _)| place(key));
     for (key, value) in set {
         if value.is_null() {
             table.remove(key);
+            continue;
+        }
+        if let Some(tables) = tables(table.get(key), value)? {
+            table.insert(key, Item::ArrayOfTables(tables));
             continue;
         }
         let mut new = convert(value)?;
@@ -205,6 +209,37 @@ fn fill(table: &mut dyn TableLike, set: &Map<String, Json>) -> Result<(), &'stat
         }
     }
     Ok(())
+}
+
+/// Entries inside an entry, such as `[[dhcp.fixed]]`. Those that stay as they are keep their comments. `None`
+/// if the value is something else.
+fn tables(old: Option<&Item>, value: &Json) -> Result<Option<ArrayOfTables>, &'static str> {
+    let entries: Vec<_> = value.as_array().into_iter().flatten().filter_map(Json::as_object).collect();
+    if entries.is_empty() || Some(entries.len()) != value.as_array().map(Vec::len) {
+        return Ok(None);
+    }
+    let old = old.and_then(Item::as_array_of_tables).into_iter().flatten();
+    let mut old: Vec<_> = old.map(|table| (toml::from_str::<Json>(&table.to_string()).ok(), table)).collect();
+    let mut new = ArrayOfTables::new();
+    for entry in entries {
+        // Usually, almost all are the same and in the same order.
+        let same = old.iter().position(|(known, _)| known.as_ref().and_then(Json::as_object) == Some(entry));
+        let mut table = Table::new();
+        match same {
+            Some(at) => {
+                table = old.remove(at).1.clone();
+                // The place in the text is that of the whole list.
+                table.set_position(None);
+            }
+            None => {
+                for (key, value) in entry {
+                    table.insert(key, Item::Value(convert(value)?));
+                }
+            }
+        }
+        new.push(table);
+    }
+    Ok(Some(new))
 }
 
 /// Only what settings can be: texts, whole numbers, yes or no, and lists of them.
@@ -380,5 +415,31 @@ lists = [\"ads\"]
         assert_eq!(found(&kids).len(), 4);
         assert_eq!(found(&kids)[2]["action"], "block");
         assert_eq!(found(&edit(&kids, &[name("block", Some("kids"))]).expect("possible"))[3]["action"], "block");
+    }
+
+    #[test]
+    fn entries_inside_an_entry() {
+        let text = "[[upstream]]\nurl = \"udp://192.0.2.53\"\n\n[[dhcp]]\ninterface = \"eth0\"\nrange = [\"10.0.0.10\", \"10.0.0.20\"]\n\n\
+            # The printer\n[[dhcp.fixed]]\nmac = \"02:00:00:00:00:01\" # new one\naddress = \"10.0.0.2\"\n\n\
+            [[dhcp.fixed]]\nmac = \"02:00:00:00:00:02\"\naddress = \"10.0.0.3\"\n\n# The end\n[log]\ndays = 7\n";
+        let all = settings(text).expect("correct")["dhcp"][0]["fixed"].clone();
+        let set = |fixed: Json| json!([{"do": "change", "table": "dhcp", "at": 0, "set": {"fixed": fixed}}]);
+        let more = json!({"mac": "02:00:00:00:00:03", "address": "10.0.0.4"});
+        let new = change(text, set(json!([all[0], more]))).expect("possible");
+        assert!(new.contains("# The printer\n[[dhcp.fixed]]\nmac = \"02:00:00:00:00:01\" # new one\n"), "{new}");
+        assert!(!new.contains("00:02") && new.ends_with("# The end\n[log]\ndays = 7\n"), "{new}");
+        assert_eq!(settings(&new).expect("correct")["dhcp"][0]["fixed"], json!([all[0], more]));
+        for (fixed, wanted) in [(json!(null), json!(null)), (json!([]), json!([])), (json!([more]), json!([more]))] {
+            let new = change(text, set(fixed)).expect("possible");
+            assert_eq!(settings(&new).expect("correct")["dhcp"][0]["fixed"], wanted, "{new}");
+        }
+        assert!(change(text, set(json!([{"mac": {"a": 1}}]))).is_err());
+        assert!(change(text, set(json!([1, {"mac": "a"}]))).is_err());
+        let new = change(
+            text,
+            json!([{"do": "add", "table": "dhcp", "entry": {
+            "interface": "eth1", "range": ["10.1.0.10", "10.1.0.20"], "fixed": [more]}}]),
+        );
+        assert_eq!(settings(&new.expect("possible")).expect("correct")["dhcp"][1]["fixed"], json!([more]));
     }
 }

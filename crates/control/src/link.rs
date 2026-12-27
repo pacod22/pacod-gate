@@ -108,6 +108,12 @@ pub struct RangeState {
     pub size: u32,
     /// More new devices came in the last minute than get an address.
     pub limited: bool,
+    /// Nobody gets an address yet: first, the network is searched for other DHCP servers.
+    #[serde(default)]
+    pub waits: bool,
+    /// The other DHCP servers.
+    #[serde(default)]
+    pub others: Vec<std::net::Ipv4Addr>,
     /// What devices are told over IPv6, if they are.
     pub ipv6: Option<RangeIpv6>,
 }

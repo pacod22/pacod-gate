@@ -7,8 +7,9 @@ use std::net::{IpAddr, Ipv6Addr};
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
     Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, DhcpLeases, Explained, Failure, Finding,
-    Firewall, Host, Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Overview, Role,
-    RolledBack, Search, Service, Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
+    Firewall, Host, ImportedLeases, Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome,
+    Overview, Role, RolledBack, Search, Service, Shown, Status, Store, Tested, Updated, date, is_running, printable,
+    request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -28,6 +29,8 @@ pub enum Command {
     Firewall(firewall::Action),
     /// `import pihole <directory>` or `import adguard <file>`
     Import(import::From, String),
+    /// `leases import <file>`
+    Leases(String),
     /// `backup <file>` or `restore <file>`, and a file with the passphrase
     Backup(backup::Action, String, Option<String>),
     /// Anything without a file.
@@ -86,6 +89,7 @@ impl Command {
             ("findings", []) => Command::Call(Call::Findings),
             ("devices", []) => Command::Call(Call::Devices),
             ("leases", []) => Command::Call(Call::Leases),
+            ("leases", ["import", file]) => Command::Leases(file.to_string()),
             ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
                 let mut options = Options::parse(options, &[])?;
@@ -209,6 +213,12 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
             let applied: Applied = ask(&service, &Call::Apply { base: None }, read(file)?)?;
             say(&show_applied(&applied))
         }
+        Command::Leases(file) => {
+            let ImportedLeases { current, over, left } = ask(&service, &Call::ImportLeases, read(file)?)?;
+            let mut text = format!("taken over: {current} current leases, {over} that are over\n");
+            text.extend(left.iter().map(|line| format!("not taken over: {}\n", printable(line))));
+            say(&text)
+        }
         Command::Firewall(firewall::Action::Show(format)) => say(&firewall::show(service.store(), *format)?),
         Command::Firewall(action) => firewall::change(*action, service.store()),
         Command::Import(from, path) => import::run(*from, path, service.store()),
@@ -247,6 +257,10 @@ fn run_as(owner: (u32, u32), command: &Command, words: &[&str], store: &Store) -
     let content = match command {
         Command::Check(file) | Command::Apply(file) => {
             words[1] = "-";
+            Some(read(file)?)
+        }
+        Command::Leases(file) => {
+            words[2] = "-";
             Some(read(file)?)
         }
         Command::Call(_) | Command::Firewall(_) | Command::Import(..) | Command::Backup(..) => None,
@@ -625,6 +639,9 @@ fn show_status(status: &Status) -> String {
         text += &format!("dhcp: running for {} s\n", dhcp.uptime);
         for range in &dhcp.ranges {
             text += &format!("  {}: {} of {} addresses in use\n", range.interface, range.leased, range.size);
+            if range.waits {
+                text += "    waits until the search for other DHCP servers has found none\n";
+            }
             if let Some(told) = range.ipv6.as_ref().filter(|told| told.problem.is_none()) {
                 let list = |all: &[Ipv6Addr], end: &str| match all {
                     [] => "none".into(),
