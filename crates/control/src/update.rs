@@ -359,7 +359,7 @@ impl Store {
         read_json(&self.lists().join(format!("{name}.json"))).filter(|_| self.list(name).exists())
     }
 
-    fn replace_list(&self, name: &str, file: &Path, copy: &Copy) -> Result<(), Error> {
+    pub(crate) fn replace_list(&self, name: &str, file: &Path, copy: &Copy) -> Result<(), Error> {
         let target = self.list(name);
         let wrong = |error| Error::Io(target.clone(), error);
         File::open(file).and_then(|file| file.sync_all()).map_err(wrong)?;

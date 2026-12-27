@@ -34,6 +34,8 @@ fn changes(call: &Call) -> Option<Action> {
     match call {
         Call::Config | Call::Check | Call::Explain { .. } | Call::Queries(_) | Call::Findings => None,
         Call::Devices => None,
+        Call::Backup => Some(Action::Backup),
+        Call::Restore => Some(Action::Restore),
         Call::Users | Call::Apps | Call::Audit { .. } | Call::Status | Call::Statistics { .. } | Call::Metrics => None,
         // Only shows what a change would lead to.
         Call::Settings | Call::Edit { .. } => None,

@@ -111,6 +111,15 @@ pub struct RolledBack {
     pub dns: Option<Activated>,
 }
 
+/// Why there is a new version.
+enum Why {
+    Apply,
+    /// Lists have changed, and how.
+    Lists(String),
+    /// Everything comes from this backup.
+    Restore(String),
+}
+
 impl Store {
     /// Uses this directory. It is created with the first change.
     pub fn new(root: impl Into<PathBuf>) -> Store {
@@ -208,7 +217,7 @@ impl Store {
     /// Compiles the active configuration again, with the lists as they are now. `lists` says how they
     /// have changed.
     pub(crate) fn reapply(&self, by: &Actor, lists: String) -> Result<Applied, Error> {
-        self.replace(None, None, by, Some(lists))
+        self.replace(None, None, by, Why::Lists(lists))
     }
 
     /// Who changed what.
@@ -270,17 +279,16 @@ impl Store {
     /// The same, but only if the active configuration still has the hash `base`. So nobody takes back
     /// what somebody else has changed meanwhile.
     pub fn apply_to(&self, text: &str, base: Option<&str>, by: &Actor) -> Result<Applied, Error> {
-        self.replace(Some(text), base, by, None)
+        self.replace(Some(text), base, by, Why::Apply)
+    }
+
+    /// The same with the configuration of a backup. `from` says which one.
+    pub(crate) fn restore(&self, text: &str, by: &Actor, from: String) -> Result<Applied, Error> {
+        self.replace(Some(text), None, by, Why::Restore(from))
     }
 
     /// Without a text: the active one again.
-    fn replace(
-        &self,
-        text: Option<&str>,
-        base: Option<&str>,
-        by: &Actor,
-        lists: Option<String>,
-    ) -> Result<Applied, Error> {
+    fn replace(&self, text: Option<&str>, base: Option<&str>, by: &Actor, why: Why) -> Result<Applied, Error> {
         let _lock = self.lock()?;
         // Read only now: before, another change could still be running.
         let old;
@@ -308,11 +316,12 @@ impl Store {
             Some(active) => format!("version {version} instead of {active}"),
             None => format!("version {version}, the first one"),
         };
-        let change = match lists {
-            Some(difference) => Change { action: Action::Lists, about, difference },
-            None => {
-                let difference = difference(&self.old_text(active), text);
-                Change { action: Action::Apply, about, difference }
+        let difference = || difference(&self.old_text(active), text);
+        let change = match why {
+            Why::Lists(difference) => Change { action: Action::Lists, about, difference },
+            Why::Apply => Change { action: Action::Apply, about, difference: difference() },
+            Why::Restore(from) => {
+                Change { action: Action::Restore, about: format!("{about}, {from}"), difference: difference() }
             }
         };
         let dns = self.audit().change(by, change, || {
@@ -499,7 +508,7 @@ impl Store {
     }
 
     /// Held by the system, so it ends with the process in every case.
-    fn lock(&self) -> Result<File, Error> {
+    pub(crate) fn lock(&self) -> Result<File, Error> {
         lock(&self.root)
     }
 }
@@ -558,7 +567,7 @@ impl Drop for Temporary {
 }
 
 /// Readable for the group, to which the DNS process belongs, and for nobody else.
-fn create_dir(path: &Path) -> Result<(), Error> {
+pub(crate) fn create_dir(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::DirBuilderExt;
     DirBuilder::new().recursive(true).mode(0o750).create(path).map_err(|error| Error::Io(path.into(), error))
 }

@@ -33,6 +33,7 @@ pacod-gate apply /root/config.toml
 [ -z "$(find $root -user root)" ] || fail "files of root in the store"
 
 setpriv --reuid pacod-gate --regid pacod-gate --clear-groups --no-new-privs pacod-gate control &
+control=$!
 setpriv --reuid pacod-gate-dns --regid pacod-gate --clear-groups --no-new-privs \
 	--inh-caps -all,+net_bind_service --ambient-caps -all,+net_bind_service \
 	--bounding-set -all,+net_bind_service pacod-gate dns &
@@ -60,4 +61,14 @@ for path in $root/control/tls/key.pem $root/control/users.json; do
 	as_dns cat "$path" > /dev/null 2>&1 && fail "dns can read $path"
 done
 as_dns touch $root/log/allowed || fail "dns cannot write its log"
+# A backup by root, and back again: with `control` and without it. Only root can read the file.
+passphrase='a passphrase of this test'
+echo "$passphrase" | pacod-gate backup /root/backup > /tmp/last || fail "no backup through control"
+[ "$(stat -c '%a %U' /root/backup)" = '600 root' ] || fail "others can read the backup"
+echo "$passphrase" | pacod-gate restore /root/backup | grep -q 'version 3 is active' || fail "no restore through control"
+kill "$control"; wait "$control" || true
+echo "$passphrase" | pacod-gate backup /root/second > /tmp/last || fail "no backup without control"
+echo "$passphrase" | pacod-gate restore /root/second | grep -q 'version 4 is active' || fail "no restore without control"
+[ "$(stat -c '%a %U' /root/second)" = '600 root' ] || fail "others can read the second backup"
+[ -z "$(find $root -user root)" ] || fail "files of root in the store after a restore"
 echo "users: everything as expected"

@@ -417,3 +417,39 @@ test('after the end of a session, the next person sees nothing of the one before
 	await admin.click('Log out');
 	await admin.shows('I have a code');
 });
+
+test('a backup from the page brings users and configuration back', async () => {
+	const page = person(await chrome.page());
+	await page.go(`${gate.url}/#/setup`);
+	await page.fill('Code from the administrator', await gate.code('keeper', 'administrator'));
+	await page.click('Choose a password');
+	await page.shows('Welcome, keeper');
+	const key = (await page.run(`document.querySelector('.secret').textContent`)).replaceAll(' ', '');
+	await page.fill('New password', PASSWORD);
+	await page.fill('Again', PASSWORD);
+	await page.fill('Code that the app shows', totp(key));
+	await page.click('Save and log in');
+	await page.until(`document.querySelector('main h1')?.textContent === 'Overview'`);
+	await page.open('config', 'Configuration');
+	// The browser would save the file; the test takes it before that.
+	await page.run(`{ const make = URL.createObjectURL; URL.createObjectURL = (content) => ((window.made = content), make(content)); HTMLAnchorElement.prototype.click = () => {}; }`);
+	await page.fill('New passphrase', 'a passphrase for this');
+	await page.fill('Again', 'a passphrase for that');
+	await page.click('Make a backup');
+	await page.done('two different passphrases');
+	await page.fill('Again', 'a passphrase for this');
+	await page.click('Make a backup');
+	await page.done('The backup is made.');
+	await page.picture('backup');
+	const content = await page.run(`window.made.arrayBuffer().then((content) => [...new Uint8Array(content)])`);
+	assert.ok(content.length > 500 && !Buffer.from(content).includes('keeper'));
+	await page.run(`{ const files = new DataTransfer(); files.items.add(new File([window.made], 'x.backup')); const node = document.querySelector('input[type=file]'); node.files = files.files; node.dispatchEvent(new Event('change', { bubbles: true })); }`);
+	await page.fill('Passphrase of the backup', 'a passphrase for this');
+	await page.run(`document.querySelector('.check input[required]').click()`);
+	await page.click('Restore', 'button');
+	await page.until(`document.querySelector('.notice')?.textContent.includes('users from the backup. Log in again.')`);
+	await page.shows('Log in');
+	assert.match(await gate.command('user', 'list'), /keeper/);
+	assert.deepEqual(page.problems.filter((problem) => !problem.includes('401')), []);
+	await page.close();
+});

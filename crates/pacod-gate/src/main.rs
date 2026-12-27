@@ -1,6 +1,7 @@
 //! The program `pacod-gate`: every process of the gateway and its command line in one file.
 #![forbid(unsafe_code)]
 
+mod backup;
 mod cli;
 mod dns;
 mod firewall;
@@ -35,6 +36,12 @@ Commands:
                 write a configuration with everything that can be taken over from an unpacked
                 export of Pi-hole 6 or from AdGuardHome.yaml, and a report of all the rest;
                 activates nothing
+  backup <file> [--passphrase-file <file>]
+                write configuration, lists and users to a new, encrypted file; - is standard output
+  restore <file> [--passphrase-file <file>]
+                use everything from a backup; replaces the users and ends all sessions;
+                - is standard input. Both ask for the passphrase, or read it from the first line
+                of standard input
   rollback      make the version before the active one active again
   update        load the lists now; with --confirm, also accept a change of more than half
   explain <name or URL> --client <address> [--type <type>]

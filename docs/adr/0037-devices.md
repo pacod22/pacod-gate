@@ -25,3 +25,7 @@
 - Devices behind a router that answers for them (proxy ARP) or changes their addresses (NAT) look like one device.
 - An address that has just moved to another device counts for the old one for up to 10 minutes.
 - A MAC address can be forged. The overview is no protection.
+
+## Measured
+
+Linux arm64 in a container, one thread for DNS, answers from the cache, about 180,000 queries per second: with the overview, `control` needs 0.55 µs per query, a tenth of a core, and at most 6.8 MB (3.7 MB without). Throughput and work of the DNS process are the same within the spread of the measurement. On a device with one core, both share it.

@@ -9,6 +9,7 @@ use pacod_gate_wire::Name;
 
 use crate::answers::Failure;
 use crate::audit::MAX_ENTRIES;
+use crate::backup::{MAX_BACKUP, MAX_ORDER};
 use crate::link::MAX_PAUSE;
 use crate::login::{Caller, LONGEST_DAYS, Role};
 
@@ -73,6 +74,10 @@ pub enum Call {
     Findings,
     /// `GET /v1/devices`: the overview of the network.
     Devices,
+    /// `POST /v1/backup`: one encrypted file. The body is a line with the passphrase.
+    Backup,
+    /// `POST /v1/restore`: the same line, and then the file.
+    Restore,
     /// `GET /v1/users`
     Users,
     /// `POST /v1/users/code`: a code with which this user chooses a password.
@@ -218,6 +223,8 @@ impl Call {
             }),
             ("GET", "/v1/findings") => Call::Findings,
             ("GET", "/v1/devices") => Call::Devices,
+            ("POST", "/v1/backup") => Call::Backup,
+            ("POST", "/v1/restore") => Call::Restore,
             ("GET", "/v1/users") => Call::Users,
             ("DELETE", "/v1/users") => Call::RemoveUser { name: parameters.needed("name")? },
             ("POST", "/v1/users/code") => {
@@ -259,7 +266,7 @@ impl Call {
             | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
-            | (_, "/metrics") => {
+            | (_, "/metrics" | "/v1/backup" | "/v1/restore") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
             _ => return Err(Failure::new(404, "there is nothing at this address")),
@@ -284,6 +291,8 @@ impl Call {
             Call::Users | Call::Apps | Call::Audit { .. } => (Role::Administrator, false),
             Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit => (Role::Administrator, true),
             Call::AddApp { .. } | Call::RemoveApp { .. } => (Role::Administrator, true),
+            // With the users: hashes of passwords, and secrets of second factors.
+            Call::Backup | Call::Restore => (Role::Administrator, true),
             Call::NoteFirewall(_) => {
                 let local = matches!(caller, Caller::Local { .. });
                 let what = "only the command line on the machine changes the firewall";
@@ -300,7 +309,7 @@ impl Call {
             }
             // Whoever finds one must not be able to stay.
             Caller::App { .. } if only_recent || matches!(self, Call::Users | Call::Apps) => {
-                Err(Failure::new(403, "an app password never manages users, app passwords or the audit log"))
+                Err(Failure::new(403, "an app password never manages users, app passwords, backups or the audit log"))
             }
             Caller::User { .. } | Caller::App { .. } => Ok(()),
         }
@@ -311,6 +320,9 @@ impl Call {
         match self {
             Call::Check | Call::Apply { .. } => MAX_CONFIG,
             Call::Edit { .. } => MAX_EDIT,
+            Call::Backup => MAX_ORDER,
+            // With a large one, the rest goes to the disk.
+            Call::Restore => MAX_ORDER + MAX_BACKUP as usize,
             _ => 0,
         }
     }
@@ -366,6 +378,8 @@ impl Call {
             }
             Call::Findings => out.path("GET", "/v1/findings"),
             Call::Devices => out.path("GET", "/v1/devices"),
+            Call::Backup => out.path("POST", "/v1/backup"),
+            Call::Restore => out.path("POST", "/v1/restore"),
             Call::Users => out.path("GET", "/v1/users"),
             Call::Invite { name, role } => {
                 let method = out.path("POST", "/v1/users/code");

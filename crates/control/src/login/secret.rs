@@ -83,6 +83,22 @@ impl Password {
     }
 }
 
+/// Whether somebody may protect a backup with this.
+pub(crate) fn is_passphrase(text: &str) -> Result<(), String> {
+    if text.chars().count() < SHORTEST || text.len() > LONGEST {
+        return Err(format!("a passphrase must have {SHORTEST} characters or more, and at most {LONGEST} bytes"));
+    }
+    Ok(())
+}
+
+/// A key from a passphrase. The numbers may come from a file that somebody else has made.
+pub(crate) fn key_of(passphrase: &str, salt: &[u8], memory: u32, rounds: u32) -> Result<[u8; 32], String> {
+    if !(8..=4 * MEMORY).contains(&memory) || !(1..=10).contains(&rounds) {
+        return Err("the numbers for the passphrase are not possible".into());
+    }
+    calculate(passphrase, salt, (memory, rounds, 1))
+}
+
 fn calculate(password: &str, salt: &[u8], (memory, rounds, lanes): (u32, u32, u32)) -> Result<[u8; 32], String> {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut hash = [0; 32];
@@ -116,6 +132,13 @@ impl Totp {
             (0..8).rev().map(move |at| char::from(LETTERS[(number >> (5 * at)) as usize % 32])).collect::<String>()
         };
         bytes.as_chunks::<5>().0.iter().map(|part| letter(part)).collect()
+    }
+
+    /// Codes that were used before the secret came back from a backup do not count again.
+    pub(crate) fn continues(&mut self, old: &Totp) {
+        if self.secret == old.secret {
+            self.last = self.last.max(old.last);
+        }
     }
 
     /// Whether the code is right at this moment, in seconds since 1970. If so, it is used up.

@@ -1,4 +1,5 @@
 <script>
+	import Backup from '../lib/Backup.svelte';
 	import { app, apply, attempt, loadConfig, post, rollback } from '../lib/state.svelte.js';
 	import { clean, number } from '../lib/text.js';
 
@@ -52,3 +53,5 @@
 	<button disabled={busy || (!changed && !outdated)} onclick={() => attempt(loadConfig).then(fresh)}>Load again</button>
 	<button disabled={busy || changed} onclick={() => run(() => rollback())}>Back to the version before</button>
 </div>
+
+<Backup />

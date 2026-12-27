@@ -49,6 +49,8 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::Apps, Right::Administrator),
         (Call::AddApp { name: "new".into(), role: Right::Viewer, days: 1 }, Right::Administrator),
         (Call::RemoveApp { name: "nothing".into() }, Right::Administrator),
+        (Call::Backup, Right::Administrator),
+        (Call::Restore, Right::Administrator),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -75,10 +77,12 @@ fn calls() -> Vec<(Call, Right)> {
         Call::Apps => 21,
         Call::AddApp { .. } => 22,
         Call::RemoveApp { .. } => 23,
+        Call::Backup => 24,
+        Call::Restore => 25,
         // Not even for administrators in the network; see below.
         Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..24), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..26), "a call is missing");
     calls
 }
 
@@ -245,7 +249,7 @@ fn a_live_view_ends_with_the_user_and_strangers_do_not_lock_out_the_administrato
 }
 
 #[test]
-fn only_a_new_login_may_change_users() {
+fn only_a_new_login_may_change_users_or_have_a_backup() {
     for (call, _) in calls() {
         let old = Caller::User { name: "admin".into(), role: Right::Administrator, recent: false };
         let needs_new = matches!(
@@ -255,6 +259,8 @@ fn only_a_new_login_may_change_users() {
                 | Call::AcceptAudit
                 | Call::AddApp { .. }
                 | Call::RemoveApp { .. }
+                | Call::Backup
+                | Call::Restore
         );
         assert_eq!(call.permit(&old).err().map(|failure| failure.status), needs_new.then_some(403), "{call:?}");
         assert!(call.permit(&Caller::Local { uid: 0 }).is_ok());
@@ -449,6 +455,8 @@ fn every_call_with_app_passwords() {
                 | Call::RemoveUser { .. }
                 | Call::AcceptAudit
                 | Call::Apps
+                | Call::Backup
+                | Call::Restore
                 | Call::AddApp { .. }
                 | Call::RemoveApp { .. }
         );

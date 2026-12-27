@@ -264,8 +264,6 @@ impl Service {
     /// again and again: an address can come later, and a file can be repaired. Needs a thread of its own.
     pub fn serve_web(self: &Arc<Self>) -> ! {
         let mut follower = Follower::default();
-        // Kept, so that a change of the address does not log anybody out.
-        let mut logins = None;
         loop {
             follower.look(self);
             if follower.wanted.addresses.is_empty() {
@@ -273,7 +271,7 @@ impl Service {
                 std::thread::sleep(LOOK);
                 continue;
             }
-            let problem = match self.open(&follower.wanted, &mut logins) {
+            let problem = match self.open(&follower.wanted) {
                 Ok((entrance, listeners)) => {
                     for address in &entrance.addresses {
                         eprintln!("pacod-gate control: API on https://{address}");
@@ -291,18 +289,10 @@ impl Service {
         }
     }
 
-    fn open(
-        &self,
-        wanted: &Wanted,
-        logins: &mut Option<Arc<Logins>>,
-    ) -> Result<(Arc<Entrance>, Vec<StdListener>), String> {
+    fn open(&self, wanted: &Wanted) -> Result<(Arc<Entrance>, Vec<StdListener>), String> {
         let certificate = certificate(&self.store().api_tls(), wanted)?;
-        let logins = match logins {
-            Some(logins) => logins.clone(),
-            None => logins
-                .insert(Arc::new(Logins::open(&self.store().root().join("control"), self.store().audit())?))
-                .clone(),
-        };
+        // The same ones as before, so that a change of the address does not log anybody out.
+        let logins = self.logins()?;
         let listen = |address: &SocketAddr| {
             let listener = pacod_gate_sys::socket::listen(*address);
             let listener = listener.and_then(|listener| Ok((listener.local_addr()?, listener)));
@@ -973,7 +963,7 @@ mod tests {
         std::fs::create_dir_all(place.join("control")).expect("a directory");
         let wanted = Wanted { addresses: vec![([127, 0, 0, 1], 0).into()], names: Vec::new(), ..Wanted::default() };
         let service = Arc::new(Service::new(crate::Store::new(&place), "/none".into()));
-        let (entrance, _listeners) = service.open(&wanted, &mut None).expect("open");
+        let (entrance, _listeners) = service.open(&wanted).expect("open");
         let count = || Arc::new(Semaphore::new(1));
         let (calls, live, entering, asking, connections) = (count(), count(), count(), count(), count());
         let ending = watch::Sender::new(false);

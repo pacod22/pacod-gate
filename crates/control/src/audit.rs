@@ -91,6 +91,10 @@ pub enum Action {
     Rollback,
     /// Blocking was paused, or goes on.
     Pause,
+    /// Everything of a backup is used.
+    Restore,
+    /// Somebody got a backup.
+    Backup,
     /// Users and what they may do.
     User,
     /// The firewall of this machine.
@@ -113,6 +117,8 @@ impl Action {
             Action::Lists => "lists",
             Action::Rollback => "rollback",
             Action::Pause => "pause",
+            Action::Restore => "restore",
+            Action::Backup => "backup",
             Action::User => "user",
             Action::Firewall => "firewall",
             Action::Failed => "failed",

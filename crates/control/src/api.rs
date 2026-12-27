@@ -1,8 +1,9 @@
 //! The API over HTTP on a Unix socket: server and client.
 
 use std::convert::Infallible;
+use std::fs::File;
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::net::UnixListener as StdListener;
 use std::path::Path;
 use std::pin::Pin;
@@ -27,6 +28,8 @@ use crate::service::Service;
 const CONNECTIONS: usize = 16;
 /// How long a client may take to send its request.
 const RECEIVE: Duration = Duration::from_secs(30);
+/// Size of the parts in which something large is sent.
+const PART: usize = 64 << 10;
 /// Longest error that the client reads.
 const MAX_ERROR: usize = 64 << 10;
 
@@ -97,19 +100,38 @@ pub(crate) async fn carry_out(
     let kind = match call {
         Call::Config => "application/toml",
         Call::Metrics => "text/plain; version=0.0.4",
+        Call::Backup => "application/octet-stream",
         Call::Queries(_) | Call::Audit { .. } => "application/x-ndjson",
         _ => "application/json",
     };
-    let body = timeout(RECEIVE, collect(body, call.longest_body()));
-    let body = body.await.map_err(|_| Failure::new(408, "the request did not arrive completely"))??;
+    let late = |_| Failure::new(408, "the request did not arrive completely");
+    let is_restore = call == Call::Restore;
+    let (body, mut file) = if is_restore {
+        (Vec::new(), Some(spool(service.clone(), body, call.longest_body()).await?))
+    } else {
+        (timeout(RECEIVE, collect(body, call.longest_body())).await.map_err(late)??, None)
+    };
     // Holds the thread back when the client reads slowly.
-    let (sender, mut parts) = mpsc::channel::<Bytes>(4);
+    let (sender, mut parts) = mpsc::channel::<io::Result<Bytes>>(4);
     let running = tokio::task::spawn_blocking(move || {
-        let mut send = |part: Vec<u8>| goes_on() && sender.blocking_send(part.into()).is_ok();
-        service.call(&caller, call, &body, &mut send)
+        let mut has_begun = false;
+        let mut send = |part: Vec<u8>| {
+            // A restore ends all sessions, also that of whoever wants to know what came of it.
+            has_begun = (is_restore || goes_on()) && sender.blocking_send(Ok(part.into())).is_ok();
+            has_begun
+        };
+        let result = match &mut file {
+            Some(file) => service.restore_from(&caller, file, &mut send),
+            None => service.call(&caller, call, &body, &mut send),
+        };
+        if let (Err(failure), true) = (&result, has_begun) {
+            // Breaks the connection. An answer that only stops would look like a complete one.
+            let _ = sender.blocking_send(Err(io::Error::other(failure.error.clone())));
+        }
+        result
     });
     // An error comes before the first part, or cuts the answer off.
-    if let Some(first) = parts.recv().await {
+    if let Some(Ok(first)) = parts.recv().await {
         return Ok(respond(200, kind, Answer { first: Some(first), rest: Some(parts) }));
     }
     match running.await {
@@ -124,6 +146,38 @@ pub(crate) fn respond(status: u16, kind: &'static str, answer: Answer) -> Respon
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(kind));
     response
+}
+
+/// Writes a large body to a file that has no name any more, and so disappears by itself. The client may
+/// take its time, but not stop.
+async fn spool(service: Arc<Service>, mut body: Incoming, limit: usize) -> Result<File, Failure> {
+    let (sender, mut parts) = mpsc::channel::<Bytes>(4);
+    let writing = tokio::task::spawn_blocking(move || {
+        let place = service.store().temporary()?;
+        let path = place.path().join("upload");
+        let wrong = |error| Failure::from(crate::store::Error::Io(path.clone(), error));
+        let mut file = crate::backup::new_file(&path).map_err(wrong)?;
+        while let Some(part) = parts.blocking_recv() {
+            file.write_all(&part).map_err(wrong)?;
+        }
+        file.rewind().map_err(wrong)?;
+        Ok::<_, Failure>(file)
+    });
+    let mut length = 0;
+    loop {
+        let next = timeout(RECEIVE, poll_fn(|context| Pin::new(&mut body).poll_frame(context))).await;
+        let Some(frame) = next.map_err(|_| Failure::new(408, "the request did not arrive completely"))? else { break };
+        let Ok(data) = frame.map_err(|error| Failure::new(400, error))?.into_data() else { continue };
+        length += data.len();
+        if length > limit {
+            return Err(Failure::new(413, format!("more than {limit} bytes")));
+        }
+        if sender.send(data).await.is_err() {
+            break;
+        }
+    }
+    drop(sender);
+    writing.await.map_err(|error| Failure::new(500, error))?
 }
 
 /// Reads a body, but no more than `limit` bytes.
@@ -143,7 +197,7 @@ pub(crate) async fn collect(mut body: Incoming, limit: usize) -> Result<Vec<u8>,
 /// The body of an answer: parts as they come.
 pub(crate) struct Answer {
     first: Option<Bytes>,
-    rest: Option<mpsc::Receiver<Bytes>>,
+    rest: Option<mpsc::Receiver<io::Result<Bytes>>>,
 }
 
 impl Answer {
@@ -159,17 +213,17 @@ impl Answer {
 
 impl Body for Answer {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = io::Error;
 
-    fn poll_frame(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    fn poll_frame(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         if let Some(first) = self.first.take().filter(|first| !first.is_empty()) {
             return Poll::Ready(Some(Ok(Frame::data(first))));
         }
         let Some(rest) = &mut self.rest else { return Poll::Ready(None) };
         loop {
             match std::task::ready!(rest.poll_recv(context)) {
-                Some(part) if part.is_empty() => {}
-                part => return Poll::Ready(part.map(|part| Ok(Frame::data(part)))),
+                Some(Ok(part)) if part.is_empty() => {}
+                part => return Poll::Ready(part.map(|part| part.map(Frame::data))),
             }
         }
     }
@@ -208,12 +262,33 @@ impl hyper::rt::Timer for Timer {
     }
 }
 
-/// Sends a call to the socket of a running `control`, and hands on the answer in parts. Returns
-/// `None` if nobody listens there.
+/// Reads something in a thread of its own, as fast as somebody takes it.
+fn read_parts(mut input: Box<dyn Read + Send>) -> mpsc::Receiver<io::Result<Bytes>> {
+    let (sender, parts) = mpsc::channel(4);
+    std::thread::spawn(move || {
+        loop {
+            let mut part = Vec::with_capacity(PART);
+            let part = match (&mut input).take(PART as u64).read_to_end(&mut part) {
+                Ok(0) => return,
+                Ok(_) => Ok(part.into()),
+                Err(error) => Err(error),
+            };
+            if sender.blocking_send(part).is_err() {
+                return;
+            }
+        }
+    });
+    parts
+}
+
+/// Sends a call to the socket of a running `control`, and hands on the answer in parts. `rest` follows
+/// after the body, if it is too large for the memory. Returns `None` if nobody listens there; then nothing
+/// of it was read.
 pub fn request(
     socket: &Path,
     call: &Call,
     body: Vec<u8>,
+    rest: Option<Box<dyn Read + Send>>,
     out: &mut dyn FnMut(Vec<u8>) -> bool,
 ) -> Option<Result<(), Failure>> {
     let broken = |error: &dyn std::fmt::Display| Failure::new(502, format!("{}: {error}", socket.display()));
@@ -229,7 +304,7 @@ pub fn request(
         let connection = tokio::spawn(connection);
         let (method, address) = call.address();
         let request = Request::builder().method(method).uri(address).header(header::HOST, "localhost");
-        let body = Answer { first: Some(body.into()), rest: None };
+        let body = Answer { first: Some(body.into()), rest: rest.map(read_parts) };
         let request = request.body(body).map_err(|error| broken(&error))?;
         let mut response = sender.send_request(request).await.map_err(|error| broken(&error))?;
         if !response.status().is_success() {

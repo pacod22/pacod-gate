@@ -170,6 +170,17 @@ impl<T: Named + Clone + Serialize + DeserializeOwned> Table<T> {
     }
 }
 
+/// Whether these can be all users: from a backup, whose content nobody has checked before.
+pub(crate) fn are_users(list: &[User]) -> Result<(), String> {
+    let mut names: Vec<&str> = list.iter().map(|user| &*user.name).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != list.len() || list.len() > MOST || !names.iter().all(|name| is_name(name)) {
+        return Err("the users of the backup are not possible".into());
+    }
+    Ok(())
+}
+
 /// Whether a name can belong to a user or an app password.
 pub(crate) fn is_name(text: &str) -> bool {
     let good =

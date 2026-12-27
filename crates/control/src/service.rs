@@ -19,7 +19,7 @@ use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::devices::{Devices, Overview};
 use crate::link::{LinkError, Request, State, Top, UpstreamState};
-use crate::login::{Caller, Role, fingerprint};
+use crate::login::{Caller, Logins, Role, fingerprint};
 use crate::makers::Makers;
 use crate::store::{Error, Store};
 use crate::update::{Attempts, Updater};
@@ -61,6 +61,8 @@ pub struct Service {
     /// The devices in the network, if this process watches over them.
     pub(crate) devices: Mutex<Option<Devices>>,
     makers: Mutex<Makers>,
+    /// The only copy of the users in this process, once somebody has needed them.
+    logins: Mutex<Option<Arc<Logins>>>,
 }
 
 #[derive(Debug)]
@@ -112,7 +114,18 @@ impl Service {
             audited: Mutex::default(),
             devices: Mutex::default(),
             makers: Mutex::default(),
+            logins: Mutex::default(),
         }
+    }
+
+    /// The users. Always the same ones, so that nobody writes back what somebody else has replaced.
+    pub(crate) fn logins(&self) -> Result<Arc<Logins>, String> {
+        let mut logins = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(logins) = &*logins {
+            return Ok(logins.clone());
+        }
+        let new = Arc::new(Logins::open(&self.store.root().join("control"), self.store.audit())?);
+        Ok(logins.insert(new).clone())
     }
 
     /// Notes which protections the process of this service lacks, for `status`.
@@ -298,6 +311,12 @@ impl Service {
         Updater::new(&self.store, &self.program)
     }
 
+    /// Restores a backup that is too large for the memory. The same as [`Call::Restore`].
+    pub fn restore_from(&self, caller: &Caller, body: &mut dyn Read, out: Out) -> Result<(), Failure> {
+        Call::Restore.permit(caller)?;
+        json(&self.restore(&Actor::from(caller), body)?, out)
+    }
+
     /// Carries out a call. May take long. The answer is one JSON value; for `Queries` one in each
     /// line, and for `Config` and `Metrics` text. Nothing is sent before an error.
     pub fn call(&self, caller: &Caller, call: Call, body: &[u8], out: Out) -> Result<(), Failure> {
@@ -326,6 +345,8 @@ impl Service {
             Call::Queries(search) => self.queries(&search, out),
             Call::Findings => json(&self.findings()?, out),
             Call::Devices => json(&self.overview()?, out),
+            Call::Backup => self.back_up(by, body, out),
+            Call::Restore => json(&self.restore(by, &mut &*body)?, out),
             Call::Status => json(&self.status()?, out),
             Call::Users => json(&self.entrance()?.logins.accounts(), out),
             Call::Invite { name, role } => json(&self.invite(by, &name, role)?, out),

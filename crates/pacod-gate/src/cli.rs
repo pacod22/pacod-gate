@@ -15,7 +15,7 @@ use pacod_gate_sys::{clock, user};
 use pacod_gate_wire::Name;
 use serde::de::DeserializeOwned;
 
-use crate::{Finished, firewall, import};
+use crate::{Finished, backup, firewall, import};
 
 /// A command with everything it needs.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +28,8 @@ pub enum Command {
     Firewall(firewall::Action),
     /// `import pihole <directory>` or `import adguard <file>`
     Import(import::From, String),
+    /// `backup <file>` or `restore <file>`, and a file with the passphrase
+    Backup(backup::Action, String, Option<String>),
     /// Anything without a file.
     Call(Call),
 }
@@ -42,6 +44,12 @@ impl Command {
             ("firewall", words) => Command::Firewall(firewall::Action::parse(words)?),
             ("import", ["pihole", path]) => Command::Import(import::From::PiHole, path.to_string()),
             ("import", ["adguard", path]) => Command::Import(import::From::AdGuard, path.to_string()),
+            (what @ ("backup" | "restore"), [file, options @ ..]) => {
+                let mut options = Options::parse(options, &[])?;
+                let passphrase = options.take("--passphrase-file").map(String::from);
+                let action = if what == "backup" { backup::Action::Backup } else { backup::Action::Restore };
+                options.0.is_empty().then_some(Command::Backup(action, file.to_string(), passphrase))?
+            }
             ("rollback", []) => Command::Call(Call::Rollback { from: None }),
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
@@ -174,6 +182,10 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
     {
         return firewall::change(*action, &store);
     }
+    // Opens the files as the caller, and changes the user itself.
+    if let Command::Backup(action, file, passphrase) = command {
+        return backup::run(action, file, passphrase.as_deref(), store);
+    }
     // Changes nothing, and only the caller can read the files.
     if let Command::Import(from, path) = command {
         return import::run(*from, path, &store);
@@ -198,13 +210,16 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
         Command::Firewall(firewall::Action::Show(format)) => say(&firewall::show(service.store(), *format)?),
         Command::Firewall(action) => firewall::change(*action, service.store()),
         Command::Import(from, path) => import::run(*from, path, service.store()),
+        Command::Backup(action, file, passphrase) => {
+            backup::run(action, file, passphrase.as_deref(), Store::new(service.store().root()))
+        }
         Command::Call(call) => show(&service, call),
     }
 }
 
 /// The user and group to whom the store belongs, if the administrator is about to change it without
 /// the help of `control`. Files that belong to the administrator would be useless for both processes.
-fn other_owner(store: &Store, always: bool) -> Option<(u32, u32)> {
+pub fn other_owner(store: &Store, always: bool) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
     if user::effective() != 0 || !always && is_running(&store.api_socket()) {
         return None;
@@ -213,22 +228,28 @@ fn other_owner(store: &Store, always: bool) -> Option<(u32, u32)> {
     (owner.uid() != 0).then(|| (owner.uid(), owner.gid()))
 }
 
-/// Starts the same command as another user, without any right of this one.
-fn run_as((user, group): (u32, u32), command: &Command, words: &[&str], store: &Store) -> Finished {
+/// This program with these words as another user, without any right of this one.
+pub fn as_owner((user, group): (u32, u32), words: &[&str], store: &Store) -> io::Result<std::process::Command> {
     use std::os::unix::process::CommandExt;
-    use std::process::{Command as Process, Stdio};
+    let mut process = std::process::Command::new(std::env::current_exe()?);
+    process.args(words).arg("--state").arg(store.root()).current_dir("/").uid(user).gid(group);
+    process.env(BY, user::effective().to_string());
+    Ok(process)
+}
+
+/// Starts the same command as another user.
+fn run_as(owner: (u32, u32), command: &Command, words: &[&str], store: &Store) -> Finished {
+    use std::process::Stdio;
     let mut words = words.to_vec();
-    let mut process = Process::new(std::env::current_exe()?);
     // The other user may not be able to read the file, so its content goes through a pipe.
     let content = match command {
         Command::Check(file) | Command::Apply(file) => {
             words[1] = "-";
             Some(read(file)?)
         }
-        Command::Call(_) | Command::Firewall(_) | Command::Import(..) => None,
+        Command::Call(_) | Command::Firewall(_) | Command::Import(..) | Command::Backup(..) => None,
     };
-    process.args(words).arg("--state").arg(store.root()).current_dir("/").uid(user).gid(group);
-    process.env(BY, user::effective().to_string());
+    let mut process = as_owner(owner, &words, store)?;
     process.stdin(if content.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut process = process.spawn()?;
     if let (Some(mut stdin), Some(content)) = (process.stdin.take(), content) {
@@ -374,13 +395,13 @@ fn show(service: &Service, call: &Call) -> Finished {
 /// write the audit log anyway.
 const BY: &str = "PACOD_GATE_BY";
 
-fn asking() -> u32 {
+pub fn asking() -> u32 {
     std::env::var(BY).ok().and_then(|uid| uid.parse().ok()).unwrap_or_else(user::effective)
 }
 
 /// Lets `control` carry out a call, or does it here if `control` is not running.
 fn send(service: &Service, call: &Call, body: Vec<u8>, out: &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), Failure> {
-    match request(&service.store().api_socket(), call, body.clone(), out) {
+    match request(&service.store().api_socket(), call, body.clone(), None, out) {
         Some(result) => result,
         None => service.call(&Caller::Local { uid: asking() }, call.clone(), &body, out),
     }
@@ -423,7 +444,7 @@ fn show_audit(service: &Service, call: &Call) -> Finished {
 }
 
 /// Unlike `print!`, does not panic when the reader has closed the pipe.
-fn say(text: &str) -> Finished {
+pub fn say(text: &str) -> Finished {
     Ok(io::stdout().write_all(text.as_bytes())?)
 }
 
@@ -437,13 +458,12 @@ fn tell_restart(dns: Option<&Activated>) {
     }
 }
 
-fn show_applied(applied: &Applied) -> String {
+pub fn show_applied(applied: &Applied) -> String {
     warn(&applied.checked);
     tell_restart(applied.dns.as_ref());
     format!("version {} is active: {} names\n", applied.version, applied.checked.names)
 }
 
-/// The result of an update, also for the log of `control`.
 fn show_devices(found: &Overview) -> String {
     if found.days.is_none() {
         return "there is no overview of devices, because of devices.days or log.level\n".into();
@@ -468,6 +488,7 @@ fn show_devices(found: &Overview) -> String {
     text
 }
 
+/// The result of an update, also for the log of `control`.
 pub fn show_updated(updated: &Updated) -> String {
     let mut text = String::new();
     for (name, outcome) in &updated.lists {
@@ -612,7 +633,7 @@ fn show_line(line: &Line) -> String {
 }
 
 /// A moment in seconds since 1970, as local time.
-fn time(moment: i64) -> String {
+pub fn time(moment: i64) -> String {
     let local = moment.saturating_add(clock::offset(moment));
     let [year, month, day, hour, minute, second] = date(local);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")

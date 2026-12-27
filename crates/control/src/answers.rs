@@ -247,7 +247,8 @@ pub struct Failure {
 }
 
 impl Failure {
-    pub(crate) fn new(status: u16, error: impl fmt::Display) -> Failure {
+    /// With a status as in HTTP.
+    pub fn new(status: u16, error: impl fmt::Display) -> Failure {
         Failure { status, error: error.to_string(), wait: None, login: false }
     }
 

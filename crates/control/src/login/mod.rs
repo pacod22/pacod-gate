@@ -22,9 +22,11 @@ pub(crate) use apps::LONGEST_DAYS;
 pub use apps::{AppPassword, NewAppPassword};
 use limit::Limit;
 pub(crate) use limit::network;
-use secret::{Password, Totp, equal, hash_of, hex, random};
+use secret::{Password, Totp, equal, hash_of, hex};
+pub(crate) use secret::{is_passphrase, key_of, random};
 pub use users::Role;
-use users::{Link, Table, User, is_name};
+use users::{Link, Table, is_name};
+pub(crate) use users::{User, are_users};
 
 use crate::audit::{Action, Actor, Audit, Change};
 use crate::oidc::{Endpoints, Exchange, Identity, base64};
@@ -544,6 +546,45 @@ impl Logins {
             linked: user.link.is_some(),
         };
         self.lock().users.list.iter().map(account).collect()
+    }
+
+    /// The users as they are stored, for a backup.
+    pub(crate) fn export(&self) -> Vec<User> {
+        self.lock().users.list.clone()
+    }
+
+    /// Replaces all users by those of a backup. Every session and code ends. So do the app passwords that
+    /// belong to users: nobody knows whether the user of the same name is still the same person.
+    pub(crate) fn replace(&self, by: &Actor, mut new: Vec<User>) -> Result<(), String> {
+        let mut inner = self.lock();
+        for user in &mut new {
+            let Some(old) = inner.users.get(&user.name) else { continue };
+            // Nothing from before counts again: neither a session nor a code of the app.
+            user.generation = user.generation.max(old.generation) + 1;
+            if let (Some(totp), Some(old)) = (&mut user.totp, &old.totp) {
+                totp.continues(old);
+            }
+        }
+        if inner.apps.list.iter().any(|app| app.owner.is_some()) {
+            let about = "the app passwords of all users were removed, because the users come from a backup".into();
+            inner.apps.change(by, about, |list| {
+                list.retain(|app| app.owner.is_none());
+                Ok(())
+            })?;
+        }
+        let names: Vec<&str> = new.iter().map(|user| &*user.name).collect();
+        let about = match &names[..] {
+            [] => "no users any more, as in the backup".into(),
+            names => format!("all users come from a backup: {}", names.join(", ")),
+        };
+        inner.users.change(by, about, |list| {
+            *list = new;
+            Ok(())
+        })?;
+        inner.sessions.clear();
+        inner.codes.clear();
+        inner.flows.clear();
+        Ok(())
     }
 
     /// Removes a user with all sessions, codes and app passwords.
