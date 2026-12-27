@@ -321,8 +321,18 @@ fn a_hidden_zone_looks_like_a_missing_one() {
     for _ in 0..2 {
         for text in names {
             for qtype in TYPES {
-                let query = |server| ask(server, text, qtype);
-                assert_eq!(query(&hidden), query(&missing), "{text} {qtype}");
+                let (one, mut two) = (ask(&hidden, text, qtype), ask(&missing, text, qtype));
+                // Only this name has a public answer, whose lifetime gets shorter in the cache. A second
+                // can end between the two questions.
+                if text.starts_with("to-") && one.len() == two.len() {
+                    for at in records(&one).iter().map(|record| record.data.start - 6) {
+                        let ttl = |reply: &[u8]| u32::from_be_bytes(*reply[at..].first_chunk().expect("a lifetime"));
+                        if ttl(&one).abs_diff(ttl(&two)) == 1 {
+                            two[at..at + 4].copy_from_slice(&one[at..at + 4]);
+                        }
+                    }
+                }
+                assert_eq!(one, two, "{text} {qtype}");
             }
         }
     }
