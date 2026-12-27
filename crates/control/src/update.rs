@@ -14,6 +14,7 @@ use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::answers::printable;
 use crate::audit::Actor;
 use crate::fetch::{Fetched, Marks, Order};
 use crate::store::{Applied, Error, MAX_LIST, Store, lock};
@@ -99,7 +100,8 @@ impl<'a> Updater<'a> {
     }
 
     /// Checks a configuration, loads the lists that it needs and that are not there, and applies it.
-    pub fn apply(&self, text: &str, by: &Actor) -> Result<Applied, Error> {
+    /// With `base`, only if the active configuration still has this hash.
+    pub fn apply(&self, text: &str, base: Option<&str>, by: &Actor) -> Result<Applied, Error> {
         let config = Config::parse(text).map_err(Error::Config)?;
         let missing = |list: &&List| self.store.copy(&list.name).is_none_or(|copy| copy.url != list.url);
         let missing: Vec<&List> = config.list.iter().filter(missing).collect();
@@ -112,7 +114,7 @@ impl<'a> Updater<'a> {
                 }
             }
         }
-        self.store.apply(text, by)
+        self.store.apply_to(text, base, by)
     }
 
     /// Loads all lists of the active configuration. If one is new, a new version is made. A list that
@@ -265,7 +267,7 @@ pub(crate) fn run<T: DeserializeOwned>(
     read.transpose().map_err(failed)?;
     if !status.success() {
         let line = answer.lines().last().unwrap_or("the process stopped without an answer");
-        return Err(printable(line));
+        return Err(printable(line).chars().take(300).collect());
     }
     serde_json::from_str(answer.trim()).map_err(|_| format!("{command}: the answer of the process is wrong"))
 }
@@ -339,11 +341,6 @@ fn difference(old: &Path, new: &Path) -> io::Result<(u64, u64)> {
     let (old, new) = (read(old)?, read(new)?);
     let common = new.iter().filter(|line| old.contains(line)).count();
     Ok(((new.len() - common) as u64, (old.len() - common) as u64))
-}
-
-/// Text from outside, without anything that a terminal could obey.
-fn printable(text: &str) -> String {
-    text.chars().take(300).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {

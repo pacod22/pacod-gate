@@ -1,0 +1,70 @@
+[
+	{
+		"text": "plain.example",
+		"shown": "plain.example"
+	},
+	{
+		"text": "<script>pwned(1)</script>",
+		"shown": "<script>pwned(1)</script>"
+	},
+	{
+		"text": "<img src=x onerror=pwned(2)>",
+		"shown": "<img src=x onerror=pwned(2)>"
+	},
+	{
+		"text": "<img/src=x/onerror=pwned(6)>",
+		"shown": "<img/src=x/onerror=pwned(6)>"
+	},
+	{
+		"text": "\"'><svg/onload=pwned(3)>",
+		"shown": "\"'><svg/onload=pwned(3)>"
+	},
+	{
+		"text": "javascript:pwned(4)",
+		"shown": "javascript:pwned(4)"
+	},
+	{
+		"text": "{pwned(5)} ${pwned(5)} {{pwned(5)}}",
+		"shown": "{pwned(5)} ${pwned(5)} {{pwned(5)}}"
+	},
+	{
+		"text": "&lt;b&gt;",
+		"shown": "&lt;b&gt;"
+	},
+	{
+		"text": "\u001b[2J\u001b]0;x\u0007",
+		"shown": "\ufffd[2J\ufffd]0;x\ufffd"
+	},
+	{
+		"text": "a\r\nb\tc\u0000",
+		"shown": "a\ufffd\ufffdb\ufffdc\ufffd"
+	},
+	{
+		"text": "\u009b31m",
+		"shown": "\ufffd31m"
+	},
+	{
+		"text": "abc\u202egnp.exe",
+		"shown": "abc\ufffdgnp.exe"
+	},
+	{
+		"text": "\u2066x\u2069",
+		"shown": "\ufffdx\ufffd"
+	},
+	{
+		"text": "a\u200bb\u200dc\ufeff",
+		"shown": "a\ufffdb\ufffdc\ufffd"
+	},
+	{
+		"text": "a\u2028b\u2029",
+		"shown": "a\ufffdb\ufffd"
+	},
+	{
+		"text": "\udb40\udc41tag",
+		"shown": "\ufffdtag"
+	},
+	{
+		"text": "\u00fcber \u4e2d\u6587 \ud83d\ude00",
+		"shown": "\u00fcber \u4e2d\u6587 \ud83d\ude00"
+	}
+]

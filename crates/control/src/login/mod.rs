@@ -321,14 +321,17 @@ impl Logins {
         }
     }
 
-    /// Who has this secret in the cookie. Counts as use of the session.
-    pub(crate) fn session(&self, secret: &str) -> Option<Caller> {
+    /// Who has this secret in the cookie. `used` says whether a person has done something: a page that
+    /// asks by itself does not keep a session alive.
+    pub(crate) fn session(&self, secret: &str, used: bool) -> Option<Caller> {
         let clock = self.clock();
         let mut inner = self.lock();
         inner.clean(clock);
         let Inner { users, sessions, .. } = &mut *inner;
         let session = sessions.get_mut(&hash_of(secret))?;
-        session.used = clock;
+        if used {
+            session.used = clock;
+        }
         let user = users.get(&session.user)?;
         Some(Caller::User {
             name: user.name.clone(),
@@ -591,7 +594,13 @@ mod tests {
             }
         };
         change(-LONGEST + 60, 0);
-        assert!(matches!(logins.session(&session), Some(Caller::User { recent: false, .. })));
+        assert!(matches!(logins.session(&session, true), Some(Caller::User { recent: false, .. })));
+        // Asking by itself does not count as use.
+        change(0, -IDLE + 60);
+        assert!(logins.session(&session, false).is_some());
+        assert_eq!(logins.lock().sessions.values().next().expect("one").used, -IDLE + 60);
+        assert!(logins.session(&session, true).is_some());
+        assert!(logins.lock().sessions.values().next().expect("one").used >= 0);
         change(-LONGEST, 0);
         assert!(!logins.is_valid(&session));
         let session = set_up(&logins, "a", Role::Viewer);

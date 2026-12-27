@@ -51,6 +51,8 @@ pub enum Error {
     NoVersion,
     /// The DNS process does not use the new version, so the old one stays active.
     Dns(LinkError),
+    /// Somebody else has changed the configuration meanwhile.
+    Changed,
     /// The change could not be written down.
     Audit(AuditError),
 }
@@ -68,6 +70,7 @@ impl fmt::Display for Error {
             Error::Io(path, error) => write!(f, "{}: {error}", path.display()),
             Error::List(name, what) => write!(f, "list {name}: {what}"),
             Error::Busy => f.write_str("another change is running"),
+            Error::Changed => f.write_str("somebody else has changed the configuration meanwhile; nothing was changed"),
             Error::NoVersion => f.write_str("there is no earlier version"),
             Error::Dns(error) => write!(f, "{error}; nothing was changed"),
             Error::Audit(error) => error.fmt(f),
@@ -205,7 +208,7 @@ impl Store {
     /// Compiles the active configuration again, with the lists as they are now. `lists` says how they
     /// have changed.
     pub(crate) fn reapply(&self, by: &Actor, lists: String) -> Result<Applied, Error> {
-        self.replace(&self.text()?, by, Some(lists))
+        self.replace(None, None, by, Some(lists))
     }
 
     /// Who changed what.
@@ -244,6 +247,12 @@ impl Store {
         read_config(&self.active_directory()?.join("config.toml"))
     }
 
+    /// The hash of the active configuration; of an empty text if there is none.
+    pub(crate) fn base(&self) -> Result<String, Error> {
+        let text = if self.active()?.is_some() { self.text()? } else { String::new() };
+        Ok(crate::audit::hash(text.as_bytes()))
+    }
+
     /// Checks a configuration completely, up to a finished policy, without activating it. A list
     /// that is not loaded yet is a warning.
     pub fn check(&self, text: &str) -> Result<Checked, Error> {
@@ -255,11 +264,38 @@ impl Store {
     /// Checks a configuration, stores it as a new version and makes it the active one. If the DNS
     /// process is running, it must accept the version first.
     pub fn apply(&self, text: &str, by: &Actor) -> Result<Applied, Error> {
-        self.replace(text, by, None)
+        self.apply_to(text, None, by)
     }
 
-    fn replace(&self, text: &str, by: &Actor, lists: Option<String>) -> Result<Applied, Error> {
+    /// The same, but only if the active configuration still has the hash `base`. So nobody takes back
+    /// what somebody else has changed meanwhile.
+    pub fn apply_to(&self, text: &str, base: Option<&str>, by: &Actor) -> Result<Applied, Error> {
+        self.replace(Some(text), base, by, None)
+    }
+
+    /// Without a text: the active one again.
+    fn replace(
+        &self,
+        text: Option<&str>,
+        base: Option<&str>,
+        by: &Actor,
+        lists: Option<String>,
+    ) -> Result<Applied, Error> {
         let _lock = self.lock()?;
+        // Read only now: before, another change could still be running.
+        let old;
+        let text = match text {
+            Some(text) => text,
+            None => {
+                old = self.text()?;
+                &old
+            }
+        };
+        if let Some(base) = base
+            && base != self.base()?
+        {
+            return Err(Error::Changed);
+        }
         let versions = self.root.join("versions");
         create_dir(&versions)?;
         let version = self.versions()?.last().map_or(1, |last| last + 1);
@@ -297,8 +333,16 @@ impl Store {
 
     /// Makes the version before the active one active again, without loading or compiling anything.
     pub fn rollback(&self, by: &Actor) -> Result<RolledBack, Error> {
+        self.rollback_from(None, by)
+    }
+
+    /// As `rollback`, but only if this version is still the active one.
+    pub fn rollback_from(&self, from: Option<u64>, by: &Actor) -> Result<RolledBack, Error> {
         let _lock = self.lock()?;
         let active = self.active()?.ok_or(Error::NoVersion)?;
+        if from.is_some_and(|from| from != active) {
+            return Err(Error::Changed);
+        }
         let mut earlier = self.versions()?.into_iter().rev().filter(|version| *version < active);
         // One that was damaged on the disk is of no use.
         let sound = |version: &u64| Policy::open(&self.directory(*version).join("policy")).is_ok();

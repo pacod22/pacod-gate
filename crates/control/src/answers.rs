@@ -75,9 +75,32 @@ impl fmt::Display for Reason {
     }
 }
 
-/// Text without anything that a terminal could obey.
+/// Text for people, wherever it is shown: without anything that a terminal could obey, that is
+/// invisible, or that changes the direction or the order of what is around it. The web UI does the same;
+/// both are tested with `ui/test/hostile.json`.
 pub fn printable(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+    text.chars().map(|c| if is_deceptive(c) { '\u{fffd}' } else { c }).collect()
+}
+
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A text for administrators and for the web UI.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Edited {
+    /// The text of the configuration.
+    pub text: String,
+    /// What it contains, without settings that have their usual value.
+    pub settings: serde_json::Value,
+    /// The hash of the active configuration. Whoever sends the text back says with it what it was
+    /// made from.
+    pub base: String,
 }
 
 /// How a query is answered, step by step.
@@ -218,11 +241,19 @@ pub struct Failure {
     /// Seconds until another attempt makes sense.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<i64>,
+    /// It would work after a new login.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login: bool,
 }
 
 impl Failure {
     pub(crate) fn new(status: u16, error: impl fmt::Display) -> Failure {
-        Failure { status, error: error.to_string(), wait: None }
+        Failure { status, error: error.to_string(), wait: None, login: false }
+    }
+
+    /// The caller may do this, but the last login is too long ago.
+    pub(crate) fn needs_login(error: impl fmt::Display) -> Failure {
+        Failure { login: true, ..Failure::new(403, error) }
     }
 }
 
@@ -243,4 +274,25 @@ pub struct Invited {
     pub addresses: Vec<String>,
     /// SHA-256 of the certificate, as browsers show it.
     pub fingerprint: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The browser test uses the same file for the function of the web UI.
+    #[test]
+    fn hostile_text_is_shown_and_does_nothing() {
+        #[derive(Deserialize)]
+        struct Case {
+            text: String,
+            shown: String,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../../../ui/test/hostile.json")).expect("JSON");
+        assert!(cases.len() > 10);
+        for Case { text, shown } in cases {
+            assert_eq!(printable(&text), shown);
+            assert_eq!(printable(&shown), shown);
+        }
+    }
 }

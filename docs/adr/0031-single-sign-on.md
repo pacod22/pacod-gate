@@ -27,5 +27,5 @@
 
 ## Open
 
-- The behaviour of the cookies in number 7 is tested with requests as browsers send them, not yet with real browsers. This needs the web UI (6.4).
+- The cookies of number 7 work in Chromium and Firefox: `ui/test/pages.test.mjs` goes the whole way with a simulated provider on another site (6.4). Safari is not tested.
 - No test with a real provider, such as Keycloak or Entra ID.

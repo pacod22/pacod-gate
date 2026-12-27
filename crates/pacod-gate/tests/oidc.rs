@@ -171,9 +171,9 @@ fn an_old_login_at_the_provider_changes_neither_users_nor_the_provider() {
     // A receiver can send the content of a file anywhere, so it counts the same.
     let hook =
         format!("{config}[[receiver]]\nname = \"h\"\nurl = \"https://hook.example\"\ntoken_file = \"/etc/hosts\"\n");
-    let back = Call::Rollback.address();
+    let back = Call::Rollback { from: None }.address();
     let long_ago = format!(",\"auth_time\":{}", now() - 3600);
-    let (method, path) = Call::Apply.address();
+    let (method, path) = Call::Apply { base: None }.address();
     for (age, allowed) in [("", false), (&*long_ago, false), (&*fresh(), true)] {
         let session = cookie(&log_in(&gate, "{}", "s-1", age));
         let removed = gate.send("DELETE", "/v1/users?name=nobody", Some(&session), "").status;

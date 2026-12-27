@@ -34,12 +34,14 @@ fn changes(call: &Call) -> Option<Action> {
     match call {
         Call::Config | Call::Check | Call::Explain { .. } | Call::Queries(_) | Call::Findings => None,
         Call::Users | Call::Audit { .. } | Call::Status | Call::Statistics { .. } | Call::Metrics => None,
+        // Only shows what a change would lead to.
+        Call::Settings | Call::Edit { .. } => None,
         // Sends a message, but everything stays as it is.
         Call::TestAlert => None,
         // Only if there is something to accept.
         Call::AcceptAudit => None,
-        Call::Apply => Some(Action::Apply),
-        Call::Rollback => Some(Action::Rollback),
+        Call::Apply { .. } => Some(Action::Apply),
+        Call::Rollback { .. } => Some(Action::Rollback),
         Call::Update { .. } => Some(Action::Lists),
         Call::Pause { .. } => Some(Action::Pause),
         Call::Invite { .. } | Call::RemoveUser { .. } => Some(Action::User),
@@ -62,8 +64,10 @@ fn calls() -> Vec<Call> {
         Call::Metrics,
         Call::TestAlert,
         Call::AcceptAudit,
-        Call::Apply,
-        Call::Rollback,
+        Call::Apply { base: None },
+        Call::Settings,
+        Call::Edit { base: None },
+        Call::Rollback { from: None },
         Call::Update { confirm: true },
         Call::Pause { group: None, minutes: 5 },
         Call::Invite { name: "new".into(), role: Some(Right::Viewer) },
@@ -99,7 +103,7 @@ fn every_change_of_a_user_has_an_entry_with_name_time_and_difference() {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).expect("after 1970").as_secs() as i64;
     for call in calls() {
         let (method, path) = call.address();
-        let body = if matches!(call, Call::Check | Call::Apply) { &second } else { "" };
+        let body = if matches!(call, Call::Check | Call::Apply { .. }) { &second } else { "" };
         let (before, begun) = (count(&gate.world), now());
         let reply = gate.send(method, &path, Some(&cookie), body);
         assert!(reply.status == 200 || changes(&call).is_none(), "{method} {path}: {}", reply.body);
@@ -111,8 +115,8 @@ fn every_change_of_a_user_has_an_entry_with_name_time_and_difference() {
                 assert_eq!((&entry.by, entry.action), (&admin, action));
                 assert!((begun * 1000..=now() * 1000).contains(&entry.time), "{entry:?}");
                 let expected = match call {
-                    Call::Apply => ("version 2 instead of 1", "+match = \"b.example\""),
-                    Call::Rollback => ("version 1 again, instead of 2", "-match = \"b.example\""),
+                    Call::Apply { .. } => ("version 2 instead of 1", "+match = \"b.example\""),
+                    Call::Rollback { .. } => ("version 1 again, instead of 2", "-match = \"b.example\""),
                     Call::Update { .. } => ("version 3 instead of 1", "-list a: 10 names\n+list a: 12 names"),
                     Call::Pause { .. } => ("nothing is blocked for 5 minutes for all groups that are not strict", ""),
                     Call::Invite { role: Some(_), .. } => ("a code for the new user new, role viewer", ""),

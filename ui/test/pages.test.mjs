@@ -1,0 +1,393 @@
+// Work package 6.4: opens every page of a real gateway in a real browser, with hostile text from every
+// place that others can write to. Run with: npm test
+import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+
+import { clean } from '../src/lib/text.js';
+import { browser, sleep } from './browser.mjs';
+import { firefox } from './firefox.mjs';
+import { gateway, totp } from './gateway.mjs';
+
+const HOSTILE = JSON.parse(readFileSync(join(import.meta.dirname, 'hostile.json')));
+const PASSWORD = 'correct horse battery';
+// Names write a space as \032, so this one works without.
+const TAG = '<img/src=x/onerror=pwned(1)>';
+const DECEPTIVE = /[\p{Cc}\u{ad}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{206f}\u{feff}\u{e0000}-\u{e0fff}]/u;
+const string = JSON.stringify;
+
+let gate;
+let chrome;
+let admin;
+let secret;
+
+/** Helpers for a person at a page. */
+function person(page) {
+	const node = (selector, text) =>
+		`[...document.querySelectorAll(${string(selector)})].find((node) => node.offsetParent !== null && !node.disabled && (${string(text ?? '')} === '' || node.textContent.trim().startsWith(${string(text ?? '')})))`;
+	return {
+		...page,
+		async click(text, selector = 'button, a') {
+			await page.until(`!!(${node(selector, text)})`, `${text} can be pressed`);
+			await page.run(`${node(selector, text)}.click()`);
+		},
+		async fill(label, value, inside = '') {
+			const find = `[...document.querySelectorAll(${string(`${inside} label`)})].find((node) => node.textContent.trim().startsWith(${string(label)}))?.querySelector('input, select, textarea')`;
+			await page.until(`!!(${find})`, `${label} can be filled in`);
+			await page.run(`{ const node = ${find}; node.value = ${string(value)}; for (const kind of ['input', 'change']) node.dispatchEvent(new Event(kind, { bubbles: true })); }`);
+		},
+		shows: (text) => page.until(`document.body.innerText.includes(${string(text)})`, `${string(text)} is shown`),
+		/** A change is done. Closes the message, so that the next one is not mistaken for it. */
+		async done(text = 'is active.') {
+			await page.until(`document.querySelector('.notice')?.textContent.includes(${string(text)})`, `${text} is said`);
+			await page.run(`document.querySelector('.notice button[aria-label=Close]').click()`);
+			await page.until(`!document.querySelector('.notice')`);
+		},
+		async open(at, title) {
+			await page.run(`location.hash = ${string(`#/${at}`)}`);
+			await page.until(`document.querySelector('main h1')?.textContent === ${string(title)}`, `page ${title}`);
+			await page.until(`![...document.querySelectorAll('[role=status]')].some((node) => node.textContent.includes('…'))`, `${title} is loaded`);
+		},
+		async picture(name) {
+			if (!process.env.PICTURES) return;
+			mkdirSync(process.env.PICTURES, { recursive: true });
+			writeFileSync(join(process.env.PICTURES, `${name}.png`), await page.shot());
+		}
+	};
+}
+
+before(async () => {
+	const more = `[[group]]
+name = "children"
+clients = ["192.0.2.7"]
+[[group]]
+name = "guests"
+[[rule]]
+match = '/${TAG}/'
+action = "block"
+[[rule]]
+match = '||ads.example^'
+action = "block"
+[[rule]]
+match = "||wide.example^"
+action = "allow"
+[[rule]]
+match = "/\\u202Egnp.exe\\u200B/"
+action = "block"
+groups = ["children"]
+[[record]]
+name = "note.home.arpa"
+type = "TXT"
+data = '"<script>pwned(2)</script>"'
+# ${TAG}
+`;
+	gate = await gateway({ aliases: { alias: [TAG, 'example'] }, more });
+	chrome = await (/firefox/i.test(process.env.BROWSER ?? '') ? firefox(process.env.BROWSER) : browser());
+	const names = HOSTILE.map(({ text }) => [[text, 'example'], 1]);
+	const tunnel = Array.from({ length: 260 }, (_, at) => [[`${at}`.padStart(3, '0') + 'k7q2z9x4v8b1n6m3w5'.repeat(2), TAG, 'test'], 16]);
+	await gate.ask([...tunnel, ...names, [['ads', 'example'], 1], [['alias', 'example'], 1], [[TAG], 16], ...Array(9).fill([[TAG, 'often'], 1])]);
+	admin = person(await chrome.page());
+});
+after(async () => {
+	await chrome?.close();
+	await gate?.close();
+});
+
+test('text from outside is cleaned as on the command line', () => {
+	for (const { text, shown } of HOSTILE) assert.equal(clean(text), shown);
+});
+
+test('no page of the source goes around the protection', () => {
+	const sources = readdirSync(join(import.meta.dirname, '../src'), { recursive: true }).filter((name) => /\.(svelte|js)$/.test(name));
+	assert.ok(sources.length > 15);
+	for (const name of sources) {
+		const text = readFileSync(join(import.meta.dirname, '../src', name), 'utf8');
+		for (const way of [/\{@html/, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/, /\sstyle[=:]/, /\beval\(|new Function/, /javascript:/])
+			assert.ok(!way.test(text), `${name} contains ${way}`);
+	}
+});
+
+test('somebody with a code chooses a password and logs in', async () => {
+	await admin.go(`${gate.url}/`);
+	await admin.click('I have a code');
+	await admin.fill('Code from the administrator', await gate.code('admin', 'administrator'));
+	await admin.click('Choose a password');
+	await admin.shows('Welcome, admin');
+	secret = (await admin.run(`document.querySelector('.secret').textContent`)).replaceAll(' ', '');
+	await admin.fill('New password', PASSWORD);
+	await admin.fill('Again', PASSWORD);
+	await admin.fill('Code that the app shows', totp(secret));
+	await admin.click('Save and log in');
+	await admin.until(`document.querySelector('main h1')?.textContent === 'Overview'`);
+	assert.deepEqual(admin.problems, []);
+});
+
+test('every page shows hostile text and runs none of it', async () => {
+	await admin.open('', 'Overview');
+	await admin.shows('Most frequent names');
+	await admin.click('Search the log');
+	await admin.shows('probably sends data through DNS');
+	assert.ok((await admin.text()).includes('<img/src=x'), 'the domain of the tunnel');
+	await admin.picture('overview');
+
+	await admin.open('log', 'Query log');
+	const names = await admin.run(`fetch('/v1/queries?limit=200').then((answer) => answer.text()).then((text) => text.trim().split('\\n').map((line) => JSON.parse(line).name))`);
+	assert.ok(names.filter((name) => name.includes('pwned')).length > 5, 'the names are hostile');
+	await admin.until(`document.querySelectorAll('tbody tr').length === 200`);
+	const shown = await admin.run(`[...document.querySelectorAll('td.name')].map((cell) => cell.textContent)`);
+	assert.deepEqual(shown, names.map(clean).reverse());
+	for (const name of shown) assert.ok(!DECEPTIVE.test(name), string(name));
+	await admin.picture('log');
+
+	await admin.open(`explain?${new URLSearchParams({ name: 'alias.example', type: 'A', client: '127.0.0.1' })}`, 'Explain');
+	await admin.shows('Step by step');
+	assert.ok((await admin.run(`document.querySelector('.steps').innerText`)).includes('<img/src=x'), 'the name behind the alias');
+	await admin.picture('explain');
+	// Text from the address, and in an error.
+	await admin.open(`explain?${new URLSearchParams({ name: TAG, type: TAG, client: TAG })}`, 'Explain');
+	await admin.until(`!!document.querySelector('.problem')`);
+	await admin.open(TAG, 'Overview');
+
+	for (const [at, title] of [['lists', 'Lists'], ['groups', 'Groups and devices'], ['rules', 'Rules'], ['local', 'Local names'], ['config', 'Configuration'], ['users', 'Users'], ['history', 'History']]) {
+		await admin.open(at, title);
+		if (at === 'rules') {
+			await admin.shows(`/${TAG}/`);
+			await admin.shows('/\u{fffd}gnp.exe\u{fffd}/');
+		}
+		if (at === 'local') await admin.shows('<script>pwned(2)</script>');
+		if (at === 'history') await admin.shows('new user admin');
+		await admin.picture(at);
+	}
+	// The most frequent names are counted a moment later.
+	await admin.open('', 'Overview');
+	await admin.until(`[...document.querySelectorAll('.share a')].some((node) => node.textContent === ${string(`${TAG}.often`)})`, 'a hostile name among the most frequent');
+	await admin.picture('overview');
+	await admin.open('history', 'History');
+	await admin.shows('new user admin');
+	await admin.run(`document.querySelectorAll('details').forEach((node) => (node.open = true))`);
+	await admin.shows(TAG);
+	await sleep(300);
+	assert.deepEqual(admin.problems, []);
+});
+
+test('the test notices code that runs, and the policy stops it', async () => {
+	const page = person(await chrome.page());
+	await page.go(`${gate.url}/`);
+	await page.shows('Log in');
+	await page.run(`pwned('x')`);
+	await page.run(`{
+		const quiet = (work) => { try { work(); } catch {} };
+		quiet(() => (document.createElement('div').innerHTML = '<b>x</b>'));
+		const script = document.createElement('script');
+		quiet(() => (script.textContent = 'pwned(3)'));
+		const image = document.createElement('img');
+		image.src = 'https://evil.test/x';
+		document.body.append(script, image);
+	}`);
+	await sleep(500);
+	const seen = page.problems.join('\n');
+	for (const what of ['pwned: x', 'violation: require-trusted-types-for', 'violation: img-src']) assert.ok(seen.includes(what), seen);
+	assert.ok(!seen.includes('pwned: 3'), seen);
+	await page.close();
+});
+
+const explained = (name) => gate.command('explain', name, '--client', '127.0.0.1');
+
+test('changes are saved, undone and never applied to something else', async () => {
+	await admin.open('rules', 'Rules');
+	await admin.click('Add rule');
+	await admin.fill('Name or pattern', 'new.example', 'dialog');
+	await admin.fill('Action', 'allow', 'dialog');
+	await admin.click('Save');
+	await admin.until(`!!document.querySelector('.notice')`);
+	await admin.shows('new.example');
+	assert.match(await explained('new.example'), /allowed by rule \d+ \(new\.example\)/);
+	await admin.click('Undo');
+	await admin.done('is active again');
+	assert.ok(!(await admin.text()).includes('new.example'));
+
+	// From the log, exactly this name.
+	await admin.open('log?name=ads.example', 'Query log');
+	await admin.shows('ads.example');
+	await admin.click('Allow', 'td button');
+	await admin.done();
+	assert.match(await explained('ads.example'), /allowed by rule \d+ \(ads\.example\)/);
+	// Then the opposite, which must not leave a rule that does nothing.
+	await admin.open('log?name=ads.example', 'Query log');
+	await gate.ask([[['ads', 'example'], 1]]);
+	await admin.click('Search');
+	await admin.click('Block', 'td button');
+	await admin.done();
+	assert.match(await explained('ads.example'), /blocked by rule \d+ \(ads\.example\)/);
+	await admin.open('rules', 'Rules');
+	const cells = await admin.run(`[...document.querySelectorAll('td')].map((cell) => cell.textContent.trim())`);
+	assert.equal(cells.filter((text) => text === 'ads.example').length, 1);
+	// Another rule still allows it, and the page says so.
+	await admin.open('log?name=wide.example', 'Query log');
+	await gate.ask([[['wide', 'example'], 1]]);
+	await admin.click('Search');
+	await admin.click('Block', 'td button');
+	await admin.done('the name is still');
+
+	// A list that a group uses, then without it.
+	await admin.open('groups', 'Groups and devices');
+	await admin.until(`!!document.querySelector('select[aria-label^="Group of 127.0.0.1"]')`);
+	await admin.run(`{ const node = document.querySelector('select[aria-label^="Group of 127.0.0.1"]'); node.value = 'guests'; node.dispatchEvent(new Event('change', { bubbles: true })); }`);
+	await admin.done();
+	assert.match(await explained('plain.example'), /group guests/);
+
+	// A group that a rule needs stays.
+	await admin.run(`[...document.querySelectorAll('tr')].find((row) => row.textContent.includes('children')).querySelectorAll('button')[1].click()`);
+	await admin.shows('is only for this group');
+	await admin.click('Cancel');
+
+	// Somebody else is faster.
+	await admin.open('rules', 'Rules');
+	await admin.run(`document.querySelector('td.actions button').click()`);
+	await admin.fill('Action', 'allow', 'dialog');
+	await gate.command('rollback');
+	await admin.click('Save');
+	await admin.done('Nothing was saved');
+	assert.equal(await admin.run(`document.querySelectorAll('dialog').length`), 0);
+	assert.deepEqual(admin.problems, []);
+});
+
+test('the text of the configuration is checked and applied', async () => {
+	await admin.open('config', 'Configuration');
+	const area = `document.querySelector('.editor')`;
+	const write = (more) => admin.run(`{ ${area}.value += ${string(more)}; ${area}.dispatchEvent(new Event('input', { bubbles: true })); }`);
+	await write('\n[[rule]]\nmatch = "||"\naction = "block"\n');
+	await admin.click('Check');
+	await admin.until(`!!document.querySelector('main .problem')`);
+	await admin.click('Load again');
+	await admin.until(`!${area}.value.includes('"||"')`);
+	await write('\n[[rule]]\nmatch = "text.example"\naction = "block"\n');
+	await admin.click('Apply');
+	await admin.done();
+	assert.ok((await gate.command('explain', 'text.example', '--client', '127.0.0.1')).includes('blocked'));
+	assert.deepEqual(admin.problems, []);
+});
+
+test('a live view shows new queries and stops when nobody looks', async () => {
+	await admin.open('log?name=live.example', 'Query log');
+	await admin.run(`[...document.querySelectorAll('label.check input')][0].click()`);
+	await admin.shows('No query matches');
+	await gate.ask([[['live', 'example'], 1]]);
+	await admin.until(`document.querySelectorAll('tbody tr').length === 1`);
+	// Another tab is in front of this one, then this one again.
+	const visible = (hidden) => admin.run(`{ Object.defineProperty(document, 'hidden', { value: ${hidden}, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }`);
+	await admin.run(`{ const real = window.fetch; window.aborted = 0; window.fetch = (path, options) => { options.signal?.addEventListener('abort', () => aborted++); return real(path, options); }; }`);
+	await visible(false);
+	await admin.until(`document.querySelectorAll('tbody tr').length === 1`);
+	await visible(true);
+	assert.equal(await admin.run('aborted'), 1);
+	await gate.ask([[['live', 'example'], 1]]);
+	await sleep(1500);
+	assert.equal(await admin.run(`document.querySelectorAll('tbody tr').length`), 1);
+	await visible(false);
+	await admin.until(`document.querySelectorAll('tbody tr').length === 2`);
+	await admin.open('', 'Overview');
+	assert.deepEqual(admin.problems, []);
+});
+
+test('when a new login is needed, the page asks for it and goes on', async () => {
+	await admin.open('users', 'Users');
+	// Nobody waits five minutes: the first answer is that of the gateway after this time.
+	const body = Buffer.from('{"error":"this needs a new login","login":true}').toString('base64');
+	await admin.run(`{
+		const real = window.fetch;
+		window.fetch = (path, options) => {
+			if (!path.startsWith('/v1/users/code')) return real(path, options);
+			window.fetch = real;
+			return Promise.resolve(new Response(atob(${string(body)}), { status: 403 }));
+		};
+	}`);
+	await admin.fill('New user', 'viewer');
+	await admin.click('Create a code');
+	await admin.shows('Log in again');
+	await admin.fill('Password', 'wrong', 'dialog');
+	await admin.fill('Code of the app', '000000', 'dialog');
+	await admin.click('Log in', 'dialog button');
+	await admin.until(`!!document.querySelector('dialog .problem')`);
+	await admin.fill('Password', PASSWORD, 'dialog');
+	await admin.fill('Code of the app', totp(secret, 1), 'dialog');
+	await admin.click('Log in', 'dialog button');
+	await admin.shows('Code for viewer');
+	await admin.picture('code');
+	const code = await admin.run(`document.querySelector('dialog .secret').textContent`);
+	assert.ok(code.length > 10);
+	assert.deepEqual(admin.problems, []);
+});
+
+test('single sign-on works with the cookies of a real browser, also for a viewer on a phone', async () => {
+	const page = person(await chrome.page({ width: 390, height: 844, dark: true }));
+	await page.go(`${gate.url}/#/setup`);
+	await page.fill('Code from the administrator', await gate.code('viewer', 'viewer'));
+	await page.click('Use single sign-on');
+	await page.click('Go on');
+	// The page of the callback leads to the start page, which gets the strict cookie of the session.
+	await page.until(`document.querySelector('main h1')?.textContent === 'Overview'`);
+	await page.shows('Most frequent names');
+	await page.picture('phone');
+	const links = await page.run(`[...document.querySelectorAll('nav li')].map((node) => node.textContent.trim())`);
+	assert.deepEqual(links, ['Overview', 'Query log', 'Explain', 'Lists']);
+	assert.equal(await page.run(`[...document.querySelectorAll('button')].some((node) => node.textContent === 'Pause')`), false);
+	await page.open('lists', 'Lists');
+	await page.open('config', 'Overview');
+	await page.open('log', 'Query log');
+	await page.picture('phone-log');
+	assert.equal(await page.run(`document.documentElement.scrollWidth <= innerWidth`), true, 'nothing is wider than the phone');
+	await page.click('Log out');
+	await page.click('Single sign-on');
+	await page.click('Go on');
+	await page.until(`document.querySelector('main h1')?.textContent === 'Overview'`);
+	assert.deepEqual(page.problems, []);
+	await page.close();
+});
+
+test('nothing hostile reaches the terminal or the syslog server', async () => {
+	const lines = [
+		await gate.command('log', '--limit', '400'), await gate.command('findings'), await gate.command('audit'), await gate.command('status'),
+		await gate.command('explain', 'alias.example', '--client', '127.0.0.1')
+	];
+	assert.ok(lines[0].includes('<img/src=x') && lines[1].includes('<img/src=x') && lines[2].includes(TAG));
+	// A new receiver gets the queries from the moment when it has opened the log.
+	const end = Date.now() + 30000;
+	while (!gate.received().includes('<img/src=x') && Date.now() < end) {
+		await gate.ask([...HOSTILE.map(({ text }) => [[text, 'late'], 1]), [[TAG, 'late'], 1]]);
+		await sleep(1000);
+	}
+	const received = gate.received();
+	assert.ok(received.includes('<img/src=x'), received.slice(-1000));
+	// In syslog, not even a line break: it could look like the beginning of another message.
+	for (const text of [...lines.map((text) => text.replaceAll('\n', '')), received]) {
+		const found = DECEPTIVE.exec(text);
+		assert.equal(found, null, found && string(text.slice(Math.max(0, found.index - 60), found.index + 20)));
+	}
+});
+
+test('after the end of a session, the next person sees nothing of the one before', async () => {
+	await admin.open('log', 'Query log');
+	await admin.run(`[...document.querySelectorAll('label.check input')][0].click()`);
+	await gate.command('user', 'remove', 'admin');
+	await admin.shows('I have a code');
+	await admin.click('I have a code');
+	await admin.fill('Code from the administrator', await gate.code('operator', 'operator'));
+	await admin.click('Choose a password');
+	await admin.shows('Welcome, operator');
+	const key = (await admin.run(`document.querySelector('.secret').textContent`)).replaceAll(' ', '');
+	await admin.fill('New password', PASSWORD);
+	await admin.fill('Again', PASSWORD);
+	await admin.fill('Code that the app shows', totp(key));
+	await admin.click('Save and log in');
+	await admin.until(`document.querySelector('main h1')?.textContent === 'Overview'`);
+	await admin.shows('Pause blocking');
+	assert.ok(!(await admin.run('document.body.innerHTML')).includes('children'), 'a group');
+	await admin.open('lists', 'Lists');
+	await admin.shows('Update now');
+	assert.ok(!(await admin.text()).includes('Add list') && !(await admin.text()).includes('When'));
+	assert.deepEqual(admin.problems, []);
+	await admin.click('Log out');
+	await admin.shows('I have a code');
+});

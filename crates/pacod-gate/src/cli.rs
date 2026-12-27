@@ -38,7 +38,7 @@ impl Command {
             ("check", [file]) => Command::Check(file.to_string()),
             ("apply", [file]) => Command::Apply(file.to_string()),
             ("firewall", words) => Command::Firewall(firewall::Action::parse(words)?),
-            ("rollback", []) => Command::Call(Call::Rollback),
+            ("rollback", []) => Command::Call(Call::Rollback { from: None }),
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
             ("status", []) => Command::Call(Call::Status),
@@ -175,7 +175,7 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
             say(&format!("the configuration is correct: {} names, policy of {size} KB\n", checked.names))
         }
         Command::Apply(file) => {
-            let applied: Applied = ask(&service, &Call::Apply, read(file)?)?;
+            let applied: Applied = ask(&service, &Call::Apply { base: None }, read(file)?)?;
             say(&show_applied(&applied))
         }
         Command::Firewall(firewall::Action::Show(format)) => say(&firewall::show(service.store(), *format)?),
@@ -224,7 +224,7 @@ fn run_as((user, group): (u32, u32), command: &Command, words: &[&str], store: &
 
 fn show(service: &Service, call: &Call) -> Finished {
     match call {
-        Call::Rollback => {
+        Call::Rollback { .. } => {
             let back: RolledBack = ask(service, call, Vec::new())?;
             tell_restart(back.dns.as_ref());
             say(&format!("version {} is active\n", back.version))

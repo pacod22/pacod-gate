@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::gate::{Gate, NAME, PASSWORD, Person, config, cookie, start, totp};
 use common::role::{CONTROL, Role};
 use common::{World, text};
-use pacod_gate_control::{Call, Caller, Firewall, Role as Right, Search};
+use pacod_gate_control::{Call, Caller, Edited, Firewall, Role as Right, Search};
 use pacod_gate_wire::Name;
 
 /// Every call, with a body where it needs one, and who may use it. The number has no default case, so
@@ -36,13 +36,15 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::TestAlert, Right::Operator),
         (Call::Config, Right::Administrator),
         (Call::Check, Right::Administrator),
-        (Call::Apply, Right::Administrator),
-        (Call::Rollback, Right::Administrator),
+        (Call::Apply { base: None }, Right::Administrator),
+        (Call::Rollback { from: None }, Right::Administrator),
         (Call::Users, Right::Administrator),
         (Call::Invite { name: "new".into(), role: Some(Right::Viewer) }, Right::Administrator),
         (Call::RemoveUser { name: "nobody".into() }, Right::Administrator),
         (Call::Audit { before: None, limit: 5, known: None }, Right::Administrator),
         (Call::AcceptAudit, Right::Administrator),
+        (Call::Settings, Right::Administrator),
+        (Call::Edit { base: None }, Right::Administrator),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -56,17 +58,19 @@ fn calls() -> Vec<(Call, Right)> {
         Call::TestAlert => 8,
         Call::Config => 9,
         Call::Check => 10,
-        Call::Apply => 11,
-        Call::Rollback => 12,
+        Call::Apply { .. } => 11,
+        Call::Rollback { .. } => 12,
         Call::Users => 13,
         Call::Invite { .. } => 14,
         Call::RemoveUser { .. } => 15,
         Call::Audit { .. } => 16,
         Call::AcceptAudit => 17,
+        Call::Settings => 18,
+        Call::Edit { .. } => 19,
         // Not even for administrators in the network; see below.
         Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..18), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..20), "a call is missing");
     calls
 }
 
@@ -81,7 +85,7 @@ fn every_call_with_every_role() {
     let config = config();
     for (call, needed) in calls() {
         let (method, path) = call.address();
-        let body = if matches!(call, Call::Check | Call::Apply) { &config } else { "" };
+        let body = if matches!(call, Call::Check | Call::Apply { .. }) { &config } else { "" };
         for cookie in [None, Some("__Host-pacod-gate=0123"), Some("__Host-pacod-gate=")] {
             assert_eq!(gate.send(method, &path, cookie, body).status, 401, "{method} {path} without login");
         }
@@ -240,6 +244,67 @@ fn only_a_new_login_may_change_users() {
         assert_eq!(call.permit(&old).err().map(|failure| failure.status), needs_new.then_some(403), "{call:?}");
         assert!(call.permit(&Caller::Local { uid: 0 }).is_ok());
     }
+}
+
+/// Two administrators at the same time, and changes that are only small.
+#[test]
+fn nobody_takes_back_the_change_of_somebody_else() {
+    let gate = Gate::new();
+    let Person { cookie, .. } = gate.person("admin", "administrator");
+    let send = |call: Call, body: &str| {
+        let (method, path) = call.address();
+        gate.send(method, &path, Some(&cookie), body)
+    };
+    // The length of each part is a line of its own.
+    let content = |body: &str| body.lines().find(|line| line.starts_with('{')).expect("content").to_string();
+    let edited = |body: &str| serde_json::from_str::<Edited>(&content(body)).expect("JSON");
+    let shown = edited(&send(Call::Settings, "").body);
+    assert_eq!(shown.text, config());
+    assert_eq!(shown.settings["server"]["api_names"][0], NAME);
+    let add = r#"[{"do":"add","table":"rule","entry":{"match":"a.example","action":"block"}}]"#;
+    let reply = send(Call::Edit { base: Some(shown.base.clone()) }, add);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let edited = edited(&reply.body);
+    assert_eq!(edited.settings["rule"][0]["match"], "a.example");
+    assert!(edited.text.starts_with(&config()) && edited.base == shown.base);
+    // Nothing has happened until it is sent back.
+    assert!(send(Call::Config, "").body.contains(&config()));
+    let first = send(Call::Apply { base: Some(edited.base.clone()) }, &edited.text);
+    assert_eq!(first.status, 200, "{}", first.body);
+    let second = send(Call::Apply { base: Some(edited.base.clone()) }, &config());
+    assert_eq!(second.status, 409, "{}", second.body);
+    assert_eq!(send(Call::Edit { base: Some(edited.base) }, add).status, 409);
+    assert!(send(Call::Config, "").body.contains(&edited.text));
+    // Nobody takes back a version that they have not seen.
+    assert_eq!(send(Call::Rollback { from: Some(1) }, "").status, 409);
+    assert_eq!(send(Call::Rollback { from: Some(2) }, "").status, 200);
+    assert_eq!(gate.send("POST", "/v1/config/rollback?from=x", Some(&cookie), "").status, 400);
+    assert!(send(Call::Config, "").body.contains(&config()));
+    // Wrong changes, and too many bytes.
+    assert_eq!(send(Call::Edit { base: None }, "{}").status, 400);
+    let hostile = r#"[{"do":"name","name":"/.*/","action":"allow"}]"#;
+    assert_eq!(send(Call::Edit { base: None }, hostile).status, 422);
+    assert_eq!(send(Call::Edit { base: None }, &" ".repeat(300 << 10)).status, 413);
+}
+
+/// The files of the web UI are for everybody, everything else needs a login.
+#[test]
+fn the_page_has_a_strict_policy_and_shows_nothing_by_itself() {
+    let gate = Gate::new();
+    let host = gate.host();
+    for path in ["/app.js", "/app.css", "/icon.svg", "/"] {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let head = gate.head(&request);
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("content-encoding: gzip"), "{head}");
+        let policy = head.lines().find_map(|line| line.strip_prefix("content-security-policy: ")).expect("a policy");
+        assert!(policy.starts_with("default-src 'none'; script-src 'self';") && !policy.contains("unsafe"), "{policy}");
+        assert!(head.contains("x-content-type-options: nosniff") && head.contains("cache-control: no-store"));
+    }
+    assert_eq!(gate.send("GET", "/v1/login", None, "").body, "{\"provider\":false}");
+    for path in ["/index.html", "/app.js/", "/..%2fapp.js", "/v1/config"] {
+        assert_eq!(gate.send("GET", path, None, "").status, 401, "{path}");
+    }
+    assert_ne!(gate.send("POST", "/", None, "").status, 200);
 }
 
 #[test]

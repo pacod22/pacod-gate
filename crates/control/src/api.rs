@@ -150,6 +150,11 @@ impl Answer {
     pub(crate) fn new(content: Vec<u8>) -> Answer {
         Answer { first: Some(content.into()), rest: None }
     }
+
+    /// Something that is part of the program.
+    pub(crate) fn fixed(content: &'static [u8]) -> Answer {
+        Answer { first: Some(Bytes::from_static(content)), rest: None }
+    }
 }
 
 impl Body for Answer {

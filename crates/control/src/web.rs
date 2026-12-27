@@ -69,6 +69,8 @@ const FINISH: Duration = Duration::from_secs(5);
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Longest body with a password.
 const MAX_LOGIN: usize = 4096;
+/// The header of requests that a page sends without a person doing something.
+const AUTOMATIC: &str = "x-automatic";
 /// The prefix makes the browser refuse a cookie that is not only for this host and HTTPS.
 const COOKIE: &str = "__Host-pacod-gate";
 
@@ -166,6 +168,13 @@ struct Start {
 struct Go {
     /// Where the page must lead the browser.
     url: String,
+}
+
+/// What strangers may know, so that the page can offer the right logins.
+#[derive(Serialize)]
+struct Ways {
+    /// Single sign-on.
+    provider: bool,
 }
 
 #[derive(Serialize)]
@@ -527,6 +536,11 @@ async fn start(
     let logins = &shared.entrance.logins;
     let session = cookie(request.headers(), COOKIE);
     let path = request.uri().path().to_string();
+    if request.method() == hyper::Method::GET
+        && let Some(file) = crate::ui::file(&path)
+    {
+        return Ok(file);
+    }
     match (request.method().as_str(), &*path) {
         ("POST", "/v1/session") => {
             let login: Login = body(request).await?;
@@ -542,12 +556,15 @@ async fn start(
             let secret = slow(shared, move |logins| logins.accept(source, &setup.code, &password, &totp));
             return enter(logins, &secret.await?);
         }
+        ("GET", "/v1/login") => return Ok(json(&Ways { provider: shared.entrance.provider.is_some() })),
         ("POST", "/v1/oidc/start") => return start_provider(shared, source, request).await,
         ("GET", RETURN) => return Ok(finish_provider(shared, source, &request).await),
         _ => {}
     }
     let secret = session.ok_or_else(|| Failure::new(401, "a login is needed"))?;
-    let caller = logins.session(&secret).ok_or_else(|| Failure::new(401, "a login is needed"))?;
+    // The page says so itself when it asks without a person. Whoever leaves it out only uses the session.
+    let used = !request.headers().contains_key(AUTOMATIC);
+    let caller = logins.session(&secret, used).ok_or_else(|| Failure::new(401, "a login is needed"))?;
     match (request.method().as_str(), &*path) {
         ("GET", "/v1/session") => {
             let Caller::User { name, role, .. } = &caller else { return Err(Failure::new(500, "nobody")) };
@@ -559,7 +576,7 @@ async fn start(
             set_cookie(&mut response, "", 0)?;
             return Ok(response);
         }
-        (_, "/v1/session" | "/v1/setup" | "/v1/oidc/start" | RETURN) => {
+        (_, "/v1/session" | "/v1/setup" | "/v1/login" | "/v1/oidc/start" | RETURN) => {
             return Err(Failure::new(405, "this address has another method"));
         }
         _ => {}
@@ -764,9 +781,13 @@ fn page(status: u16, text: &str, go_on: bool) -> Response<Answer> {
     let text = text.replace('&', "&amp;").replace('<', "&lt;");
     let next = if go_on { "<meta http-equiv=\"refresh\" content=\"0;url=/\">" } else { "" };
     let page = format!(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">{next}<title>pacod-gate</title><p>{text}</p><p><a href=\"/\">Go on</a></p></html>"
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">{next}<title>pacod-gate</title><link rel=\"icon\" href=\"/icon.svg\"><p>{text}</p><p><a href=\"/\">Go on</a></p></html>"
     );
-    respond(status, "text/html; charset=utf-8", Answer::new(page.into_bytes()))
+    let mut response = respond(status, "text/html; charset=utf-8", Answer::new(page.into_bytes()));
+    // Without the icon, browsers look for another one and complain that they may not.
+    let policy = HeaderValue::from_static("default-src 'none'; img-src 'self'; frame-ancestors 'none'");
+    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
+    response
 }
 
 fn cookie(headers: &HeaderMap, wanted: &str) -> Option<String> {
@@ -815,7 +836,7 @@ fn refuse(refused: Refused) -> Failure {
 }
 
 fn enter(logins: &Logins, secret: &str) -> Result<Response<Answer>, Failure> {
-    let Some(Caller::User { name, role, .. }) = logins.session(secret) else {
+    let Some(Caller::User { name, role, .. }) = logins.session(secret, true) else {
         return Err(Failure::new(401, "a login is needed"));
     };
     let mut response = json(&Me { user: &name, role });

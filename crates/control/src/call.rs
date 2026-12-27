@@ -14,6 +14,8 @@ use crate::login::{Caller, Role};
 
 /// Longest path with its parameters.
 const MAX_PATH: usize = 4096;
+/// Longest body with changes.
+const MAX_EDIT: usize = 256 << 10;
 /// Most queries that one search returns.
 pub const MAX_LINES: usize = 10_000;
 /// Most entries in each list of the statistics.
@@ -27,9 +29,23 @@ pub enum Call {
     /// `POST /v1/config/check`, with the text as the body.
     Check,
     /// `PUT /v1/config`, with the text as the body.
-    Apply,
+    Apply {
+        /// The hash of the configuration that the text was made from. If another one is active by now,
+        /// nothing is changed.
+        base: Option<String>,
+    },
+    /// `GET /v1/settings`: the active configuration as text and as values.
+    Settings,
+    /// `POST /v1/config/edit`, with changes as the body: the text as it would be. Changes nothing.
+    Edit {
+        /// As for `Apply`.
+        base: Option<String>,
+    },
     /// `POST /v1/config/rollback`
-    Rollback,
+    Rollback {
+        /// The version to take back. If another one is active by now, nothing is changed.
+        from: Option<u64>,
+    },
     /// `POST /v1/lists/update`
     Update {
         /// Accept a large change.
@@ -155,9 +171,13 @@ impl Call {
         let mut parameters = Parameters::parse(query)?;
         let call = match (method, path) {
             ("GET", "/v1/config") => Call::Config,
-            ("PUT", "/v1/config") => Call::Apply,
+            ("PUT", "/v1/config") => Call::Apply { base: parameters.read("base", hash)? },
+            ("GET", "/v1/settings") => Call::Settings,
+            ("POST", "/v1/config/edit") => Call::Edit { base: parameters.read("base", hash)? },
             ("POST", "/v1/config/check") => Call::Check,
-            ("POST", "/v1/config/rollback") => Call::Rollback,
+            ("POST", "/v1/config/rollback") => {
+                Call::Rollback { from: parameters.read("from", number)?.map(|from| from as u64) }
+            }
             ("POST", "/v1/lists/update") => Call::Update { confirm: parameters.flag("confirm")? },
             ("GET", "/v1/explain") => Call::Explain {
                 name: Name::from_text(&parameters.needed("name")?).map_err(|_| wrong("name"))?.into(),
@@ -206,7 +226,8 @@ impl Call {
                 Call::Statistics { count: count.unwrap_or(10) }
             }
             ("GET", "/metrics") => Call::Metrics,
-            (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
+            (_, "/v1/settings" | "/v1/config/edit")
+            | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
             | (_, "/metrics") => {
@@ -228,7 +249,8 @@ impl Call {
             Call::Pause { .. } | Call::Update { .. } | Call::TestAlert => (Role::Operator, false),
             // It contains addresses of lists and webhooks. Whoever changes it decides where this
             // gateway connects to.
-            Call::Config | Call::Check | Call::Apply | Call::Rollback => (Role::Administrator, false),
+            Call::Config | Call::Check | Call::Apply { .. } | Call::Rollback { .. } => (Role::Administrator, false),
+            Call::Settings | Call::Edit { .. } => (Role::Administrator, false),
             // It contains the differences of configurations.
             Call::Users | Call::Audit { .. } => (Role::Administrator, false),
             Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit => (Role::Administrator, true),
@@ -244,15 +266,19 @@ impl Call {
                 Err(Failure::new(403, format!("this needs the role {}", needed.word())))
             }
             Caller::User { recent: false, .. } if only_recent => {
-                Err(Failure::new(403, "this needs a new login, not older than five minutes"))
+                Err(Failure::needs_login("this needs a new login, not older than five minutes"))
             }
             Caller::User { .. } => Ok(()),
         }
     }
 
-    /// Most bytes of the body. Only calls with a configuration have one.
+    /// Most bytes of the body. Most calls have none.
     pub(crate) fn longest_body(&self) -> usize {
-        if matches!(self, Call::Check | Call::Apply) { MAX_CONFIG } else { 0 }
+        match self {
+            Call::Check | Call::Apply { .. } => MAX_CONFIG,
+            Call::Edit { .. } => MAX_EDIT,
+            _ => 0,
+        }
     }
 
     /// Method, path and parameters for this call.
@@ -261,8 +287,22 @@ impl Call {
         let method = match self {
             Call::Config => out.path("GET", "/v1/config"),
             Call::Check => out.path("POST", "/v1/config/check"),
-            Call::Apply => out.path("PUT", "/v1/config"),
-            Call::Rollback => out.path("POST", "/v1/config/rollback"),
+            Call::Apply { base } => {
+                let method = out.path("PUT", "/v1/config");
+                out.option("base", base.as_deref());
+                method
+            }
+            Call::Settings => out.path("GET", "/v1/settings"),
+            Call::Edit { base } => {
+                let method = out.path("POST", "/v1/config/edit");
+                out.option("base", base.as_deref());
+                method
+            }
+            Call::Rollback { from } => {
+                let method = out.path("POST", "/v1/config/rollback");
+                out.option("from", from.map(|from| from.to_string()).as_deref());
+                method
+            }
             Call::Update { confirm } => {
                 let method = out.path("POST", "/v1/lists/update");
                 out.flag("confirm", *confirm);
@@ -470,8 +510,12 @@ mod tests {
         for call in [
             Call::Config,
             Call::Check,
-            Call::Apply,
-            Call::Rollback,
+            Call::Apply { base: None },
+            Call::Apply { base: Some("0a".repeat(32)) },
+            Call::Settings,
+            Call::Edit { base: Some("0a".repeat(32)) },
+            Call::Rollback { from: None },
+            Call::Rollback { from: Some(7) },
             Call::Update { confirm: true },
             Call::Update { confirm: false },
             Call::Explain { name: Box::new(Name::from_text("a.example").expect("valid")), qtype: 65, client },
@@ -513,6 +557,8 @@ mod tests {
             ("GET", "/v1/queries?limit=10001", 400),
             ("GET", "/v1/queries?status=x", 400),
             ("GET", "/v1/queries?follow=perhaps", 400),
+            ("PUT", "/v1/config?base=1", 400),
+            ("GET", "/v1/config/edit", 405),
             ("GET", "/v1/audit?limit=1001", 400),
             ("GET", "/v1/audit?number=5", 400),
             ("GET", "/v1/audit?number=5&hash=0A", 400),

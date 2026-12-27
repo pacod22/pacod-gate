@@ -13,7 +13,7 @@ use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
 use crate::alert::Condition;
-use crate::answers::{Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status};
+use crate::answers::{Edited, Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status};
 use crate::audit::{Action, Actor, AuditError, Audited, Change, Mark};
 use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
@@ -75,7 +75,7 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Failure {
         let status = match &error {
             Error::Config(_) => 422,
-            Error::Busy | Error::NoVersion => 409,
+            Error::Busy | Error::NoVersion | Error::Changed => 409,
             Error::List(..) | Error::Dns(_) => 502,
             Error::Io(..) | Error::Audit(_) => 500,
         };
@@ -136,7 +136,9 @@ impl Service {
     /// Whoever chooses the provider of single sign-on decides who can log in, and whoever chooses where
     /// a file with a secret goes can read it. So this needs a new login like a change of users.
     fn permit_secrets(&self, caller: &Caller, call: &Call, body: &[u8]) -> Result<(), Failure> {
-        if !matches!(caller, Caller::User { recent: false, .. }) || !matches!(call, Call::Apply | Call::Rollback) {
+        if !matches!(caller, Caller::User { recent: false, .. })
+            || !matches!(call, Call::Apply { .. } | Call::Rollback { .. })
+        {
             return Ok(());
         }
         let now = match self.store.active()? {
@@ -151,7 +153,7 @@ impl Service {
         };
         let refused = match call {
             // What cannot be read is refused later, and with a reason.
-            Call::Apply => {
+            Call::Apply { .. } => {
                 str::from_utf8(body).ok().and_then(|text| Config::parse(text).ok()).is_some_and(|new| changes(&new))
             }
             // Which one it will be is decided later, so none of them may be different.
@@ -162,9 +164,24 @@ impl Service {
         };
         if refused {
             let what = "a change of [oidc], or of a receiver with a secret file, needs a new login, not older than five minutes";
-            return Err(Failure::new(403, what));
+            return Err(Failure::needs_login(what));
         }
         Ok(())
+    }
+
+    /// The active configuration after these changes, which are not carried out.
+    fn edited(&self, base: Option<&str>, changes: &[pacod_gate_config::Change]) -> Result<Edited, Failure> {
+        let text = if self.store.active()?.is_some() { self.store.text()? } else { String::new() };
+        let now = crate::audit::hash(text.as_bytes());
+        if base.is_some_and(|base| base != now) {
+            return Err(Error::Changed.into());
+        }
+        let wrong = |problem| Failure::from(Error::Config(problem));
+        // One that is not changed is shown as it is.
+        let text = if changes.is_empty() { text } else { pacod_gate_config::edit(&text, changes).map_err(wrong)? };
+        let settings =
+            if text.is_empty() { serde_json::json!({}) } else { pacod_gate_config::settings(&text).map_err(wrong)? };
+        Ok(Edited { text, settings, base: now })
     }
 
     fn invite(&self, by: &Actor, name: &str, role: Option<Role>) -> Result<Invited, Failure> {
@@ -269,8 +286,14 @@ impl Service {
                 Ok(())
             }
             Call::Check => json(&self.store.check(text()?)?, out),
-            Call::Apply => json(&self.updater().apply(text()?, by)?, out),
-            Call::Rollback => json(&self.store.rollback(by)?, out),
+            Call::Apply { base } => json(&self.updater().apply(text()?, base.as_deref(), by)?, out),
+            Call::Settings => json(&self.edited(None, &[])?, out),
+            Call::Edit { base } => {
+                let wrong = |error| Failure::new(400, format!("the changes are not understood: {error}"));
+                let changes: Vec<pacod_gate_config::Change> = serde_json::from_slice(body).map_err(wrong)?;
+                json(&self.edited(base.as_deref(), &changes)?, out)
+            }
+            Call::Rollback { from } => json(&self.store.rollback_from(from, by)?, out),
             Call::Update { confirm } => json(&self.updater().update(confirm, by)?, out),
             Call::Explain { name, qtype, client } => json(&link.explain(name.to_string(), qtype, client)?, out),
             Call::Pause { group, minutes } => json(&self.pause(by, group, minutes)?, out),

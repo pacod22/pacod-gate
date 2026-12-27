@@ -721,7 +721,7 @@ pub(crate) fn summary(shown: &Shown) -> String {
     )
 }
 
-fn hash(line: &[u8]) -> String {
+pub(crate) fn hash(line: &[u8]) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, line);
     hash.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }

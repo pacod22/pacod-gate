@@ -19,13 +19,15 @@ mod service;
 mod store;
 mod tail;
 mod time;
+mod ui;
 mod update;
 mod watch;
 mod web;
 
 pub use alert::{Event, Message};
 pub use answers::{
-    Explained, ExplainedStep, Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status, Tested, printable,
+    Edited, Explained, ExplainedStep, Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status, Tested,
+    printable,
 };
 pub use api::{request, serve};
 pub use audit::{Action, Actor, AuditError, Audited, Entry, MAX_ENTRIES, Shown};

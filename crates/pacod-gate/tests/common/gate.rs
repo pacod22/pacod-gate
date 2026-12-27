@@ -92,6 +92,16 @@ impl Gate {
         Reply { status, head: head.into(), body: body.into() }
     }
 
+    /// Only the head of the answer, whose content is no text.
+    pub fn head(&self, request: &str) -> String {
+        let mut stream = self.connect();
+        stream.write_all(request.as_bytes()).expect("sent");
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        let end = reply.windows(4).position(|part| part == b"\r\n\r\n").expect("a head");
+        String::from_utf8(reply[..end].to_vec()).expect("text")
+    }
+
     pub fn host(&self) -> String {
         format!("{NAME}:{}", self.port)
     }
