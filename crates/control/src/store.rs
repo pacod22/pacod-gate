@@ -9,12 +9,12 @@ use pacod_gate_policy::Policy;
 /// How many versions are kept, the active one included.
 pub const KEPT: usize = 5;
 /// Longest list, in bytes: about ten times the largest one in use today.
-const MAX_LIST: u64 = 200 << 20;
+pub(crate) const MAX_LIST: u64 = 200 << 20;
 
 /// The directory with all versions of configuration and policy:
 ///
 /// ```text
-/// lists/<name>                          lists as loaded
+/// lists/<name>, <name>.json             last good copy of each list, and where it is from
 /// versions/<number>/config.toml, policy one directory for each version
 /// current                               link to the active version
 /// lock                                  held while something changes
@@ -34,6 +34,8 @@ pub enum Error {
     Config(Problem),
     /// The directory cannot be used.
     Io(PathBuf, io::Error),
+    /// A list, by its name, cannot be loaded.
+    List(String, String),
     /// Another change is running.
     Busy,
     /// There is no earlier version.
@@ -45,6 +47,7 @@ impl fmt::Display for Error {
         match self {
             Error::Config(problem) => problem.fmt(f),
             Error::Io(path, error) => write!(f, "{}: {error}", path.display()),
+            Error::List(name, what) => write!(f, "list {name}: {what}"),
             Error::Busy => f.write_str("another change is running"),
             Error::NoVersion => f.write_str("there is no earlier version"),
         }
@@ -79,9 +82,49 @@ impl Store {
         Store { root: root.into() }
     }
 
+    pub(crate) fn lists(&self) -> PathBuf {
+        self.root.join("lists")
+    }
+
+    /// A new directory on the same file system, for files that may get a permanent name.
+    pub(crate) fn temporary(&self) -> Result<Temporary, Error> {
+        create_dir(&self.lists())?;
+        Temporary::new(&self.lists())
+    }
+
+    /// Replaces a small file in one step.
+    pub(crate) fn write_json(&self, path: &Path, content: &impl serde::Serialize) -> Result<(), Error> {
+        let wrong = |error| Error::Io(path.into(), error);
+        let place = self.temporary()?;
+        let new = place.0.join("json");
+        write_new(&new, &serde_json::to_vec(content).map_err(|error| wrong(error.into()))?)?;
+        fs::rename(&new, path).map_err(wrong)?;
+        sync(&self.lists())
+    }
+
+    /// Whether a list is newer than the active policy.
+    pub(crate) fn is_outdated(&self, config: &Config) -> Result<bool, Error> {
+        let modified = |path: PathBuf| {
+            fs::metadata(&path).and_then(|found| found.modified()).map_err(|error| Error::Io(path, error))
+        };
+        let policy = modified(self.active_directory()?.join("policy"))?;
+        for list in &config.list {
+            if modified(self.list(&list.name)).is_ok_and(|loaded| loaded > policy) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Compiles the active configuration again, with the lists as they are now.
+    pub(crate) fn reapply(&self) -> Result<Applied, Error> {
+        let text = read_config(&self.active_directory()?.join("config.toml"))?;
+        self.apply(&text)
+    }
+
     /// The file of a list as loaded. `name` comes from a checked configuration.
     pub fn list(&self, name: &str) -> PathBuf {
-        self.root.join("lists").join(name)
+        self.lists().join(name)
     }
 
     /// The directory of the active version itself. Whoever reads several files of one version must
@@ -172,14 +215,26 @@ impl Store {
         let config = Config::parse(text).map_err(Error::Config)?;
         let mut warnings = config.warnings();
         let mut compiler = config.compiler().map_err(Error::Config)?;
+        let protected = config.protected().map_err(Error::Config)?;
         for (number, list) in config.list.iter().enumerate() {
             let path = self.list(&list.name);
             let wrong = |what: String| Error::Config(Problem { place: format!("list {}", list.name), what });
             match File::open(&path) {
                 Ok(file) => {
                     let reader = io::BufReader::new(file);
-                    let add = |entry: pacod_gate_lists::Entry| compiler.add(number, &entry.name, entry.subdomains);
+                    let mut left_out = Vec::new();
+                    let add = |entry: pacod_gate_lists::Entry| {
+                        if list.action == "block" && protected.conflicts(&entry.name, entry.subdomains) {
+                            left_out.push(entry.name.to_string());
+                        } else {
+                            compiler.add(number, &entry.name, entry.subdomains);
+                        }
+                    };
                     pacod_gate_lists::parse(reader, MAX_LIST, add).map_err(|error| wrong(error.to_string()))?;
+                    if let Some(first) = left_out.first() {
+                        let what = format!("{} entries would block protected names, such as {first}", left_out.len());
+                        warnings.push(Problem { place: format!("list {}", list.name), what });
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let what = "it is not loaded yet".to_string();
@@ -232,15 +287,20 @@ impl Store {
 
     /// Held by the system, so it ends with the process in every case.
     fn lock(&self) -> Result<File, Error> {
-        create_dir(&self.root)?;
-        let path = self.root.join("lock");
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path);
-        let file = file.map_err(|error| Error::Io(path.clone(), error))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(TryLockError::WouldBlock) => Err(Error::Busy),
-            Err(TryLockError::Error(error)) => Err(Error::Io(path, error)),
-        }
+        lock(&self.root)
+    }
+}
+
+/// Locks a directory of the store for as long as the file lives.
+pub(crate) fn lock(directory: &Path) -> Result<File, Error> {
+    create_dir(directory)?;
+    let path = directory.join("lock");
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path);
+    let file = file.map_err(|error| Error::Io(path.clone(), error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Busy),
+        Err(TryLockError::Error(error)) => Err(Error::Io(path, error)),
     }
 }
 
@@ -255,9 +315,14 @@ fn read_config(path: &Path) -> Result<String, Error> {
 const PREFIX: &str = ".new-";
 
 /// A new directory that disappears again unless it is renamed.
-struct Temporary(PathBuf);
+#[derive(Debug)]
+pub(crate) struct Temporary(PathBuf);
 
 impl Temporary {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     fn new(parent: &Path) -> Result<Temporary, Error> {
         use std::hash::{BuildHasher, RandomState};
         use std::os::unix::fs::DirBuilderExt;

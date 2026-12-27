@@ -57,6 +57,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - name: C compiler for ring
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
       - name: Tests on the released target
         run: cargo test --workspace --locked --target "$TARGET"
       - name: Build

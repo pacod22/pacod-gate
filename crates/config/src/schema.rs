@@ -14,6 +14,8 @@ pub struct Config {
     pub upstream: Vec<Upstream>,
     /// Client groups. The group `default` always exists.
     pub group: Vec<Group>,
+    /// When lists are loaded.
+    pub updates: Updates,
     /// Subscribed lists.
     pub list: Vec<List>,
     /// Own rules.
@@ -60,6 +62,25 @@ impl Default for Server {
     }
 }
 
+/// `[updates]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Updates {
+    /// `Sun 03:00`, `daily 03:00` or `off`, in local time.
+    pub lists: String,
+    /// The file with the certificate authorities that list providers may use. Without it: the one of
+    /// the system.
+    pub ca_file: Option<std::path::PathBuf>,
+    /// Names that no list can block, as in a rule. Providers of lists are protected anyway.
+    pub protected: Vec<String>,
+}
+
+impl Default for Updates {
+    fn default() -> Updates {
+        Updates { lists: "Sun 03:00".into(), ca_file: None, protected: Vec::new() }
+    }
+}
+
 /// `[[upstream]]`
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +122,9 @@ pub struct List {
     pub url: String,
     /// `block` or `allow`.
     pub action: String,
+    /// The provider is in the own network. Otherwise such an address is refused.
+    #[serde(default)]
+    pub private: bool,
 }
 
 /// `[[rule]]`
@@ -192,6 +216,8 @@ impl Config {
         })?;
         config.compiler()?;
         config.settings()?;
+        config.schedule()?;
+        config.protected()?;
         Ok(config)
     }
 }

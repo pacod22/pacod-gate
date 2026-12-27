@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use pacod_gate_config::{MAX_CONFIG, Problem};
-use pacod_gate_control::{Checked, Store};
+use pacod_gate_control::{Checked, Outcome, Store, Updated, Updater, fetch_list, now, parse_list};
 use pacod_gate_dns::{Network, Server, Settings};
 use pacod_gate_policy::Policy;
 
@@ -23,8 +23,10 @@ Roles, each a process of its own:
 
 Commands:
   check <file>  check a configuration without activating it
-  apply <file>  check a configuration and make it the active one; the last 5 versions are kept
+  apply <file>  check a configuration, load missing lists and make it the active one;
+                the last 5 versions are kept
   rollback      make the version before the active one active again
+  update        load the lists now; with --confirm, also accept a change of more than half
 
 Options:
   --state <directory>  where configuration, policy and lists are kept
@@ -46,20 +48,26 @@ fn main() -> ExitCode {
         [Some("-h" | "--help")] => print(USAGE),
         [Some("-V" | "--version")] => print(concat!("pacod-gate ", env!("CARGO_PKG_VERSION"), "\n")),
         [Some("dns")] => finish("dns", dns(&store)),
-        [Some(role @ ("control" | "dhcp" | "gateway"))] => {
+        [Some("control")] => finish("control", control(&store)),
+        [Some(role @ ("dhcp" | "gateway"))] => {
             eprintln!("pacod-gate {role}: not implemented yet");
             ExitCode::FAILURE
         }
         [Some("check"), Some(file)] => finish("check", check(&store, file)),
         [Some("apply"), Some(file)] => finish("apply", apply(&store, file)),
+        [Some("update")] => finish("update", update(&store, false)),
+        [Some("update"), Some("--confirm")] => finish("update", update(&store, true)),
+        // Steps of an update, each in its own process.
+        [Some("fetch-list")] => child(fetch_list(io::stdin(), io::stdout())),
+        [Some("parse-list")] => child(parse_list(io::stdin(), io::stdout())),
         [Some("rollback")] => finish("rollback", rollback(&store)),
         _ => usage(),
     }
 }
 
-type Outcome = Result<(), Box<dyn std::error::Error>>;
+type Finished = Result<(), Box<dyn std::error::Error>>;
 
-fn finish(what: &str, outcome: Outcome) -> ExitCode {
+fn finish(what: &str, outcome: Finished) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -86,21 +94,85 @@ fn read(file: &str) -> Result<String, String> {
     result.map(|_| text).map_err(|error| format!("{file}: {error}"))
 }
 
-fn check(store: &Store, file: &str) -> Outcome {
+fn check(store: &Store, file: &str) -> Finished {
     let checked = store.check(&read(file)?)?;
     report(&checked);
     println!("the configuration is correct: {} names, policy of {} KB", checked.names, checked.bytes.div_ceil(1024));
     Ok(())
 }
 
-fn apply(store: &Store, file: &str) -> Outcome {
-    let applied = store.apply(&read(file)?)?;
+fn apply(store: &Store, file: &str) -> Finished {
+    let applied = Updater::new(store, std::env::current_exe()?).apply(&read(file)?)?;
     report(&applied.checked);
     println!("version {} is active: {} names", applied.version, applied.checked.names);
     Ok(())
 }
 
-fn rollback(store: &Store) -> Outcome {
+fn child(result: Result<String, String>) -> ExitCode {
+    let (text, code) = match result {
+        Ok(text) => (text, ExitCode::SUCCESS),
+        Err(text) => (text, ExitCode::FAILURE),
+    };
+    eprintln!("{text}");
+    code
+}
+
+fn update(store: &Store, confirmed: bool) -> Finished {
+    let updated = Updater::new(store, std::env::current_exe()?).update(confirmed)?;
+    tell(&updated);
+    let failed = updated.lists.iter().filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_))).count();
+    if failed > 0 {
+        Err(format!("{failed} lists could not be loaded; their old copies stay in use").into())
+    } else {
+        Ok(())
+    }
+}
+
+fn tell(updated: &Updated) {
+    for (name, outcome) in &updated.lists {
+        match outcome {
+            Outcome::Unchanged => println!("list {name}: nothing new"),
+            Outcome::New(copy) => println!("list {name}: {} names, {} lines not understood", copy.names, copy.ignored),
+            Outcome::NeedsConfirmation(names, added, removed) => println!(
+                "list {name}: not used, because more than half would change ({added} added, {removed} removed, {names} before); accept it with: pacod-gate update --confirm"
+            ),
+            Outcome::Failed(what) => println!("list {name}: {what}"),
+        }
+    }
+    if let Some(applied) = &updated.applied {
+        report(&applied.checked);
+        println!("version {} is active: {} names", applied.version, applied.checked.names);
+    }
+}
+
+/// Loads lists at the planned times.
+fn control(store: &Store) -> Finished {
+    use std::hash::{BuildHasher, RandomState};
+    let updater = Updater::new(store, std::env::current_exe()?);
+    let random = RandomState::new().hash_one(0);
+    // Fails at once without a configuration, so that the service manager shows it.
+    store.load()?;
+    eprintln!("pacod-gate control: started");
+    loop {
+        match updater.next(now(), random) {
+            Ok(Some(0)) => match updater.update(false) {
+                Ok(updated) => tell(&updated),
+                Err(error) => {
+                    eprintln!("pacod-gate control: {error}");
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            },
+            // Looks again at least every minute: a new configuration can have another schedule.
+            Ok(wait) => std::thread::sleep(std::time::Duration::from_secs(wait.unwrap_or(60).clamp(1, 60) as u64)),
+            Err(error) => {
+                eprintln!("pacod-gate control: {error}");
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+fn rollback(store: &Store) -> Finished {
     println!("version {} is active", store.rollback()?);
     Ok(())
 }
@@ -110,7 +182,7 @@ fn report(checked: &Checked) {
     checked.warnings.iter().for_each(show);
 }
 
-fn dns(store: &Store) -> Outcome {
+fn dns(store: &Store) -> Finished {
     let (config, policy) = store.load()?;
     let found = config.settings()?;
     let policy = Policy::open(&policy)?;

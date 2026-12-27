@@ -1,6 +1,7 @@
 //! Policy file format, compiler, lookup and order of decisions.
 #![forbid(unsafe_code)]
 
+mod address;
 mod compile;
 mod file;
 mod local;
@@ -10,6 +11,7 @@ mod regex;
 mod safesearch;
 mod zone;
 
+pub use address::is_public;
 pub use compile::{CompileError, Compiler};
 pub use file::{Error, Lists, LocalRecord, Policy};
 pub use model::{Action, BlockAnswer, Cause, Client, Decision, Group, Rule, Types};

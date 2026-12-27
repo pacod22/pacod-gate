@@ -2,6 +2,7 @@
 //!
 //! The only crate that may contain `unsafe`. Each block needs a SAFETY comment and a human review.
 
+pub mod clock;
 #[cfg(feature = "counting-allocator")]
 pub mod counting;
 pub mod map;

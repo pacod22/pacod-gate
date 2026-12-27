@@ -9,6 +9,7 @@
 | `libc` 0.2 | MIT or Apache-2.0 | System calls, in `crates/sys` only. `tokio` depends on it already |
 | `serde`, `toml`, `serde_json` | MIT or Apache-2.0 | Configuration file and API |
 | `argon2` | MIT or Apache-2.0 | Argon2id, which PLAN.md requires for logins |
+| `tokio-rustls` | MIT or Apache-2.0 | Connects `rustls` with `tokio`; PLAN.md names both, but not the crate between them. Accepted with work package 3.2 |
 
 Backups are encrypted with `ring`, which PLAN.md names, not with `chacha20poly1305`.
 
