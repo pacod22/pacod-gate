@@ -14,7 +14,7 @@ use pacod_gate_sys::{clock, user};
 use pacod_gate_wire::Name;
 use serde::de::DeserializeOwned;
 
-use crate::Finished;
+use crate::{Finished, firewall};
 
 /// A command with everything it needs.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,6 +23,8 @@ pub enum Command {
     Check(String),
     /// `apply <file>`
     Apply(String),
+    /// `firewall …`
+    Firewall(firewall::Action),
     /// Anything without a file.
     Call(Call),
 }
@@ -34,6 +36,7 @@ impl Command {
         Some(match (*command, rest) {
             ("check", [file]) => Command::Check(file.to_string()),
             ("apply", [file]) => Command::Apply(file.to_string()),
+            ("firewall", words) => Command::Firewall(firewall::Action::parse(words)?),
             ("rollback", []) => Command::Call(Call::Rollback),
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
@@ -131,7 +134,14 @@ fn read(file: &str) -> Result<Vec<u8>, String> {
 
 /// Carries out a command and writes the result for people. `words` are those it was read from.
 pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
-    if let Some(owner) = other_owner(&store) {
+    if let Command::Firewall(action) = command
+        && !matches!(action, firewall::Action::Show(_))
+    {
+        return firewall::change(*action, &store);
+    }
+    // For the file of the configuration, it does not matter whether `control` is running.
+    let reads = matches!(command, Command::Firewall(_)) && user::effective() == 0;
+    if let Some(owner) = other_owner(&store, reads) {
         return run_as(owner, command, words, &store);
     }
     let service = Service::new(store, std::env::current_exe()?);
@@ -146,15 +156,17 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
             let applied: Applied = ask(&service, &Call::Apply, read(file)?)?;
             say(&show_applied(&applied))
         }
+        Command::Firewall(firewall::Action::Show(format)) => say(&firewall::show(service.store(), *format)?),
+        Command::Firewall(action) => firewall::change(*action, service.store()),
         Command::Call(call) => show(&service, call),
     }
 }
 
 /// The user and group to whom the store belongs, if the administrator is about to change it without
 /// the help of `control`. Files that belong to the administrator would be useless for both processes.
-fn other_owner(store: &Store) -> Option<(u32, u32)> {
+fn other_owner(store: &Store, always: bool) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
-    if user::effective() != 0 || is_running(&store.api_socket()) {
+    if user::effective() != 0 || !always && is_running(&store.api_socket()) {
         return None;
     }
     let owner = fs::metadata(store.root()).ok()?;
@@ -173,7 +185,7 @@ fn run_as((user, group): (u32, u32), command: &Command, words: &[&str], store: &
             words[1] = "-";
             Some(read(file)?)
         }
-        Command::Call(_) => None,
+        Command::Call(_) | Command::Firewall(_) => None,
     };
     process.args(words).arg("--state").arg(store.root()).current_dir("/").uid(user).gid(group);
     process.stdin(if content.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -440,6 +452,19 @@ mod tests {
     fn a_url_leads_to_its_host() {
         for text in ["a.example", "https://a.example", "http://user@a.example:8080/x?y#z", "a.example/path"] {
             assert_eq!(host(text), "a.example", "{text}");
+        }
+    }
+
+    #[test]
+    fn the_firewall_needs_exact_words() {
+        use pacod_gate_config::Format;
+        let parse = |text: &str| Command::parse(&text.split(' ').collect::<Vec<_>>());
+        let show = |format| Some(Command::Firewall(firewall::Action::Show(format)));
+        assert_eq!(parse("firewall show"), show(Some(Format::Own)));
+        assert_eq!(parse("firewall show --format iptables"), show(Some(Format::Iptables)));
+        assert_eq!(parse("firewall activate"), Some(Command::Firewall(firewall::Action::Activate)));
+        for text in ["firewall", "firewall show --format x", "firewall activate now", "firewall Remove"] {
+            assert_eq!(parse(text), None, "{text}");
         }
     }
 

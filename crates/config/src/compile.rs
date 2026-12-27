@@ -190,6 +190,7 @@ impl Config {
                 warnings.push(Problem::new(place(), "there is no [[receiver]] for its alerts"));
             }
         }
+        warnings.extend(self.bypass_warnings());
         warnings.extend(self.receivers().iter().flatten().filter(|receiver| receiver.is_secret()).map(|receiver| {
             let what = "the address looks like a secret; put it into a file and use url_file";
             Problem::new(format!("receiver {}", receiver.settings.name), what)

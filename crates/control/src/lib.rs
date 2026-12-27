@@ -28,7 +28,7 @@ pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
 };
 pub use send::send_messages;
-pub use service::Service;
+pub use service::{APPROVED, Service};
 pub use store::{Applied, Checked, Error, KEPT, RolledBack, Store};
 pub use time::parts as date;
 pub use update::{Attempts, Copy, Outcome, Updated, Updater, fetch_list, now, parse_list};

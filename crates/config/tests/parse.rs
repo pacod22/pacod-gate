@@ -155,6 +155,10 @@ fn mistakes_are_found_and_named() {
         (receiver("url = \"udp://a\"\nqueries = true"), "only with tls://"),
         (receiver("url = \"tls://a\"\nqueries = true\n[log]\nlevel = \"off\""), "needs the query log"),
         (receiver("url = \"tls://a\"\n[[receiver]]\nname = \"r\"\nurl = \"tls://b\""), "same name"),
+        ("[bypass]\ninterfaces = [\"a b\"]".into(), "bypass: interfaces must be"),
+        ("[bypass]\nplain = \"no\"".into(), "bypass.plain: it must be"),
+        ("[bypass]\nservers = [\"::/0\"]".into(), "all addresses"),
+        ("[bypass]\nexcept = [\"x\"]".into(), "bypass.except: it is not a network"),
         (list("allow", "error"), "only for a list that blocks"),
         (list("block", "high"), "alert must be"),
     ] {
@@ -210,4 +214,28 @@ fn receivers() {
         let config = Config::parse(&format!("{UPSTREAM}[[receiver]]\nname = \"r\"\n{address}\n")).expect(address);
         assert_eq!(config.warnings().iter().any(|warning| warning.what.contains("url_file")), secret, "{address}");
     }
+}
+
+#[test]
+fn firewall_rules_cover_both_protocols() {
+    use pacod_gate_config::Format;
+    let config = |text: &str| Config::parse(&format!("{UPSTREAM}[bypass]\n{text}")).expect("correct");
+    assert_eq!(config("").firewall(), Ok(None));
+    let rules = config("interfaces = [\"br-lan\"]\nservers = [\"192.0.2.0/24\"]").firewall().expect("correct");
+    let rules = rules.expect("there are some");
+    let own = rules.text(Format::Own).expect("possible");
+    for part in
+        ["{ tcp, udp } th dport 53 redirect", "192.0.2.0/24", "ip daddr @servers4 udp", "ip6 daddr @servers6 tcp"]
+    {
+        assert!(own.contains(part), "{part} is missing in {own}");
+    }
+    // A router would otherwise cut pacod-gate off from its own servers.
+    assert!(rules.text(Format::Nftables).expect_err("refused").contains("bypass.except"));
+    let rules =
+        config("interfaces = [\"br-lan\"]\nexcept = [\"192.168.1.2\"]\nknown_servers = false\nencrypted = false");
+    let router = rules.firewall().expect("correct").expect("some").text(Format::Nftables).expect("possible");
+    assert!(
+        router.contains("tcp dport 53 reject") && !router.contains("redirect") && !router.contains("443"),
+        "{router}"
+    );
 }

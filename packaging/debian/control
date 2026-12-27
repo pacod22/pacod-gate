@@ -11,6 +11,7 @@ Package: pacod-gate
 Architecture: amd64 arm64
 Depends: ${misc:Depends}
 Recommends: ca-certificates
+Suggests: nftables
 Description: DNS security gateway for home and small networks
  Filters DNS queries with block lists and rules, and forwards the others
  with encryption to servers of your choice. The answers are checked with

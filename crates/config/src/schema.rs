@@ -19,6 +19,8 @@ pub struct Config {
     pub group: Vec<Group>,
     /// Protection against harmful answers.
     pub protection: Protection,
+    /// Rules for a firewall against other DNS servers.
+    pub bypass: crate::Bypass,
     /// The query log.
     pub log: Log,
     /// When lists are loaded.
@@ -350,6 +352,7 @@ impl Config {
         config.schedule()?;
         config.protected()?;
         config.receivers()?;
+        config.firewall()?;
         Ok(config)
     }
 }

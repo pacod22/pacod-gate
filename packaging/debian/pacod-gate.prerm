@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# Also if the rules were activated without the service. An update keeps them.
+if [ "$1" = remove ]; then
+	/usr/bin/pacod-gate firewall unload || true
+fi
+#DEBHELPER#

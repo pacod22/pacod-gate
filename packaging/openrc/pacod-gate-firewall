@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+
+name="pacod-gate firewall rules"
+description="Keeps devices from using other DNS servers"
+
+depend() {
+	before net
+	# It removes all rules when it starts or stops.
+	after nftables
+}
+
+start() {
+	# Written by "pacod-gate firewall activate".
+	[ -e /etc/pacod-gate/firewall.json ] || return 0
+	ebegin "Loading $name"
+	/usr/bin/pacod-gate firewall load
+	eend $?
+}
+
+stop() {
+	ebegin "Removing $name"
+	/usr/bin/pacod-gate firewall unload
+	eend $?
+}

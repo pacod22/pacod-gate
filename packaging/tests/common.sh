@@ -32,6 +32,8 @@ listen = ["127.0.0.1:53"]
 ca_file = "/etc/pacod-gate-test.pem"
 [[upstream]]
 url = "udp://192.0.2.53"
+[bypass]
+interfaces = ["test0"]
 [[list]]
 name = "test"
 url = "https://127.0.0.1:8443/list.txt"
@@ -60,9 +62,23 @@ check_installed() {
 	if pacod-gate status | grep 'protect'; then fail "a protection is missing"; fi
 }
 
+# The rules for the firewall, for an interface that does not exist. "$@" starts or stops their service.
+has_rules() { nft list table inet pacod_gate > /dev/null 2>&1; }
+check_firewall() {
+	if has_rules; then fail "there are rules that nobody has approved"; fi
+	echo yes | pacod-gate firewall activate > /tmp/last || { cat /tmp/last; fail "firewall activate"; }
+	nft delete table inet pacod_gate
+	"$@" start || fail "the service for the firewall does not start"
+	has_rules || fail "the service has loaded no rules"
+	"$@" stop
+	if has_rules; then fail "the service has left rules"; fi
+	"$@" start
+}
+
 # After an update: the services are new, the configuration is the old one, and lists can be loaded.
 check_updated() {
 	[ "$1" != "$2" ] || fail "the services were not started again"
+	has_rules || fail "the update has removed the rules of the firewall"
 	until_ok "own record after the update" answers own.example 192.0.2.7
 	until_ok "blocked name after the update" answers first.example 0.0.0.0
 	echo '||second.example^' >> "$web/list.txt"

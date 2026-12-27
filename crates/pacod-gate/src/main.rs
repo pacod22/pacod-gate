@@ -3,6 +3,7 @@
 
 mod cli;
 mod dns;
+mod firewall;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -37,6 +38,11 @@ Commands:
                 show the latest queries; the status is forwarded, cached, blocked, local,
                 redirected or failed
   status        show processes, versions, lists and messages
+  firewall show [--format nftables|iptables|addresses]
+                show the rules that keep devices from using other DNS servers; with a format,
+                for a router
+  firewall activate | remove
+                show these rules, ask, and use them on this machine; or remove them
   test-alert    send a message to every receiver of alerts, to see whether it arrives
 
 Commands use the control process if it is running, and do the work themselves if not.

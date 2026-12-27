@@ -10,7 +10,7 @@ program=$(realpath "$1")
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1798329600}" DEBIAN_FRONTEND=noninteractive
 [ -d /run/systemd/system ] || fail "systemd is not running"
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends build-essential debhelper apt-utils gnupg openssl bind9-dnsutils > /dev/null
+apt-get install -y -qq --no-install-recommends build-essential debhelper apt-utils gnupg openssl bind9-dnsutils nftables > /dev/null
 ask() { dig +short +time=1 +tries=1 @127.0.0.1 "$1" A; }
 
 keys=$(mktemp -d); source=$(mktemp -d); chmod 755 "$source"
@@ -43,6 +43,8 @@ apt-get install -y -qq pacod-gate > /tmp/install 2>&1 || { cat /tmp/install; fai
 systemctl is-enabled --quiet pacod-gate-control pacod-gate-dns || fail "the services are not enabled"
 start_provider
 check_installed
+firewall() { systemctl "$1" pacod-gate-firewall; }
+check_firewall firewall
 pids() { systemctl show -P MainPID pacod-gate-control pacod-gate-dns | grep . | tr '\n' ' '; }
 
 echo "== a changed package and a changed index are refused"
@@ -73,10 +75,12 @@ check_updated "$before" "$after"
 echo "== removal keeps the data, purge deletes it"
 apt-get remove -y -qq pacod-gate > /dev/null 2>&1
 if pgrep -f /usr/bin/pacod-gate; then fail "processes are still running"; fi
+if has_rules; then fail "the rules of the firewall are left"; fi
 [ ! -e /usr/bin/pacod-gate ] || fail "the program is left"
 [ -e /var/lib/pacod-gate/current ] || fail "configuration and lists are lost"
 apt-get purge -y -qq pacod-gate > /dev/null 2>&1
 [ ! -e /var/lib/pacod-gate ] || fail "purge left data"
+[ ! -e /etc/pacod-gate/firewall.json ] || fail "purge left the rules of the firewall"
 kill $provider
 rm /etc/apt/sources.list.d/pacod-gate-test.list
 echo "deb: everything as expected"

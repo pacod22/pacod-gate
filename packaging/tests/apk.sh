@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installation, update and removal from a signed package source, with OpenRC.
-# Runs as root in a container of Alpine that is thrown away.
+# Runs as root in a container of Alpine that is thrown away; needs NET_ADMIN.
 #
 # Usage: apk.sh <program>
 set -eu
@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/common.sh"
 program=$(realpath "$1")
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1798329600}"
-apk add --quiet abuild openssl openrc
+apk add --quiet abuild openssl openrc nftables
 ask() { nslookup -type=a "$1" 127.0.0.1; }
 # A container has no network service of its own.
 echo 'rc_provide="loopback net"' >> /etc/rc.conf
@@ -46,6 +46,8 @@ start_provider
 rc-service pacod-gate-control start; rc-service pacod-gate-dns start
 rc-update --quiet add pacod-gate-control default; rc-update --quiet add pacod-gate-dns default
 check_installed
+firewall() { rc-service pacod-gate-firewall "$1"; }
+check_firewall firewall
 echo 'control_args=" "' >> /etc/conf.d/pacod-gate-control
 
 echo "== a changed package and a changed index are refused"
@@ -77,6 +79,7 @@ echo "== removal"
 apk del --quiet pacod-gate
 sleep 1
 if pgrep -f /usr/bin/pacod-gate; then fail "processes are still running"; fi
+if has_rules; then fail "the rules of the firewall are left"; fi
 [ ! -e /usr/bin/pacod-gate ] && [ ! -e /etc/init.d/pacod-gate-dns ] || fail "files are left"
 if rc-update show | grep pacod-gate; then fail "the services are still enabled"; fi
 [ -e /var/lib/pacod-gate/current ] || fail "configuration and lists are lost"

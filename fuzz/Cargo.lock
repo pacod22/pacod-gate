@@ -629,6 +629,7 @@ dependencies = [
  "pacod-gate-qlog",
  "pacod-gate-resolver",
  "pacod-gate-wire",
+ "serde_json",
  "tokio",
 ]
 

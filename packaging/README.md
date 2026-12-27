@@ -7,7 +7,7 @@
 | `debian/`, `alpine/`, `container/` | Definitions of the packages and the image |
 | `systemd/`, `openrc/` | Service files, users and directories |
 | `check-release.sh`, `release-apk.sh` | Steps of `.github/workflows/release.yml` |
-| `tests/` | Installation, update and removal; separation of the users |
+| `tests/` | Installation, update and removal; separation of the users; firewall rules with real networks |
 
 ## Installation
 

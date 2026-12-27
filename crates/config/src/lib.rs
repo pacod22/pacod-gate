@@ -1,6 +1,7 @@
 //! TOML schema and checks.
 #![forbid(unsafe_code)]
 
+mod bypass;
 mod check;
 mod compile;
 mod protect;
@@ -9,6 +10,7 @@ mod schedule;
 mod schema;
 mod text;
 
+pub use bypass::{Bypass, FirewallRules, Format, MAX_RULES, NO_RULES};
 pub use check::contains_secret;
 pub use compile::Settings;
 pub use protect::Protected;

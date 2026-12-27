@@ -3,12 +3,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use pacod_gate_config::{Config, Severity, type_name};
+use pacod_gate_config::{Config, FirewallRules, MAX_RULES, Severity, type_name};
 use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
@@ -26,6 +26,8 @@ const REMEMBERED: usize = 16;
 
 /// Seconds for which a failure of an upstream server counts as recent.
 const RECENT: u64 = 60;
+/// The rules that the administrator has approved for the firewall. Only the administrator can write it.
+pub const APPROVED: &str = "/etc/pacod-gate/firewall.json";
 /// The kind of a problem with a receiver of alerts.
 pub(crate) const RECEIVER: &str = "receiver";
 
@@ -198,6 +200,7 @@ impl Service {
                 let copy = self.store.copy(&list.name);
                 lists.push(ListStatus { name: list.name.clone(), copy });
             }
+            messages.extend(firewall(&config));
         } else {
             messages.push("there is no configuration yet".into());
         }
@@ -357,6 +360,23 @@ impl Service {
             }
         }
     }
+}
+
+/// Whether the firewall has other rules than the configuration, as far as this process can know.
+fn firewall(config: &Config) -> Option<String> {
+    let wanted = config.firewall().ok().flatten();
+    let approved = File::open(APPROVED).ok().and_then(|file| {
+        let mut text = String::new();
+        file.take(MAX_RULES as u64).read_to_string(&mut text).ok()?;
+        serde_json::from_str::<FirewallRules>(&text).ok()
+    });
+    // Without approved ones, the rules may be for a router.
+    let what = match (wanted, approved?) {
+        (Some(wanted), approved) if wanted == approved => return None,
+        (None, _) => "the firewall still has rules, but bypass.interfaces is empty; use: pacod-gate firewall remove",
+        (Some(_), _) => "the firewall has other rules than the configuration; use: pacod-gate firewall activate",
+    };
+    Some(what.into())
 }
 
 fn json(value: &impl Serialize, out: Out) -> Result<(), Failure> {

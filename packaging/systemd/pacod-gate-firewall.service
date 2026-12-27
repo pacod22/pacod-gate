@@ -1,0 +1,33 @@
+[Unit]
+Description=pacod-gate firewall rules against other DNS servers
+Documentation=https://github.com/pacod22/pacod-gate
+# Written by "pacod-gate firewall activate".
+ConditionPathExists=/etc/pacod-gate/firewall.json
+Before=network-pre.target
+Wants=network-pre.target
+# This service removes all rules when it starts or stops.
+After=nftables.service
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/pacod-gate firewall load
+ExecStop=/usr/bin/pacod-gate firewall unload
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

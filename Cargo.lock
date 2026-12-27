@@ -736,6 +736,7 @@ dependencies = [
  "pacod-gate-resolver",
  "pacod-gate-wire",
  "serde",
+ "serde_json",
  "toml",
 ]
 

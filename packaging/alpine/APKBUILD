@@ -16,7 +16,7 @@ options="!strip !check !tracedeps"
 package() {
 	cd "$startdir"
 	install -Dm755 pacod-gate "$pkgdir"/usr/bin/pacod-gate
-	for role in control dns; do
+	for role in control dns firewall; do
 		install -Dm755 openrc/pacod-gate-$role "$pkgdir"/etc/init.d/pacod-gate-$role
 	done
 	install -Dm644 openrc/control.confd "$pkgdir"/etc/conf.d/pacod-gate-control
