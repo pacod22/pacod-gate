@@ -15,7 +15,7 @@ pub use answers::{Explained, ExplainedStep, Failure, Line, ListStatus, Reason, S
 pub use api::{request, serve};
 pub use call::{Call, MAX_LINES, Search};
 pub use fetch::Marks;
-pub use link::{Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, listen};
+pub use link::{Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, listen};
 pub use service::Service;
 pub use store::{Applied, Checked, Error, KEPT, RolledBack, Store};
 pub use update::{Attempts, Copy, Outcome, Updated, Updater, fetch_list, now, parse_list};

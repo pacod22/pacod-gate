@@ -217,8 +217,11 @@ impl Store {
         let dns = match self.activate(version) {
             Ok(dns) => dns,
             Err(error) => {
-                // It was never active, so nobody can want it back.
-                let _ = fs::remove_dir_all(self.directory(version));
+                // Refused, so nobody uses it. After any other error, the DNS process may have
+                // accepted it: then it stays until it is one of the oldest.
+                if matches!(error, Error::Dns(LinkError::Refused(_))) {
+                    let _ = fs::remove_dir_all(self.directory(version));
+                }
                 return Err(error);
             }
         };
@@ -328,7 +331,21 @@ impl Store {
 
     /// Asks the DNS process first, so that a version which it refuses is never the active one.
     fn activate(&self, version: u64) -> Result<Option<Activated>, Error> {
-        let dns = self.link().activate(version).map_err(Error::Dns)?;
+        let link = self.link();
+        let dns = link.activate(version).map_err(Error::Dns)?;
+        let result = self.point_to(version);
+        if result.is_err()
+            && dns.is_some()
+            && let Ok(Some(old)) = self.active()
+        {
+            // For example no room on the disk. If this fails too, `align` repeats it.
+            let _ = link.activate(old);
+        }
+        result.map(|()| dns)
+    }
+
+    /// Replaces the link in one step.
+    fn point_to(&self, version: u64) -> Result<(), Error> {
         let next = self.root.join("current.new");
         let wrong = |error| Error::Io(next.clone(), error);
         // Left behind if the power failed at this point before.
@@ -338,8 +355,7 @@ impl Store {
         }
         std::os::unix::fs::symlink(format!("versions/{version:08}"), &next).map_err(wrong)?;
         fs::rename(&next, self.current()).map_err(wrong)?;
-        sync(&self.root)?;
-        Ok(dns)
+        sync(&self.root)
     }
 
     /// Removes the oldest versions, but never the active one, and what an interrupted change left.

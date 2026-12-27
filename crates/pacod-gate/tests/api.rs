@@ -219,7 +219,7 @@ fn the_api_answers_over_http() {
     control.wait_for("started");
     let mode = |path: &std::path::Path| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
     let socket = world.store().api_socket();
-    assert_eq!((mode(&socket), mode(socket.parent().expect("a directory"))), (0o660, 0o750));
+    assert_eq!((mode(&socket), mode(socket.parent().expect("a directory"))), (0o600, 0o700), "dns has the same group");
 
     assert!(get(&world, "/nothing").starts_with("HTTP/1.1 404 "));
     assert!(http(&world, "DELETE /v1/config HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 405 "));

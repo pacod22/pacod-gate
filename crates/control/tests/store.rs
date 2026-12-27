@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pacod_gate_control::{Error, KEPT, Store};
+use pacod_gate_control::{Access, Error, KEPT, Store};
 use pacod_gate_policy::Policy;
 use pacod_gate_wire::Name;
 
@@ -142,7 +142,7 @@ fn only_one_change_at_a_time() {
 /// Something that listens in place of the DNS process, and what it was asked.
 fn fake_dns(store: &Store, reply: &'static str) -> std::sync::mpsc::Receiver<String> {
     use std::io::{BufRead, BufReader, Write};
-    let listener = pacod_gate_control::listen(&store.dns_socket()).expect("a socket");
+    let listener = pacod_gate_control::listen(&store.dns_socket(), Access::Group).expect("a socket");
     let (sender, asked) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -171,4 +171,31 @@ fn a_version_that_dns_refuses_never_becomes_active() {
     assert!(store.rollback().is_err());
     assert_eq!(store.active().expect("readable"), Some(2));
     assert_eq!(asked.recv().expect("asked"), "{\"command\":\"activate\",\"version\":1}");
+}
+
+/// Without an answer, nobody knows whether the version is in use: it must not disappear.
+#[test]
+fn a_version_stays_if_dns_does_not_answer_properly() {
+    let place = Place::new();
+    let store = place.store();
+    store.apply(&config("one.example")).expect("applied");
+    let _asked = fake_dns(&store, "");
+    assert!(matches!(store.apply(&config("two.example")), Err(Error::Dns(_))));
+    assert_eq!((store.active().expect("readable"), store.versions().expect("readable")), (Some(1), vec![1, 2]));
+}
+
+#[test]
+fn a_link_that_cannot_be_replaced_brings_the_old_version_back() {
+    let place = Place::new();
+    let store = place.store();
+    store.apply(&config("one.example")).expect("applied");
+    let asked = fake_dns(&store, "{\"Ok\":{\"restart\":[]}}");
+    // Something in the way that is no file.
+    fs::create_dir(place.0.join("current.new")).expect("created");
+    assert!(matches!(store.apply(&config("two.example")), Err(Error::Io(..))));
+    assert_eq!(store.active().expect("readable"), Some(1));
+    for version in [2, 1] {
+        let line = asked.recv().expect("asked");
+        assert_eq!(line, format!("{{\"command\":\"activate\",\"version\":{version}}}"));
+    }
 }

@@ -181,13 +181,28 @@ pub(crate) fn connect(path: &Path) -> io::Result<Option<UnixStream>> {
     }
 }
 
-/// Opens a socket for the owner of its directory and the group. Replaces one that a stopped process
-/// has left, but not one that is in use.
-pub fn listen(path: &Path) -> io::Result<UnixListener> {
+/// Who may use a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Only the user of the process, and the administrator.
+    Owner,
+    /// Its group too.
+    Group,
+}
+
+/// Opens a socket in a directory of its own. Replaces one that a stopped process has left, but not
+/// one that is in use.
+pub fn listen(path: &Path, access: Access) -> io::Result<UnixListener> {
+    let (directory_mode, mode) = match access {
+        Access::Owner => (0o700, 0o600),
+        Access::Group => (0o750, 0o660),
+    };
     let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
     if let Some(directory) = path.parent() {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().recursive(true).mode(0o750).create(directory).map_err(named)?;
+        fs::DirBuilder::new().recursive(true).mode(directory_mode).create(directory).map_err(named)?;
+        // Whoever made the directory: nobody else may reach the socket, not even for a moment.
+        fs::set_permissions(directory, fs::Permissions::from_mode(directory_mode)).map_err(named)?;
     }
     if connect(path).map_err(named)?.is_some() {
         return Err(named(io::Error::new(io::ErrorKind::AddrInUse, "another process is running already")));
@@ -197,6 +212,6 @@ pub fn listen(path: &Path) -> io::Result<UnixListener> {
         _ => {}
     }
     let listener = UnixListener::bind(path).map_err(named)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660)).map_err(named)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(named)?;
     Ok(listener)
 }

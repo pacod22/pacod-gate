@@ -4,9 +4,9 @@
 
 ## Decision
 
-1. `dns` and `control` each have a Unix socket in a directory of their own: `dns/socket` and `control/socket` below the state directory. So work package 3.5 can give each directory to one user. Directories have mode 0750, sockets 0660.
+1. `dns` and `control` each have a Unix socket in a directory of their own: `dns/socket` and `control/socket` below the state directory. So work package 3.5 can give each directory to one user. `control/` has mode 0700, because whoever can use the API can change the configuration, and `dns` shares a group with `control`. `dns/` has mode 0750 and its socket 0660.
 2. `dns` understands one JSON line per connection: activate a version, pause, state, explain, write the log, most frequent names. HTTP would bring more code into the process that is open to the network.
-3. A new version is first offered to `dns`. Only when `dns` has loaded and accepted it does the link `current` change. If `dns` refuses, the version is removed. If `dns` is not running, the version becomes active and `dns` reads it at its next start.
+3. A new version is first offered to `dns`. Only when `dns` has loaded and accepted it does the link `current` change. If `dns` refuses, the version is removed. Without a proper answer it stays, because `dns` may use it. If `dns` is not running, the version becomes active and `dns` reads it at its next start.
 4. `control` compares both versions at its start and every minute. This repairs a change that was interrupted between the two steps.
 5. Policy, networks, rate limit and pauses are replaced together, so no answer mixes two versions. Other upstream servers empty the cache. `server.listen`, `server.workers` and `server.cache_mb` need a restart of `dns`; `apply` and `status` say so.
 6. Commands use the API. If nobody listens on its socket, the command does the same work itself. Every other error is shown.

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use pacod_gate_control::{Error, Service, Store, fetch_list, listen, now, parse_list, serve};
+use pacod_gate_control::{Access, Error, Service, Store, fetch_list, listen, now, parse_list, serve};
 
 const STATE: &str = "/var/lib/pacod-gate";
 const USAGE: &str = "\
@@ -104,7 +104,8 @@ fn child(result: Result<String, String>) -> ExitCode {
 /// Loads lists at the planned times and answers the API.
 fn control(store: Store) -> Finished {
     // Also without a configuration: the first one can come through the API.
-    let socket = listen(&store.api_socket())?;
+    // `dns` must not reach it: whoever can use the API can change the configuration.
+    let socket = listen(&store.api_socket(), Access::Owner)?;
     let service = Arc::new(Service::new(store, std::env::current_exe()?));
     let planned = service.clone();
     std::thread::Builder::new().name("lists".into()).spawn(move || update(&planned))?;

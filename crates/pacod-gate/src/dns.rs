@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use pacod_gate_config::{Config, type_name};
 use pacod_gate_control::{
-    Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top, listen,
+    Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top, listen,
 };
 use pacod_gate_dns::{Handle, Network, Server, Settings, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
@@ -64,7 +64,7 @@ pub fn run(store: Store) -> Finished {
     let version = store.active()?.ok_or("there is no configuration yet; use: pacod-gate apply <file>")?;
     let Prepared { config, mut settings, level } = prepare(&store, version)?;
     // Before the server: a second process must not take part of the queries.
-    let socket = listen(&store.dns_socket())?;
+    let socket = listen(&store.dns_socket(), Access::Group)?;
     let directory = store.log();
     fs::create_dir_all(&directory)?;
     let limit = u64::from(config.log.max_mb) << 20;
