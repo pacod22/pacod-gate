@@ -31,6 +31,8 @@ rc-update add pacod-gate-control; rc-update add pacod-gate-dns
 rc-service pacod-gate-control start; rc-service pacod-gate-dns start
 ```
 
+On Alpine, rules for the firewall (`[bypass]`) also need `rc-update add pacod-gate-firewall`, or they are missing after a restart. On Debian and Ubuntu, the package does this.
+
 Containers: `container/compose.yaml`.
 
 Then copy the example (`/usr/share/doc/pacod-gate/examples/` or `/usr/share/pacod-gate/`), change it, and activate it with `pacod-gate apply <file>`.

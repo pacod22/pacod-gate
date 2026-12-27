@@ -88,6 +88,9 @@ pub fn change(action: Action, store: &Store) -> Finished {
                 return Err(format!("{APPROVED}: {error}; the rules were removed again").into());
             }
             println!("the rules are active; to remove them: pacod-gate firewall remove");
+            if !starts_with_the_system() {
+                println!("after a restart of the system they are missing; for that: rc-update add {SERVICE}");
+            }
             Ok(())
         }
         Action::Remove => {
@@ -110,6 +113,15 @@ pub fn change(action: Action, store: &Store) -> Finished {
         Action::Unload if program().is_none() => Ok(()),
         Action::Unload => nft(NO_RULES),
     }
+}
+
+/// The service that loads the rules when the system starts.
+const SERVICE: &str = "pacod-gate-firewall";
+
+/// Whether OpenRC starts the service. For systemd, the package has switched it on.
+fn starts_with_the_system() -> bool {
+    let Ok(levels) = fs::read_dir("/etc/runlevels") else { return true };
+    levels.flatten().any(|level| level.path().join(SERVICE).symlink_metadata().is_ok())
 }
 
 /// Reads rules from a file or another process.

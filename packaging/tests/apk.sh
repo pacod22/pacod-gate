@@ -48,6 +48,10 @@ rc-update --quiet add pacod-gate-control default; rc-update --quiet add pacod-ga
 check_installed
 firewall() { rc-service pacod-gate-firewall "$1"; }
 check_firewall firewall
+grep -q 'rc-update add pacod-gate-firewall' /tmp/last || fail "nobody says that the rules are missing after a restart"
+rc-update --quiet add pacod-gate-firewall default
+echo yes | pacod-gate firewall activate > /tmp/last
+if grep -q 'rc-update' /tmp/last; then fail "the service is enabled, but activate does not see it"; fi
 echo 'control_args=" "' >> /etc/conf.d/pacod-gate-control
 
 echo "== a changed package and a changed index are refused"

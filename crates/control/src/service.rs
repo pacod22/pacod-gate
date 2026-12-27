@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::alert::Condition;
 use crate::answers::{Failure, Line, ListStatus, Reason, ReceiverState, Status};
 use crate::call::{Call, Search};
+use crate::detect::{Detector, Finding, Kind};
 use crate::link::{LinkError, Request, State, Top, UpstreamState};
 use crate::store::{Error, Store};
 use crate::update::{Attempts, Updater};
@@ -28,6 +29,8 @@ const REMEMBERED: usize = 16;
 const RECENT: u64 = 60;
 /// The rules that the administrator has approved for the firewall. Only the administrator can write it.
 pub const APPROVED: &str = "/etc/pacod-gate/firewall.json";
+/// Most findings of one search.
+const FINDINGS: usize = 10_000;
 /// The kind of a problem with a receiver of alerts.
 pub(crate) const RECEIVER: &str = "receiver";
 
@@ -110,6 +113,7 @@ impl Service {
             Call::Explain { name, qtype, client } => json(&link.explain(name.to_string(), qtype, client)?, out),
             Call::Pause { group, minutes } => json(&link.ask::<Vec<String>>(&Request::Pause { group, minutes })?, out),
             Call::Queries(search) => self.queries(&search, out),
+            Call::Findings => json(&self.findings()?, out),
             Call::Status => json(&self.status()?, out),
             Call::TestAlert => json(&self.test_alert()?, out),
             Call::Statistics { count } => json(&link.ask::<Top>(&Request::Top { count })?, out),
@@ -275,6 +279,42 @@ impl Service {
         let lost: Vec<_> = status.receivers.iter().map(|one| (label(one), one.lost.to_string())).collect();
         metric("receiver_lost_total", "counter", "Alerts that the receiver never got.", &lost);
         Ok(text)
+    }
+
+    /// Looks through the whole query log. Each client and domain appear once for each hour.
+    fn findings(&self) -> Result<Vec<Finding>, Failure> {
+        let (config, _) = self.store.load()?;
+        if config.log.level != "full" {
+            // Otherwise "nothing found" would be a wrong promise.
+            return Err(Failure::new(422, "this needs names and clients in the query log: log.level = \"full\""));
+        }
+        let mut detector = Detector::new(&config.detection);
+        let mut found: Vec<Finding> = Vec::new();
+        // If the DNS process does not run, everything is written anyway.
+        let _ = self.store.link().ask::<()>(&Request::Flush);
+        let list = match files(&self.store.log()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            result => result.map_err(|error| Failure::new(500, error))?,
+        };
+        for (hour, path) in list {
+            // Removed because of its age in the meantime, or damaged: the others still count.
+            let Ok(mut reader) = File::open(&path).and_then(|file| Reader::new(file, hour)) else { continue };
+            let start = found.len();
+            let add = |record: Record| {
+                if let Some(finding) = detector.add(&record)
+                    && !found[start..].iter().any(|other| {
+                        other.client == finding.client
+                            && other.kind == finding.kind
+                            && (other.domain == finding.domain || finding.kind == Kind::Generated)
+                    })
+                {
+                    found.push(finding);
+                }
+                found.len() < FINDINGS
+            };
+            reader.read(add).map_err(|error| Failure::new(500, error))?;
+        }
+        Ok(found)
     }
 
     fn queries(&self, search: &Search, out: Out) -> Result<(), Failure> {

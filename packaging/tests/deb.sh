@@ -45,6 +45,7 @@ start_provider
 check_installed
 firewall() { systemctl "$1" pacod-gate-firewall; }
 check_firewall firewall
+systemctl is-enabled --quiet pacod-gate-firewall || fail "the rules are missing after a restart"
 pids() { systemctl show -P MainPID pacod-gate-control pacod-gate-dns | grep . | tr '\n' ' '; }
 
 echo "== a changed package and a changed index are refused"

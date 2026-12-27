@@ -6,8 +6,8 @@ use std::net::IpAddr;
 
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
-    Activated, Applied, Call, Checked, Explained, Failure, Line, MAX_LINES, MAX_PAUSE, Outcome, RolledBack, Search,
-    Service, Status, Store, Tested, Updated, date, is_running, printable, request,
+    Activated, Applied, Call, Checked, Explained, Failure, Finding, Line, MAX_LINES, MAX_PAUSE, Outcome, RolledBack,
+    Search, Service, Status, Store, Tested, Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -41,6 +41,7 @@ impl Command {
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
             ("status", []) => Command::Call(Call::Status),
+            ("findings", []) => Command::Call(Call::Findings),
             ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
                 let mut options = Options::parse(options, &[])?;
@@ -205,6 +206,13 @@ fn show(service: &Service, call: &Call) -> Finished {
             let back: RolledBack = ask(service, call, Vec::new())?;
             tell_restart(back.dns.as_ref());
             say(&format!("version {} is active\n", back.version))
+        }
+        Call::Findings => {
+            let found: Vec<Finding> = ask(service, call, Vec::new())?;
+            let line =
+                |finding: &Finding| format!("{} {}\n", time(finding.time.div_euclid(1000)), printable(&finding.text()));
+            let text: String = found.iter().map(line).collect();
+            say(if found.is_empty() { "nothing suspicious in the query log\n" } else { &text })
         }
         Call::TestAlert => {
             let tested: Vec<Tested> = ask(service, call, Vec::new())?;

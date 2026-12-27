@@ -156,6 +156,7 @@ fn mistakes_are_found_and_named() {
         (receiver("url = \"tls://a\"\nqueries = true\n[log]\nlevel = \"off\""), "needs the query log"),
         (receiver("url = \"tls://a\"\n[[receiver]]\nname = \"r\"\nurl = \"tls://b\""), "same name"),
         ("[bypass]\ninterfaces = [\"a b\"]".into(), "bypass: interfaces must be"),
+        ("[detection]\nignore = [\"*.a\"]".into(), "detection.ignore: the name contains"),
         ("[bypass]\nplain = \"no\"".into(), "bypass.plain: it must be"),
         ("[bypass]\nservers = [\"::/0\"]".into(), "all addresses"),
         ("[bypass]\nexcept = [\"x\"]".into(), "bypass.except: it is not a network"),

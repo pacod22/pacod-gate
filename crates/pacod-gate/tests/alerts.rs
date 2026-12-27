@@ -202,6 +202,34 @@ fn receivers_that_do_not_work_hold_up_nothing() {
     assert_eq!(hits, 1, "the same client and list are told once");
 }
 
+/// Data in names, as `iodine` and `dnscat2` send it. Both were also tested themselves; see
+/// `docs/adr/0029`.
+#[test]
+fn a_tunnel_is_an_alert_and_a_finding() {
+    let world = World::new();
+    let (port, received) = syslog(local());
+    let more = [SERVER, "rate = 0\n", &receiver("siem", &format!("tcp://127.0.0.1:{port}"), "")].concat();
+    assert!(world.apply(&[], &more).status.success());
+    let (_dns, address) = dns(&world);
+    let control = Role::start(&world, CONTROL);
+    control.wait_for("started");
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(text(&world.run(&["findings"])).contains("nothing suspicious"));
+    // Twice as many as needed: a window can end in between.
+    for number in 0..400u64 {
+        ask(&address, &format!("{:040x}.t.example.com", u128::from(number) * 0x9e37_79b9_7f4a_7c15_f39c));
+    }
+    let expected = "client 127.0.0.1 probably sends data through DNS, with names below example.com";
+    let line = wait_for(&received, expected, 20);
+    assert!(line.starts_with("<27>1 ") && line.contains(" - tunnel - "), "{line}");
+    let found = text(&world.run(&["findings"]));
+    assert!(found.contains(expected), "{found}");
+    // Without names and clients, "nothing" would be wrong.
+    assert!(world.apply(&[], &format!("{SERVER}[log]\nlevel = \"no-domains\"")).status.success());
+    let refused = world.run(&["findings"]);
+    assert!(!refused.status.success() && text(&refused).contains("log.level"), "{}", text(&refused));
+}
+
 #[test]
 fn the_query_log_goes_to_syslog_without_a_gap() {
     let world = World::new();

@@ -19,6 +19,8 @@ pub struct Config {
     pub group: Vec<Group>,
     /// Protection against harmful answers.
     pub protection: Protection,
+    /// What counts as suspicious.
+    pub detection: Detection,
     /// Rules for a firewall against other DNS servers.
     pub bypass: crate::Bypass,
     /// The query log.
@@ -137,6 +139,31 @@ impl Default for Protection {
             firefox_canary: true,
             private_relay: true,
         }
+    }
+}
+
+/// `[detection]`: suspicious queries, found in the query log.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Detection {
+    /// Clients that send data through DNS.
+    pub tunnels: bool,
+    /// Clients that look for domains which a program has invented.
+    pub generated: bool,
+    /// Names, with everything below, that are never suspicious.
+    pub ignore: Vec<String>,
+}
+
+impl Default for Detection {
+    fn default() -> Detection {
+        Detection { tunnels: true, generated: true, ignore: Vec::new() }
+    }
+}
+
+impl Detection {
+    /// The names that are never suspicious.
+    pub fn names(&self) -> Vec<pacod_gate_wire::Name> {
+        self.ignore.iter().filter_map(|text| crate::text::name(text).ok()).collect()
     }
 }
 
@@ -353,6 +380,7 @@ impl Config {
         config.protected()?;
         config.receivers()?;
         config.firewall()?;
+        config.detection()?;
         Ok(config)
     }
 }

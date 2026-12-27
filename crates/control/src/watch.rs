@@ -14,6 +14,7 @@ use pacod_gate_qlog::{Cause, Record, Status};
 
 use crate::alert::{Event, Message, Tracker};
 use crate::answers::{Failure, ReceiverState, Tested, printable};
+use crate::detect::{Detector, Kind};
 use crate::link::{Request, State};
 use crate::send::Delivery;
 use crate::service::{Names, RECEIVER, Service};
@@ -114,6 +115,7 @@ struct Wanted {
     workers: Vec<Worker>,
     /// Lists whose hits are told.
     lists: HashMap<String, Severity>,
+    detection: pacod_gate_config::Detection,
 }
 
 impl Service {
@@ -153,6 +155,8 @@ impl Service {
         wanted.version = version;
         let level =
             |list: &pacod_gate_config::List| Some((list.name.clone(), Severity::parse(list.alert.as_deref()?)?));
+        // Without queries of single clients, there is nothing to find.
+        wanted.detection = config.detection.clone();
         wanted.lists = config.list.iter().filter_map(level).collect();
         let (mut kept, ended): (Vec<_>, Vec<_>) = old.workers.into_iter().partition(|worker| {
             let same = |receiver: &pacod_gate_config::CheckedReceiver| *receiver.settings == worker.receiver;
@@ -354,17 +358,24 @@ impl Work {
     }
 }
 
-/// Clients that asked for names on lists with an alert.
+/// Clients that asked for names on lists with an alert, and suspicious ones.
 #[derive(Default)]
 struct Hits {
     tail: Option<Tail>,
     told: HashMap<(String, String), Instant>,
+    detector: Option<Detector>,
+    /// The configuration of the detector.
+    version: Option<u64>,
 }
 
 impl Hits {
     fn look(&mut self, service: &Service, wanted: &Wanted) {
         let store = service.store();
-        if wanted.lists.is_empty() {
+        if self.version != wanted.version {
+            self.version = wanted.version;
+            self.detector = Some(Detector::new(&wanted.detection)).filter(Detector::is_used);
+        }
+        if wanted.lists.is_empty() && self.detector.is_none() {
             if self.tail.take().is_some() {
                 let _ = std::fs::remove_file(Tail::note(store, LISTS));
             }
@@ -387,6 +398,21 @@ impl Hits {
         loop {
             let records = tail.take(QUERIES)?;
             for record in &records {
+                if let Some(finding) = self.detector.as_mut().and_then(|detector| detector.add(record)) {
+                    let (kind, level, about) = match finding.kind {
+                        Kind::Tunnel => ("tunnel", Severity::Error, format!("tunnel {}", finding.domain)),
+                        Kind::Generated => ("generated-domains", Severity::Warning, "generated".into()),
+                    };
+                    let subject = finding.client.to_string();
+                    let pair = (about, subject.clone());
+                    if !self.told.contains_key(&pair) {
+                        let message = Message { time: record.time, ..event(kind, level, subject, finding.text()) };
+                        service.tell(&wanted.workers, &message);
+                        if self.told.len() < HITS {
+                            self.told.insert(pair, Instant::now());
+                        }
+                    }
+                }
                 if record.status != Status::Blocked || !matches!(record.cause, Cause::List(_)) {
                     continue;
                 }

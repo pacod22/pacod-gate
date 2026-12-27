@@ -38,6 +38,7 @@ Commands:
                 show the latest queries; the status is forwarded, cached, blocked, local,
                 redirected or failed
   status        show processes, versions, lists and messages
+  findings      show what looks like a tunnel or like malware in the whole query log
   firewall show [--format nftables|iptables|addresses]
                 show the rules that keep devices from using other DNS servers; with a format,
                 for a router

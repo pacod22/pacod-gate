@@ -98,6 +98,15 @@ impl Config {
         })
     }
 
+    /// Checks the names that are never suspicious.
+    pub(crate) fn detection(&self) -> Result<(), Problem> {
+        if self.detection.ignore.len() > 256 {
+            return Err(Problem::new("detection.ignore", "at most 256 entries are possible"));
+        }
+        let wrong = |what| Problem::new("detection.ignore", what);
+        self.detection.ignore.iter().try_for_each(|text| name(text).map(drop).map_err(wrong))
+    }
+
     /// Checks the encrypted servers and returns the name to announce.
     fn encrypted(&self) -> Result<Option<Name>, Problem> {
         let encrypted = &self.encrypted;

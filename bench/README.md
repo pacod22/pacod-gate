@@ -51,3 +51,24 @@ Measured in a container on aarch64, idle after 40 seconds. Not the target device
 | With a receiver that gets the query log | 2,768 kB | 116 kB | 4 |
 
 The program has 5,313,728 bytes (before: 5,182,656). `dns` has not changed.
+
+## Gate of phase 5: all functions together cost at most 10 % throughput
+
+27 December 2026, arm64 container on a Mac with 3 processors, one DNS thread, `dnsperf` in the same container. **Borderline, so still open.** It needs the target device.
+
+The new program has encrypted servers, protection, alerts for a list, a receiver and the detection switched on; the old one is the program before phase 5. Second run, medians of 6 rounds of 3 seconds:
+
+| Answers | Program | Queries per second | Change | CPU of `dns` per query |
+| --- | --- | --- | --- | --- |
+| stored | old | 406,592 | | 2,711 ns |
+| stored | new | 370,529 | −8.9 % | 2,996 ns |
+| stored | new, query log to syslog | 372,591 | −8.4 % | 3,041 ns |
+| stored | new, `control` stopped | 368,699 | −9.3 % | 2,952 ns |
+| blocked | old | 422,008 | | 3,081 ns |
+| blocked | new | 436,445 | +3.4 % | 3,011 ns |
+| blocked | new, query log to syslog | 383,609 | −9.1 % | 3,282 ns |
+| blocked | new, `control` stopped | 413,366 | −2.0 % | 3,143 ns |
+
+The first run (5 rounds of 5 seconds) was above the limit: for stored answers a mean of −17.1 %, and −5.7 % with the query log to syslog; medians −26 % and −16 %. The old program alone was between 175,899 and 371,117 there, so other load on the machine had a large part in it. Forwarded queries: +4.3 % and −5.1 % (means).
+
+Cause: the cost is in `dns` itself, 9 to 12 % more CPU for each stored answer. `control` is not the cause: without it, the result is the same.

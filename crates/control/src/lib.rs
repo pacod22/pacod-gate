@@ -5,6 +5,7 @@ mod alert;
 mod answers;
 mod api;
 mod call;
+mod detect;
 mod fetch;
 mod io;
 mod link;
@@ -23,6 +24,7 @@ pub use answers::{
 };
 pub use api::{request, serve};
 pub use call::{Call, MAX_LINES, Search};
+pub use detect::{Finding, Kind};
 pub use fetch::Marks;
 pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,

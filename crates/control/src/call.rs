@@ -51,6 +51,8 @@ pub enum Call {
     },
     /// `GET /v1/queries`
     Queries(Search),
+    /// `GET /v1/findings`: what looks suspicious in the whole query log.
+    Findings,
     /// `GET /v1/status`
     Status,
     /// `POST /v1/alerts/test`: sends a message to every receiver.
@@ -118,6 +120,7 @@ impl Call {
                     .unwrap_or(100),
                 follow: parameters.flag("follow")?,
             }),
+            ("GET", "/v1/findings") => Call::Findings,
             ("GET", "/v1/status") => Call::Status,
             ("POST", "/v1/alerts/test") => Call::TestAlert,
             ("GET", "/v1/statistics") => {
@@ -126,7 +129,7 @@ impl Call {
             }
             ("GET", "/metrics") => Call::Metrics,
             (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
-            | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test")
+            | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/metrics") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
@@ -173,6 +176,7 @@ impl Call {
                 out.flag("follow", search.follow);
                 method
             }
+            Call::Findings => out.path("GET", "/v1/findings"),
             Call::Status => out.path("GET", "/v1/status"),
             Call::TestAlert => out.path("POST", "/v1/alerts/test"),
             Call::Statistics { count } => {
