@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -82,10 +82,12 @@ impl Gate {
         stream.write_all(request.as_bytes()).expect("sent");
         let mut reply = Vec::new();
         // The server may close without saying so in TLS.
-        let _ = stream.read_to_end(&mut reply);
+        let begun = Instant::now();
+        let ended = stream.read_to_end(&mut reply);
         let reply = String::from_utf8(reply).expect("text");
-        let (head, body) =
-            reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no answer to {request:?}: {reply:?}"));
+        let (head, body) = reply
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("no answer to {request:?}: {reply:?}, {ended:?} after {:?}", begun.elapsed()));
         let status = head.split(' ').nth(1).and_then(|status| status.parse().ok()).expect("a status");
         Reply { status, head: head.into(), body: body.into() }
     }

@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pacod_gate_config::{Config, List, MAX_CONFIG};
@@ -239,9 +240,9 @@ pub(crate) fn run<T: DeserializeOwned>(
     let mut child = Command::new(program);
     child.arg(command).env_clear().stdout(output).stderr(Stdio::piped());
     let mut child = match input {
-        Input::File(file) => child.stdin(file).spawn().map_err(failed)?,
+        Input::File(file) => spawn(child.stdin(file)).map_err(failed)?,
         Input::Text(text) => {
-            let mut child = child.stdin(Stdio::piped()).spawn().map_err(failed)?;
+            let mut child = spawn(child.stdin(Stdio::piped())).map_err(failed)?;
             if let Some(mut stdin) = child.stdin.take() {
                 // An error shows in the answer.
                 let _ = stdin.write_all(&text);
@@ -258,6 +259,14 @@ pub(crate) fn run<T: DeserializeOwned>(
         return Err(printable(line));
     }
     serde_json::from_str(answer.trim()).map_err(|_| format!("{command}: the answer of the process is wrong"))
+}
+
+/// One start at a time. On macOS, a process that starts at the same moment can inherit the pipe of
+/// another one, which then waits for the end of its input until the first one has ended.
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
 }
 
 pub(crate) enum Input {

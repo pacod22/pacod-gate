@@ -104,6 +104,7 @@ fn package(target: &str, machine: Machine) -> Result<(), String> {
     let program = build.join(target).join("release/pacod-gate");
     let bytes = fs::read(&program).map_err(|error| format!("{}: {error}", program.display()))?;
     elf::check_static(&bytes, machine).map_err(|error| format!("{}: {error}", program.display()))?;
+    check_size(bytes.len())?;
 
     let dist = root.join("dist");
     let name = format!("pacod-gate-{target}");
@@ -114,6 +115,17 @@ fn package(target: &str, machine: Machine) -> Result<(), String> {
     fs::write(dist.join(format!("{name}.sha256")), &line).map_err(|error| format!("dist/{name}.sha256: {error}"))?;
     println!("dist/{name}: static, {} bytes\n{}", bytes.len(), line.trim_end());
     Ok(())
+}
+
+/// Most bytes of the program with all roles, on each architecture; see docs/adr/0032.
+const MAX_SIZE: usize = 10_000_000;
+
+fn check_size(bytes: usize) -> Result<(), String> {
+    if bytes <= MAX_SIZE {
+        Ok(())
+    } else {
+        Err(format!("the program has {bytes} bytes, and at most {MAX_SIZE} are allowed"))
+    }
 }
 
 /// A line in the format of `sha256sum`, from the system's own tool: Linux has the first, macOS the second.
@@ -142,4 +154,15 @@ fn run(command: &mut Command) -> Result<(), String> {
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is in the repository").to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SIZE, check_size};
+
+    #[test]
+    fn the_program_has_a_limit() {
+        assert!(check_size(MAX_SIZE).is_ok());
+        assert!(check_size(MAX_SIZE + 1).is_err());
+    }
 }

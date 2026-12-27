@@ -56,9 +56,35 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
-# The size settings of the test build in PLAN.md. The benchmarks of phase 1 may change opt-level.
+# Small where speed does not matter. What answers DNS queries is built for speed below.
 [profile.release]
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Speed before size: everything on the way of a DNS query; see docs/adr/0032.
+[profile.release.package.pacod-gate]
+opt-level = 3
+[profile.release.package.pacod-gate-dns]
+opt-level = 3
+[profile.release.package.pacod-gate-policy]
+opt-level = 3
+[profile.release.package.pacod-gate-qlog]
+opt-level = 3
+[profile.release.package.pacod-gate-resolver]
+opt-level = 3
+[profile.release.package.pacod-gate-sys]
+opt-level = 3
+[profile.release.package.pacod-gate-wire]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.memmap2]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.siphasher]
+opt-level = 3
+[profile.release.package.tokio]
+opt-level = 3

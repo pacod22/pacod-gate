@@ -88,22 +88,17 @@ The limit is 8 MB when idle. While a password is checked, the peak is 23,184 kB:
 
 The program has 5,641,408 bytes (before: 5,379,264).
 
-### Budget for the program size
-
-The limit is 6 MB for all roles, read strictly as 6,000,000 bytes. 358,592 bytes are left. These are targets and no measurements; each work package reports what it really used.
-
-| Part | Bytes |
-| --- | --- |
-| Single sign-on (6.2) | 40,000 |
-| Audit log (6.3) | 15,000 |
-| Web UI, compressed (6.4; PLAN.md allows 150 KB) | 80,000 |
-| Import (6.5) | 25,000 |
-| App passwords, network overview, backup, messages (6.6 to 6.9) | 50,000 |
-| DHCP (7) | 50,000 |
-| URL gateway (8) and signed bundles (9) | 90,000 |
+The budget for the program size that stood here is replaced by [0032](../docs/adr/0032-program-size.md): 10,000,000 bytes.
 
 ## Single sign-on (6.2)
 
 27 December 2026, arm64 container on a Mac, not the target device. `control` with `server.api`, idle: 3,728 kB RSS, 184 kB private; after two logins 4,308 kB.
 
-The program has 5,772,480 bytes (before: 5,641,408); the sum of all sections grew by 127,428 bytes, three times the target. The limit is no longer 6 MB, see [0032](../docs/adr/0032-program-size.md).
+The program has 5,772,480 bytes (before: 5,641,408); the sum of all sections grew by 127,428 bytes, three times the target. The limit is no longer 6 MB, see below.
+
+## Speed before size
+
+27 December 2026. The settings and their effect are in [0032](../docs/adr/0032-program-size.md): about 11 % more stored and new names per second, 7 % more blocked ones.
+
+- **The gate of phase 5 stays open.** It compares the program with and without the functions of phase 5. The new settings make both faster, so they do not count for it. The comparison has to be repeated with both programs built the same way, on the target device.
+- **Idle memory of `dns` with the largest list is above the target of 12 MB:** 12,436 kB for 818,309 names, 13,320 kB with encrypted listeners. After 5.1 it was 12,100 and 12,796 kB. The new settings are not the cause.
