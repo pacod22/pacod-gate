@@ -4,4 +4,5 @@
 
 #[cfg(feature = "counting-allocator")]
 pub mod counting;
+pub mod map;
 pub mod socket;
