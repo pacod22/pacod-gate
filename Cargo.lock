@@ -491,6 +491,7 @@ dependencies = [
  "pacod-gate-control",
  "pacod-gate-dns",
  "pacod-gate-policy",
+ "pacod-gate-qlog",
  "pacod-gate-wire",
  "rcgen",
  "rustls",
@@ -501,6 +502,7 @@ name = "pacod-gate-config"
 version = "0.1.0"
 dependencies = [
  "pacod-gate-policy",
+ "pacod-gate-qlog",
  "pacod-gate-wire",
  "serde",
  "toml",
@@ -533,6 +535,7 @@ name = "pacod-gate-dns"
 version = "0.1.0"
 dependencies = [
  "pacod-gate-policy",
+ "pacod-gate-qlog",
  "pacod-gate-resolver",
  "pacod-gate-sys",
  "pacod-gate-wire",
@@ -566,6 +569,11 @@ dependencies = [
 [[package]]
 name = "pacod-gate-qlog"
 version = "0.1.0"
+dependencies = [
+ "pacod-gate-sys",
+ "pacod-gate-wire",
+ "siphasher",
+]
 
 [[package]]
 name = "pacod-gate-resolver"

@@ -120,6 +120,7 @@ name = "pacod-gate-config"
 version = "0.1.0"
 dependencies = [
  "pacod-gate-policy",
+ "pacod-gate-qlog",
  "pacod-gate-wire",
  "serde",
  "toml",
@@ -133,6 +134,7 @@ dependencies = [
  "pacod-gate-config",
  "pacod-gate-lists",
  "pacod-gate-policy",
+ "pacod-gate-qlog",
  "pacod-gate-wire",
 ]
 
@@ -150,6 +152,14 @@ dependencies = [
  "pacod-gate-sys",
  "pacod-gate-wire",
  "regex-automata",
+ "siphasher",
+]
+
+[[package]]
+name = "pacod-gate-qlog"
+version = "0.1.0"
+dependencies = [
+ "pacod-gate-wire",
  "siphasher",
 ]
 

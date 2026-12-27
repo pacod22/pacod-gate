@@ -14,7 +14,7 @@ pub(crate) enum Finding {
     /// Nothing to object to.
     Fine,
     /// It leads to a blocked name.
-    Blocked(BlockAnswer),
+    Blocked(Decision),
     /// It leads to a name that does not exist for this client.
     Missing(Name),
     /// It leads to a name that this program answers itself, or asks another server for.
@@ -54,7 +54,7 @@ impl Judge {
                 (Route::Decided(asked), Route::Decided(decision)) => {
                     let blocks = decision.action == Action::Block && decision.cause != Cause::Default;
                     if asked.cause == Cause::Default && blocks {
-                        return Finding::Blocked(decision.answer);
+                        return Finding::Blocked(decision);
                     }
                 }
                 // The server of a zone is trusted, but it does not know who may see what.

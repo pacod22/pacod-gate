@@ -10,6 +10,7 @@ use pacod_gate_config::{MAX_CONFIG, Problem};
 use pacod_gate_control::{Checked, Outcome, Store, Updated, Updater, fetch_list, now, parse_list};
 use pacod_gate_dns::{Network, Server, Settings};
 use pacod_gate_policy::Policy;
+use pacod_gate_qlog::Log;
 
 const STATE: &str = "/var/lib/pacod-gate";
 const USAGE: &str = "\
@@ -186,12 +187,17 @@ fn dns(store: &Store) -> Finished {
     let (config, policy) = store.load()?;
     let found = config.settings()?;
     let policy = Policy::open(&policy)?;
+    let directory = store.log();
+    fs::create_dir_all(&directory)?;
+    let (level, days, limit) = (found.log, config.log.days, u64::from(config.log.max_mb) << 20);
+    let log = Log::start(pacod_gate_qlog::Settings { directory, level, days, limit })?;
     let mut settings = Settings {
         listen: config.server.listen.clone(),
         upstream: found.upstream,
         cache: config.server.cache_mb as usize * (1 << 20),
         rate: config.server.rate,
         policy: Some(Arc::new(policy)),
+        log: Some(Arc::new(log)),
         ..Settings::default()
     };
     if config.server.workers > 0 {

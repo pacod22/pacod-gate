@@ -17,6 +17,7 @@ pub(crate) const MAX_LIST: u64 = 200 << 20;
 /// lists/<name>, <name>.json             last good copy of each list, and where it is from
 /// versions/<number>/config.toml, policy one directory for each version
 /// current                               link to the active version
+/// log/                                  the query log, written by the DNS process
 /// lock                                  held while something changes
 /// ```
 ///
@@ -80,6 +81,11 @@ impl Store {
     /// Uses this directory. It is created with the first change.
     pub fn new(root: impl Into<PathBuf>) -> Store {
         Store { root: root.into() }
+    }
+
+    /// The directory of the query log.
+    pub fn log(&self) -> PathBuf {
+        self.root.join("log")
     }
 
     pub(crate) fn lists(&self) -> PathBuf {

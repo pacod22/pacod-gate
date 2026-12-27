@@ -16,6 +16,7 @@ pacod-gate-config.workspace = true
 pacod-gate-control.workspace = true
 pacod-gate-dns.workspace = true
 pacod-gate-policy.workspace = true
+pacod-gate-qlog.workspace = true
 
 [dev-dependencies]
 pacod-gate-wire.workspace = true

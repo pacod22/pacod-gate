@@ -12,7 +12,7 @@ pub use check::contains_secret;
 pub use compile::Settings;
 pub use protect::Protected;
 pub use schedule::Schedule;
-pub use schema::{Config, Group, List, Record, Redirect, Rule, Server, Updates, Upstream, Zone};
+pub use schema::{Config, Group, List, Log, Record, Redirect, Rule, Server, Updates, Upstream, Zone};
 pub use text::Network;
 
 use std::fmt;

@@ -371,3 +371,75 @@ fn the_order_of_decisions() {
     assert_eq!(get("a.hidden.example"), (3, vec![]));
     assert_eq!(get("b.example"), (0, vec![(1, "192.0.2.2".into())]));
 }
+
+/// Work package 3.3: the log says what happened and why.
+#[test]
+fn the_log_names_status_and_cause() {
+    use pacod_gate_qlog::{Cause, Level, Log, Status, files, read_file};
+    let fake = addresses(1);
+    let directory = std::env::temp_dir().join(format!("pacod-gate-dns-log-{}", std::process::id()));
+    std::fs::create_dir(&directory).expect("a new directory");
+    let settings =
+        pacod_gate_qlog::Settings { directory: directory.clone(), level: Level::Full, days: 1, limit: 1 << 20 };
+    let log = Arc::new(Log::start(settings).expect("started"));
+    let filled = policy(OPEN, |compiler| {
+        compiler.add_zone(zone("corp.example", 1));
+        record(compiler, "a.corp.example", "A", "192.0.2.1");
+        compiler.add_redirect(&name("old.example"), true, ALL, Target::Name(name("new.example")));
+        let rule = Rule { groups: ALL, action: Action::Block, answer: Some(BlockAnswer::Drop) };
+        compiler.add_rule(&name("silent.example"), false, rule);
+        compiler.add(0, &name("listed.example"), true);
+    });
+    let server = Server::start(&Settings {
+        listen: vec!["127.0.0.1:0".parse().expect("an address")],
+        upstream: vec![fake.address],
+        policy: Some(filled),
+        log: Some(log.clone()),
+        // One query gets no answer. With two threads, the next one could overtake it in the log.
+        workers: 1,
+        ..Settings::default()
+    })
+    .expect("the server starts");
+    for text in [
+        "www.example",
+        "www.example",
+        "a.corp.example",
+        "x.corp.example",
+        "old.example",
+        "listed.example",
+        "to-listed--example.example",
+        "nas.home.arpa",
+    ] {
+        ask(&server, text, 1);
+    }
+    let socket = common::client(&server);
+    socket.send(&request("silent.example", 1, None)).expect("sent");
+    ask(&server, "a.corp.example", 1);
+    fake.silent.store(true, Ordering::SeqCst);
+    ask(&server, "failing.example", 1);
+    drop(server);
+    drop(log);
+    let mut found = Vec::new();
+    for (hour, path) in files(&directory).expect("readable") {
+        read_file(std::fs::File::open(path).expect("there"), hour, |record| {
+            found.push((record.name.expect("a name").to_string(), record.status, record.rcode, record.cause));
+            true
+        })
+        .expect("sound");
+    }
+    std::fs::remove_dir_all(&directory).expect("removed");
+    let expected = [
+        ("www.example", Status::Forwarded, 0, Cause::Default),
+        ("www.example", Status::Cached, 0, Cause::Default),
+        ("a.corp.example", Status::Local, 0, Cause::Zone(0)),
+        ("x.corp.example", Status::Local, 3, Cause::Zone(0)),
+        ("old.example", Status::Redirected, 0, Cause::Redirect(0)),
+        ("listed.example", Status::Blocked, 0, Cause::List(0)),
+        ("to-listed--example.example", Status::Blocked, 0, Cause::List(0)),
+        ("nas.home.arpa", Status::Local, 3, Cause::None),
+        ("silent.example", Status::Blocked, 0, Cause::Rule(0)),
+        ("a.corp.example", Status::Local, 0, Cause::Zone(0)),
+        ("failing.example", Status::Failed, 2, Cause::Default),
+    ];
+    assert_eq!(found, expected.map(|(name, status, rcode, cause)| (name.to_string(), status, rcode, cause)));
+}

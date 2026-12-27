@@ -4,6 +4,8 @@ use pacod_gate_policy::{
     Action, BlockAnswer, CompileError, Compiler, Group, MAX_LISTS, RecordData, Rule, SafeSearch, Target, Types, Zone,
 };
 
+use pacod_gate_qlog::Level;
+
 use crate::text::{addresses, block_answer, mac, name, pattern, query_type, server};
 use crate::{Config, Network, Problem};
 
@@ -14,6 +16,8 @@ pub struct Settings {
     pub upstream: Vec<SocketAddr>,
     /// Who may ask; empty for all private networks.
     pub clients: Vec<Network>,
+    /// How much of each query is noted.
+    pub log: Level,
 }
 
 type Mask = [u64; 4];
@@ -48,7 +52,16 @@ impl Config {
         }
         let clients =
             self.server.clients.iter().map(|text| text.parse().map_err(|what| Problem::new("server.clients", what)));
-        Ok(Settings { upstream, clients: clients.collect::<Result<_, _>>()? })
+        let log = Level::parse(&self.log.level).ok_or_else(|| {
+            Problem::new("log.level", "it must be full, no-domains, no-clients, anonymous, counters or off")
+        })?;
+        if !(1..=3650).contains(&self.log.days) {
+            return Err(Problem::new("log.days", "it must be between 1 and 3650"));
+        }
+        if !(16..=1 << 20).contains(&self.log.max_mb) {
+            return Err(Problem::new("log.max_mb", "it must be between 16 and 1048576"));
+        }
+        Ok(Settings { upstream, clients: clients.collect::<Result<_, _>>()?, log })
     }
 
     /// Everything of the policy except the names on the lists. List number `n` is `self.list[n]`.

@@ -13,6 +13,7 @@ libfuzzer-sys = "0.4.13"
 pacod-gate-config = { path = "../crates/config" }
 pacod-gate-lists = { path = "../crates/lists" }
 pacod-gate-policy = { path = "../crates/policy" }
+pacod-gate-qlog = { path = "../crates/qlog" }
 pacod-gate-wire = { path = "../crates/wire" }
 
 [[bin]]
@@ -46,6 +47,13 @@ bench = false
 [[bin]]
 name = "config"
 path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log"
+path = "fuzz_targets/log.rs"
 test = false
 doc = false
 bench = false

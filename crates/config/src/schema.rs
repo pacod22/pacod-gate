@@ -14,6 +14,8 @@ pub struct Config {
     pub upstream: Vec<Upstream>,
     /// Client groups. The group `default` always exists.
     pub group: Vec<Group>,
+    /// The query log.
+    pub log: Log,
     /// When lists are loaded.
     pub updates: Updates,
     /// Subscribed lists.
@@ -59,6 +61,24 @@ impl Default for Server {
             rate: 1000,
             workers: 0,
         }
+    }
+}
+
+/// `[log]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Log {
+    /// `full`, `no-domains`, `no-clients`, `anonymous`, `counters` or `off`.
+    pub level: String,
+    /// How long files are kept.
+    pub days: u32,
+    /// Most space for all files, in megabytes.
+    pub max_mb: u32,
+}
+
+impl Default for Log {
+    fn default() -> Log {
+        Log { level: "full".into(), days: 7, max_mb: 500 }
     }
 }
 

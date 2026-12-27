@@ -1,4 +1,14 @@
 //! Query log and statistics.
-//!
-//! Empty until work package 3.3 of PLAN.md.
 #![forbid(unsafe_code)]
+
+mod format;
+mod log;
+mod top;
+
+pub use format::{Cause, Record, Status, read_file};
+pub use log::{Counters, Entry, Level, Log, Settings, files};
+pub use top::Top;
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: pacod_gate_sys::counting::Counting = pacod_gate_sys::counting::Counting;

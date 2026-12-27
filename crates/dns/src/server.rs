@@ -7,9 +7,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pacod_gate_policy::{Action, Cause, Policy, Route, Target};
+use pacod_gate_qlog::{self as qlog, Log, Status};
 use pacod_gate_resolver::forward::Forwarder;
 use pacod_gate_resolver::upstream::{Ask, Reply, Upstream};
 use pacod_gate_sys::neighbour::Neighbours;
@@ -46,7 +47,7 @@ const CONNECTIONS_PER_CLIENT: usize = 16;
 const TCP_IDLE: Duration = Duration::from_secs(10);
 
 /// What the DNS process needs to know.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Settings {
     /// Addresses to listen on, UDP and TCP.
     pub listen: Vec<SocketAddr>,
@@ -62,6 +63,8 @@ pub struct Settings {
     pub workers: usize,
     /// What is blocked. Without a policy, nothing is.
     pub policy: Option<Arc<Policy>>,
+    /// Where queries are noted.
+    pub log: Option<Arc<Log>>,
 }
 
 impl Default for Settings {
@@ -75,6 +78,7 @@ impl Default for Settings {
             rate: 1000,
             workers: cores.min(2),
             policy: None,
+            log: None,
         }
     }
 }
@@ -105,8 +109,8 @@ impl Server {
             let sockets = sockets.collect::<io::Result<Vec<_>>>()?;
             let (forwarder, clients, stopped) = (forwarder.clone(), clients.clone(), stopped.clone());
             let (rate, policy) = (settings.rate, server.policy.subscribe());
-            let neighbours = Neighbours::open()?;
-            let run = move || work(sockets, Worker::new(forwarder, clients, rate, policy, neighbours), stopped);
+            let (neighbours, log) = (Neighbours::open()?, settings.log.clone());
+            let run = move || work(sockets, Worker::new(forwarder, clients, rate, policy, neighbours, log), stopped);
             server.threads.push(thread::Builder::new().name(format!("dns-{number}")).spawn(run)?);
         }
         Ok(server)
@@ -178,7 +182,41 @@ struct Worker {
     late: RefCell<Batch<SEND>>,
     waiting: Counter,
     connections: Counter,
+    log: Option<Arc<Log>>,
     start: Instant,
+}
+
+/// What the log says about a query.
+#[derive(Clone, Copy)]
+struct Note {
+    status: Status,
+    cause: qlog::Cause,
+}
+
+impl Note {
+    const FAILED: Note = Note { status: Status::Failed, cause: qlog::Cause::None };
+
+    fn new(route: &Route) -> Note {
+        let zone = |zone: Option<u32>| zone.map_or(qlog::Cause::None, qlog::Cause::Zone);
+        let (status, cause) = match route {
+            Route::Missing(number) | Route::Local { zone: number, .. } => (Status::Local, zone(*number)),
+            Route::Forward { zone, .. } => (Status::Forwarded, qlog::Cause::Zone(*zone)),
+            Route::Redirect { number, .. } => (Status::Redirected, qlog::Cause::Redirect(*number)),
+            Route::Decided(decision) => {
+                let status = if decision.action == Action::Block { Status::Blocked } else { Status::Forwarded };
+                (status, Note::cause(decision.cause))
+            }
+        };
+        Note { status, cause }
+    }
+
+    fn cause(cause: Cause) -> qlog::Cause {
+        match cause {
+            Cause::Rule(number) => qlog::Cause::Rule(number),
+            Cause::List(number) => qlog::Cause::List(number),
+            Cause::Default => qlog::Cause::Default,
+        }
+    }
 }
 
 /// What to do with a message from a client.
@@ -195,6 +233,7 @@ impl Worker {
         rate: u32,
         policy: watch::Receiver<Option<Arc<Policy>>>,
         neighbours: Neighbours,
+        log: Option<Arc<Log>>,
     ) -> Worker {
         Worker {
             forwarder,
@@ -207,6 +246,7 @@ impl Worker {
             late: RefCell::default(),
             waiting: Counter::new(WAITING, WAITING_PER_CLIENT),
             connections: Counter::new(CONNECTIONS, CONNECTIONS_PER_CLIENT),
+            log,
             start: Instant::now(),
         }
     }
@@ -340,12 +380,34 @@ impl Worker {
             (1, _) => {}
             _ => return reply(answer::empty(request, &query, rcode::REFUSED, out)),
         }
-        self.resolve(request, &query, from, transport, &[], out)
+        let mut note = Note::FAILED;
+        let next = self.resolve(request, &query, from, transport, &[], &mut note, out);
+        if !matches!(next, Next::Ask(_)) {
+            self.log(&query, from, &note, &next, None, out);
+        }
+        next
+    }
+
+    /// Notes an answered query. Queries that are no proper questions, or too many, are not noted.
+    fn log(&self, query: &Query, from: &Identity, note: &Note, next: &Next, start: Option<Instant>, out: &[u8]) {
+        let Some(log) = &self.log else { return };
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64);
+        log.add(&qlog::Entry {
+            time,
+            client: from.address,
+            name: &query.question.name,
+            qtype: query.question.qtype,
+            status: note.status,
+            rcode: if matches!(next, Next::Reply(_)) { out[3] & 15 } else { rcode::NOERROR },
+            cause: note.cause,
+            micros: start.map_or(0, |start| start.elapsed().as_micros() as u32),
+        });
     }
 
     /// Goes from the name in the question to the answer, over own records, redirections and stored
     /// answers. Starts again from the beginning when `given` has another answer from outside, so that
     /// everything in the final answer follows from one policy. Must not allocate if nothing is asked.
+    #[expect(clippy::too_many_arguments, reason = "one call for each of the two ways to an answer")]
     fn resolve(
         &self,
         request: &[u8],
@@ -353,6 +415,7 @@ impl Worker {
         from: &Identity,
         transport: Transport,
         given: &[(Ask, Option<Arc<Reply>>)],
+        note: &mut Note,
         out: &mut [u8],
     ) -> Next {
         let reply = |length: Option<usize>| length.map_or(Next::Ignore, Next::Reply);
@@ -365,14 +428,20 @@ impl Worker {
         let Ok(mut builder) = Builder::new(&mut joined[..], query.header.id, 0x8000, question) else {
             return failed(out);
         };
+        *note = Note::FAILED;
         let mut code = rcode::NOERROR;
         let mut redirected = false;
         for step in 0.. {
             // A circle, or a chain that no client would follow.
             if step == MAX_CHAIN {
+                *note = Note::FAILED;
                 return failed(out);
             }
             let route = judge.route(&name, qtype, !redirected);
+            // The first step says why; a later one only if it blocks.
+            if step == 0 {
+                *note = Note::new(&route);
+            }
             let source = match &route {
                 Route::Missing(_) => {
                     code = rcode::NXDOMAIN;
@@ -381,6 +450,7 @@ impl Worker {
                 Route::Decided(decision) if decision.action == Action::Block => {
                     // A strict group allows a name, not the one it leads to.
                     if step == 0 || decision.cause != Cause::Default {
+                        *note = Note::new(&route);
                         return reply(answer::blocked(request, query, decision.answer, out));
                     }
                     Some(0)
@@ -432,12 +502,16 @@ impl Worker {
                 // Without an answer from there, an ended one is better than none.
                 (Some(_), Some(hit)) => (&mut stored[..hit.length], 0, STALE),
                 (Some(failure), None) => {
+                    note.status = Status::Failed;
                     let code = failure.map_or(rcode::SERVFAIL, |reply| reply.info.rcode);
                     return reply(answer::empty(request, query, code, out));
                 }
                 (None, Some(hit)) if !hit.stale => (&mut stored[..hit.length], hit.age, u32::MAX),
                 (None, _) => return Next::Ask(Box::new(ask)),
             };
+            if given.is_empty() && note.status == Status::Forwarded {
+                note.status = Status::Cached;
+            }
             match judge.examine(&route, qtype, message) {
                 Finding::Fine if step == 0 => {
                     return reply(answer::finish(request, query, transport, message, age, longest, out));
@@ -449,7 +523,10 @@ impl Worker {
                     code = Header::parse(message).map_or(rcode::SERVFAIL, |header| header.rcode());
                     break;
                 }
-                Finding::Blocked(blocked) => return reply(answer::blocked(request, query, blocked, out)),
+                Finding::Blocked(blocked) => {
+                    *note = Note { status: Status::Blocked, cause: Note::cause(blocked.cause) };
+                    return reply(answer::blocked(request, query, blocked.answer, out));
+                }
                 Finding::Missing(target) => {
                     if builder.join(message, age, longest, Some(&target)).is_err() {
                         return failed(out);
@@ -501,19 +578,25 @@ impl Worker {
         transport: Transport,
         out: &mut [u8],
     ) -> Option<usize> {
+        let start = Instant::now();
         let query = Query::parse(request).ok()?;
+        let mut note = Note::FAILED;
         let mut given = Vec::new();
         let mut ask = first;
         while given.len() < ASKED {
             let reply = self.forwarder.ask(ask).await;
             given.push((ask, reply));
-            match self.resolve(request, &query, from, transport, &given, out) {
-                Next::Reply(length) => return Some(length),
-                Next::Ignore => return None,
-                Next::Ask(next) => ask = *next,
+            let next = self.resolve(request, &query, from, transport, &given, &mut note, out);
+            if let Next::Ask(next) = next {
+                ask = *next;
+                continue;
             }
+            self.log(&query, from, &note, &next, Some(start), out);
+            return if let Next::Reply(length) = next { Some(length) } else { None };
         }
-        answer::empty(request, &query, rcode::SERVFAIL, out)
+        let length = answer::empty(request, &query, rcode::SERVFAIL, out)?;
+        self.log(&query, from, &Note::FAILED, &Next::Reply(length), Some(start), out);
+        Some(length)
     }
 
     /// Milliseconds since the start, never 0.
@@ -655,12 +738,16 @@ mod tests {
             upstream.send_to(&answer[..length], client).expect("sent");
         });
         let forwarder = Arc::new(Forwarder::new(1 << 20, Upstream::new([address])));
+        let directory = std::env::temp_dir().join("pacod-gate-log-that-does-not-exist");
+        let log = Log::start(qlog::Settings { directory, level: qlog::Level::Full, days: 1, limit: 1 << 20 });
+        let log = log.expect("started");
         let worker = Worker::new(
             forwarder,
             Network::private().into(),
             0,
             watch::channel(Some(policy())).1,
             Neighbours::open().expect("a connection"),
+            Some(Arc::new(log)),
         );
         let request = query("www.example.com");
         let blocked = ["www.bad.example", "ad7.example", "a.old.example", "alias.example", "x.home.arpa"].map(query);
