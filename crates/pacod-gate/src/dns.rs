@@ -13,7 +13,7 @@ use pacod_gate_control::{
     Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top,
     UpstreamState, listen,
 };
-use pacod_gate_dns::{Guard, Handle, Network, Server, Settings, Specials, Step};
+use pacod_gate_dns::{Certificate, Encrypted, Guard, Handle, Network, Server, Settings, Specials, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
 use pacod_gate_resolver::tls::{self, Roots};
@@ -68,6 +68,13 @@ fn prepare(store: &Store, version: u64, roots: Option<Roots>) -> Result<Prepared
     if !found.clients.is_empty() {
         settings.clients = networks(&found.clients)?;
     }
+    settings.encrypted = Encrypted {
+        tls: config.encrypted.tls.clone(),
+        https: config.encrypted.https.clone(),
+        quic: config.encrypted.quic.clone(),
+        certificate: None,
+        announce: found.announce,
+    };
     settings.guard = Guard {
         rebinding: config.protection.rebinding,
         private_names: found.private_names,
@@ -94,7 +101,7 @@ pub fn run(store: Store) -> Finished {
     // Before the first thread, because threads take the protection over from the one that starts
     // them. DNS without protection is better than no DNS, so what is missing only shows in `status`.
     let unprotected = sandbox::enter(&Rights {
-        read: &[&store.versions_directory()],
+        read: &[&store.versions_directory(), &store.tls()],
         write: &[&directory, store.dns_socket().parent().ok_or("the socket has no directory")?],
         execute: &[],
         calls: Calls::Dns,
@@ -105,9 +112,21 @@ pub fn run(store: Store) -> Finished {
     let limit = u64::from(config.log.max_mb) << 20;
     let log = Arc::new(Log::start(qlog::Settings { directory, level, days: config.log.days, limit })?);
     settings.log = Some(log.clone());
+    // Without a usable certificate, DNS works all the same, and encrypted DNS as soon as there is one.
+    let certificate = config.encrypted.is_used().then(|| Certificate::open(&store.tls()));
+    if let Some(problem) = certificate.as_ref().and_then(|certificate| certificate.problem()) {
+        eprintln!("pacod-gate dns: attention: encrypted DNS: {problem}");
+    }
+    settings.encrypted.certificate = certificate.clone();
     let server = Server::start(&settings)?;
     for address in server.addresses() {
         eprintln!("pacod-gate dns: listening on {address}");
+    }
+    let encrypted = server.encrypted();
+    for (kind, addresses) in [("TLS", &encrypted.tls), ("HTTPS", &encrypted.https), ("QUIC", &encrypted.quic)] {
+        for address in addresses {
+            eprintln!("pacod-gate dns: DNS over {kind} on {address}");
+        }
     }
     let role = Role {
         store,
@@ -120,6 +139,7 @@ pub fn run(store: Store) -> Finished {
         start: Instant::now(),
         unprotected,
         roots,
+        certificate: certificate.clone(),
     };
     let log = role.log.clone();
     let (sender, failed) = oneshot::channel();
@@ -134,7 +154,7 @@ pub fn run(store: Store) -> Finished {
         tokio::select! {
             _ = stop => Ok(()),
             result = failed => Ok(result.map_err(|_| "a thread has stopped")??),
-            result = watch(role.handle.clone()) => result,
+            result = watch(role.handle.clone(), certificate) => result,
             result = serve(socket, Rc::new(role)) => result,
         }
     });
@@ -149,12 +169,19 @@ struct Fixed {
     listen: Vec<SocketAddr>,
     workers: u32,
     cache: u32,
+    encrypted: [Vec<SocketAddr>; 3],
 }
 
 impl Fixed {
     fn new(config: &Config) -> Fixed {
         let server = &config.server;
-        Fixed { listen: server.listen.clone(), workers: server.workers, cache: server.cache_mb }
+        let encrypted = &config.encrypted;
+        Fixed {
+            listen: server.listen.clone(),
+            workers: server.workers,
+            cache: server.cache_mb,
+            encrypted: [encrypted.tls.clone(), encrypted.https.clone(), encrypted.quic.clone()],
+        }
     }
 
     /// The names of the settings that are different.
@@ -163,6 +190,7 @@ impl Fixed {
             ("server.listen", self.listen == other.listen),
             ("server.workers", self.workers == other.workers),
             ("server.cache_mb", self.cache == other.cache),
+            ("encrypted", self.encrypted == other.encrypted),
         ];
         same.iter().filter(|(_, same)| !same).map(|(name, _)| name.to_string()).collect()
     }
@@ -188,6 +216,8 @@ struct Role {
     unprotected: Vec<String>,
     /// The certificate authorities that the system trusted at the start.
     roots: Option<Roots>,
+    /// For encrypted DNS.
+    certificate: Option<Arc<Certificate>>,
 }
 
 async fn serve(socket: StdListener, role: Rc<Role>) -> Finished {
@@ -257,6 +287,7 @@ impl Role {
         }
         self.log.configure(level, config.log.days, u64::from(config.log.max_mb) << 20);
         self.now.replace(Fixed::new(&config));
+        look(self.certificate.as_deref());
         eprintln!("pacod-gate dns: uses version {version}");
         Ok(Activated { restart: self.restart() })
     }
@@ -323,6 +354,7 @@ impl Role {
             dnssec: checking.dnssec,
             bogus: checking.bogus,
             unproven: !checking.proven,
+            certificate: self.certificate.as_ref().and_then(|certificate| certificate.problem()),
             upstream: self.handle.health().into_iter().map(upstream).collect(),
         }
     }
@@ -376,11 +408,21 @@ fn upstream(health: Health) -> UpstreamState {
     }
 }
 
+/// Uses new files for encrypted DNS, and tells the journal about it.
+fn look(certificate: Option<&Certificate>) {
+    let Some(certificate) = certificate.filter(|certificate| certificate.look()) else { return };
+    match certificate.problem() {
+        Some(problem) => eprintln!("pacod-gate dns: attention: encrypted DNS: {problem}"),
+        None => eprintln!("pacod-gate dns: encrypted DNS uses a new certificate"),
+    }
+}
+
 /// Tells the journal when an upstream server stops working and when it works again.
-async fn watch(handle: Handle) -> Finished {
+async fn watch(handle: Handle, certificate: Option<Arc<Certificate>>) -> Finished {
     let mut told: Vec<(String, Instant)> = Vec::new();
     loop {
         tokio::time::sleep(LOOK).await;
+        look(certificate.as_deref());
         for health in handle.health() {
             let before = told.iter().position(|(server, _)| *server == health.server);
             match (health.trouble, before) {

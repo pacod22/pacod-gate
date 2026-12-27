@@ -112,6 +112,11 @@ impl Store {
         &self.root
     }
 
+    /// The directory with certificate and key for encrypted DNS. Only the DNS process reads it.
+    pub fn tls(&self) -> PathBuf {
+        self.root.join("tls")
+    }
+
     /// The directory of all versions.
     pub fn versions_directory(&self) -> PathBuf {
         self.root.join("versions")

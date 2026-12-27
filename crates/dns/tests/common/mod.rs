@@ -55,9 +55,14 @@ pub struct Fake {
 
 /// An upstream server. `reply` returns the messages to send for a query; the flag means TCP.
 pub fn upstream(reply: impl Fn(&[u8], bool) -> Vec<Vec<u8>> + Send + Clone + 'static) -> Fake {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
+    // Another program may have the port for TCP.
+    let same_port = || {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
+        let listener = TcpListener::bind(socket.local_addr().expect("an address")).ok()?;
+        Some((socket, listener))
+    };
+    let (socket, listener) = (0..50).find_map(|_| same_port()).expect("the same port for TCP");
     let address = socket.local_addr().expect("an address");
-    let listener = TcpListener::bind(address).expect("the same port for TCP");
     let fake = Fake { address, udp: Arc::default(), tcp: Arc::default(), silent: Arc::default() };
     let (count, silent, over_udp) = (fake.udp.clone(), fake.silent.clone(), reply.clone());
     thread::spawn(move || {

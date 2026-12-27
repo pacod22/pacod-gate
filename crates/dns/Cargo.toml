@@ -17,8 +17,15 @@ pacod-gate-qlog.workspace = true
 pacod-gate-resolver.workspace = true
 pacod-gate-sys.workspace = true
 pacod-gate-wire.workspace = true
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 pacod-gate-sys = { workspace = true, features = ["counting-allocator"] }
+rcgen.workspace = true
 ring.workspace = true

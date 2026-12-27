@@ -2,17 +2,23 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod certificate;
 mod clients;
+mod doh;
+mod doq;
 mod guard;
 mod judge;
 mod limit;
 mod network;
 mod server;
+mod stream;
 
+pub use certificate::Certificate;
+pub use doh::from_address;
 pub use guard::{Guard, Objection, Special, Specials};
 pub use judge::Step;
 pub use network::Network;
-pub use server::{Explanation, Handle, Server, Settings};
+pub use server::{Encrypted, Explanation, Handle, Server, Settings};
 
 #[cfg(test)]
 #[global_allocator]

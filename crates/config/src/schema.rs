@@ -11,6 +11,8 @@ use crate::{MAX_CONFIG, Problem, contains_secret};
 pub struct Config {
     /// The DNS server.
     pub server: Server,
+    /// Encrypted DNS for clients.
+    pub encrypted: Encrypted,
     /// Where names are looked up.
     pub upstream: Vec<Upstream>,
     /// Client groups. The group `default` always exists.
@@ -73,6 +75,36 @@ impl Default for Server {
             trust_anchors: Vec::new(),
             time_servers: vec!["pool.ntp.org".into(), "ntp.ubuntu.com".into()],
         }
+    }
+}
+
+/// `[encrypted]`: DNS over TLS, HTTPS and QUIC for clients. Certificate and key are files in the
+/// directory `tls`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Encrypted {
+    /// Addresses with ports for DNS over TLS, usually port 853.
+    pub tls: Vec<SocketAddr>,
+    /// For DNS over HTTPS, usually port 443. The path is `/dns-query`.
+    pub https: Vec<SocketAddr>,
+    /// For DNS over QUIC, usually port 853.
+    pub quic: Vec<SocketAddr>,
+    /// The name in the certificate.
+    pub name: Option<String>,
+    /// Tells clients that ask this server without encryption about the encrypted addresses.
+    pub announce: bool,
+}
+
+impl Default for Encrypted {
+    fn default() -> Encrypted {
+        Encrypted { tls: Vec::new(), https: Vec::new(), quic: Vec::new(), name: None, announce: true }
+    }
+}
+
+impl Encrypted {
+    /// Whether anything of it is used.
+    pub fn is_used(&self) -> bool {
+        !(self.tls.is_empty() && self.https.is_empty() && self.quic.is_empty())
     }
 }
 

@@ -34,4 +34,8 @@ CPU time of `dns` for each query, one thread, fixed rate, five rounds alternatin
 | Blocked | 8,226 ns | 8,280 ns | 0.7 % |
 | New | 32,866 ns | 33,866 ns | 3.0 % |
 
-The rounds differ by up to 10 % for the first two rows and by up to 20 % for new names, so the differences are not certain. The gate of phase 5 allows 10 % for all functions together and stays open until all of them exist.
+The rounds differ by up to 10 % for the first two rows and by up to 20 % for new names, so the differences are not certain. 
+
+With 5.1 too, against the program before phase 5: 6.8 % for answers from the cache, 2.8 % for blocked and 4.7 % for new names. The limit is not reached, but 5.3 to 5.5 have to share the rest. The gate of phase 5 allows 10 % for all functions together and stays open until all of them exist.
+
+Memory of `dns` when idle with 818,309 names: 12,100 kB without encrypted listeners, as before 5.1, and 12,796 kB with all three. The program has 5,117,120 bytes (before: 4,854,880).

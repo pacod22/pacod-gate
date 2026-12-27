@@ -140,6 +140,9 @@ impl Service {
                         .into(),
                 );
             }
+            if let Some(problem) = &dns.certificate {
+                messages.push(format!("the certificate for encrypted DNS cannot be used: {problem}"));
+            }
             if dns.failing {
                 messages.push("the query log cannot be written".into());
             }

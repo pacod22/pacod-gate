@@ -421,6 +421,50 @@ fn wrong_signatures_are_refused_and_explained() {
     assert!(get(&world, "/metrics").contains("\npacod_gate_dnssec_bogus_total 1\n"));
 }
 
+/// Work package 5.1 with the real processes, on Linux with all protections: the certificate is missing at
+/// the start, arrives, and is replaced.
+#[test]
+fn a_certificate_arrives_while_dns_runs() {
+    let mut world = World::new();
+    world.protection += "[encrypted]\ntls = [\"127.0.0.1:0\"]\nname = \"dns.home.arpa\"\n";
+    let output = world.apply(&[], SERVER);
+    assert!(output.status.success());
+    assert!(text(&output).contains("warning: encrypted.name: clients find the encrypted servers only if"));
+    let directory = world.store().tls();
+    std::fs::create_dir(&directory).expect("a new directory");
+    let control = Role::start(&world, CONTROL);
+    control.wait_for("started");
+    let (server, _) = dns(&world);
+    let line = server.wait_for("DNS over TLS on ");
+    let address = line.rsplit(' ').next().expect("an address").trim();
+    let status = || text(&world.run(&["status"]));
+    assert!(status().contains("attention: the certificate for encrypted DNS cannot be used: "), "{}", status());
+    for _ in 0..2 {
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let parameters = rcgen::CertificateParams::new(vec!["dns.home.arpa".to_string()]).expect("a name");
+        let certificate = parameters.self_signed(&key).expect("signed").pem();
+        std::fs::write(directory.join("key.pem"), key.serialize_pem()).expect("written");
+        std::fs::write(directory.join("certificate.pem"), &certificate).expect("written");
+        // Every version makes the process look at the files, and so does time.
+        assert!(world.apply(&[], SERVER).status.success());
+        assert!(!status().contains("certificate for encrypted DNS"), "{}", status());
+        // The certificate is its own authority here.
+        let url = format!("tls://{address}");
+        let endpoint = pacod_gate_resolver::endpoint::Endpoint::parse(&url, Some("dns.home.arpa"), Some(&certificate));
+        let upstream = pacod_gate_resolver::upstream::Upstream::new(&[endpoint.expect("correct")], None);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        let ask = pacod_gate_resolver::upstream::Ask {
+            name: pacod_gate_wire::Name::from_text("a.example").expect("a name"),
+            qtype: 1,
+            dnssec_ok: false,
+            checking_disabled: false,
+            source: 0,
+        };
+        let reply = runtime.block_on(upstream.expect("usable").ask(&ask)).expect("an answer over TLS");
+        assert_eq!(reply.message[3] & 15, 0);
+    }
+}
+
 /// Work package 5.2 with the real processes. The server of the test answers every name with 127.0.0.1.
 #[test]
 fn refused_addresses_are_explained() {

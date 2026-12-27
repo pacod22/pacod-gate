@@ -766,13 +766,20 @@ version = "0.1.0"
 name = "pacod-gate-dns"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h2",
+ "http",
  "pacod-gate-policy",
  "pacod-gate-qlog",
  "pacod-gate-resolver",
  "pacod-gate-sys",
  "pacod-gate-wire",
+ "quinn",
+ "rcgen",
  "ring",
+ "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

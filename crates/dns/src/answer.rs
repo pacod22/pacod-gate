@@ -1,5 +1,5 @@
 use pacod_gate_policy::BlockAnswer;
-use pacod_gate_wire::{Builder, Error, HEADER, Header, Query, patch, qtype, rcode};
+use pacod_gate_wire::{Builder, Error, HEADER, Header, MAX_MESSAGE, Query, Question, Records, patch, qtype, rcode};
 
 /// Size of UDP answers that every client understands.
 const CLASSIC: usize = 512;
@@ -13,6 +13,10 @@ const BLOCKED_OPTION: [u8; 6] = [0, 15, 0, 2, 0, 15];
 
 /// Extended DNS Error 6, "DNSSEC Bogus".
 const BOGUS_OPTION: [u8; 6] = [0, 15, 0, 2, 0, 6];
+
+/// The EDNS option that only fills up (RFC 7830), and the length that answers are filled up to.
+const PADDING: u16 = 12;
+const BLOCK: usize = 468;
 
 /// How an answer reaches the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +122,28 @@ fn add_option(query: &Query, option: &[u8; 6], length: usize, out: &mut [u8]) ->
     // The EDNS record is the last one, and its length stands at its end.
     out[length - 1] = option.len() as u8;
     Some(length + option.len())
+}
+
+/// Fills an answer up to a multiple of 468 bytes (RFC 8467), if the client has filled up its query.
+pub(crate) fn pad(request: &[u8], answer: &mut Vec<u8>) {
+    let padded = |query: Query| query.edns.is_some_and(|edns| edns.option(request, PADDING).is_some());
+    if !Query::parse(request).is_ok_and(padded) {
+        return;
+    }
+    // The EDNS record is the last one. Without one, there is no place for an option.
+    let (Ok(header), Ok(question)) = (Header::parse(answer), Question::parse(answer)) else { return };
+    let last = Records::after_question(answer, &header, &question).flatten().last();
+    let Some(record) = last.filter(|record| record.rtype == qtype::OPT) else { return };
+    let start = answer.len() + 4;
+    let missing = start.next_multiple_of(BLOCK).min(MAX_MESSAGE).saturating_sub(start);
+    let options = record.data.len() + 4 + missing;
+    if start + missing > MAX_MESSAGE {
+        return;
+    }
+    answer.extend(PADDING.to_be_bytes());
+    answer.extend((missing as u16).to_be_bytes());
+    answer.resize(start + missing, 0);
+    answer[record.data.start - 2..record.data.start].copy_from_slice(&(options as u16).to_be_bytes());
 }
 
 /// The answer to something that is not a proper query. `None`: no answer at all.

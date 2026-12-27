@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdListener, UdpSocket as StdUdpSocket};
 use std::pin::pin;
 use std::rc::Rc;
@@ -8,6 +7,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{io, mem};
 
 use pacod_gate_policy::{Action, BlockAnswer, Cause, Policy, Recognised, Route, Target};
 use pacod_gate_qlog::{self as qlog, Log, Status};
@@ -19,18 +19,21 @@ use pacod_gate_resolver::upstream::{Ask, Health, Reply, Upstream};
 use pacod_gate_sys::neighbour::Neighbours;
 use pacod_gate_sys::socket::{self, Batch, Peer, RECEIVE, SEND};
 use pacod_gate_wire::{Builder, Error, HEADER, Header, MAX_CHAIN, MAX_MESSAGE, Name, Query, qtype, rcode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::Interest;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::{JoinSet, LocalSet, spawn_local, yield_now};
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 
 use crate::answer::{self, Transport};
+use crate::certificate::Certificate;
 use crate::clients::{Clients, Identity};
 use crate::guard::{Guard, Objection, Special};
 use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
 use crate::network::Network;
+use crate::{doh, doq, stream};
 
 /// Longest answer that is stored; see the cache.
 const STORED: usize = 4096;
@@ -47,8 +50,27 @@ const WAITING_PER_CLIENT: usize = 256;
 /// TCP connections at the same time, for each worker and for each client.
 const CONNECTIONS: usize = 256;
 const CONNECTIONS_PER_CLIENT: usize = 16;
-/// How long a TCP client may be quiet, or take to send a query or to receive an answer.
+/// How long a TCP client may be quiet, or take to send a query or to receive an answer. With
+/// encryption longer, because a new connection costs more.
 const TCP_IDLE: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(30);
+/// How long a client may take to agree on the encryption.
+const HANDSHAKE: Duration = Duration::from_secs(5);
+
+/// Encrypted DNS for clients.
+#[derive(Clone, Debug, Default)]
+pub struct Encrypted {
+    /// Addresses for DNS over TLS.
+    pub tls: Vec<SocketAddr>,
+    /// Addresses for DNS over HTTPS.
+    pub https: Vec<SocketAddr>,
+    /// Addresses for DNS over QUIC.
+    pub quic: Vec<SocketAddr>,
+    /// Needed for all of them.
+    pub certificate: Option<Arc<Certificate>>,
+    /// The name in the certificate, if clients shall be told about these addresses.
+    pub announce: Option<Name>,
+}
 
 /// What the DNS process needs to know.
 #[derive(Clone)]
@@ -77,6 +99,8 @@ pub struct Settings {
     pub paused: Vec<(u8, Instant)>,
     /// Which addresses public servers may answer with.
     pub guard: Guard,
+    /// Encrypted DNS. Only `announce` can change while the server runs.
+    pub encrypted: Encrypted,
     /// Where queries are noted.
     pub log: Option<Arc<Log>>,
 }
@@ -97,6 +121,7 @@ impl Default for Settings {
             policy: None,
             paused: Vec::new(),
             guard: Guard::default(),
+            encrypted: Encrypted::default(),
             log: None,
         }
     }
@@ -112,10 +137,12 @@ struct Active {
     rate: u32,
     paused: Vec<(u8, Instant)>,
     guard: Arc<Guard>,
+    /// The data of the SVCB records that lead to the encrypted servers.
+    announced: Vec<Vec<u8>>,
 }
 
 impl Active {
-    fn new(settings: &Settings) -> Arc<Active> {
+    fn new(settings: &Settings, encrypted: &Encrypted) -> Arc<Active> {
         Arc::new(Active {
             version: settings.version,
             policy: settings.policy.clone(),
@@ -123,6 +150,7 @@ impl Active {
             rate: settings.rate,
             paused: settings.paused.clone(),
             guard: Arc::new(settings.guard.clone()),
+            announced: settings.encrypted.announce.map(|name| announced(&name, encrypted)).unwrap_or_default(),
         })
     }
 
@@ -138,6 +166,7 @@ impl Active {
 /// The running DNS server. Dropping it stops all threads.
 pub struct Server {
     addresses: Vec<SocketAddr>,
+    encrypted: Arc<Encrypted>,
     stop: Option<watch::Sender<()>>,
     handle: Handle,
     threads: Vec<JoinHandle<io::Result<()>>>,
@@ -148,6 +177,7 @@ pub struct Server {
 pub struct Handle {
     active: watch::Sender<Arc<Active>>,
     forwarder: Arc<Forwarder>,
+    encrypted: Arc<Encrypted>,
 }
 
 /// How the server comes to its answer for one client.
@@ -181,7 +211,7 @@ impl Handle {
     /// administrators, nothing has changed.
     pub fn activate(&self, settings: &Settings) -> Result<(), String> {
         self.forwarder.replace(&settings.upstream, settings.roots.as_ref(), &settings.checks)?;
-        self.active.send_replace(Active::new(settings));
+        self.active.send_replace(Active::new(settings, &self.encrypted));
         Ok(())
     }
 
@@ -248,13 +278,11 @@ impl Handle {
         builder.record(3, &Name::ROOT, qtype::OPT, 1232, 0, |_| Ok(())).map_err(wrong)?;
         let length = builder.finish();
         let mut out = vec![0; MAX_MESSAGE];
-        let length = match worker.handle(&request[..length], &from, Transport::Tcp, &mut out) {
-            Next::Reply(length) => Some(length),
-            Next::Ignore => None,
-            Next::Ask(ask) => worker.ask(&request[..length], &from, *ask, Transport::Tcp, &mut out).await,
+        explanation.answer = match worker.handle(&request[..length], &from, Transport::Tcp, &mut out) {
+            Next::Reply(length) => out[..length].to_vec(),
+            Next::Ignore => Vec::new(),
+            Next::Ask(ask) => worker.ask(&request[..length], &from, *ask, Transport::Tcp).await.unwrap_or_default(),
         };
-        out.truncate(length.unwrap_or(0));
-        explanation.answer = out;
         if let Some(explained) = worker.explained {
             explanation.steps = explained.steps.into_inner();
             let note = explained.note.get();
@@ -271,20 +299,39 @@ impl Server {
         let upstream = Checked::new(upstream, &settings.checks).map_err(io::Error::other)?;
         let forwarder = Arc::new(Forwarder::new(settings.cache, upstream));
         let (stop, stopped) = watch::channel(());
-        let (active, _) = watch::channel(Active::new(settings));
-        let handle = Handle { active, forwarder };
-        let mut server = Server { addresses: Vec::new(), stop: Some(stop), handle, threads: Vec::new() };
-        // With port 0, the first worker finds a free port and the others use the same.
-        for &address in &settings.listen {
-            server.addresses.push(free(address)?);
+        // With port 0, a free port is found first, and then all workers use the same.
+        let addresses = settings.listen.iter().map(|&address| free(address)).collect::<io::Result<Vec<_>>>()?;
+        let mut encrypted = settings.encrypted.clone();
+        for address in encrypted.tls.iter_mut().chain(&mut encrypted.https) {
+            *address = free(*address)?;
         }
+        // A connection stays with one socket, so only one worker has it.
+        let mut quic = Vec::new();
+        for address in &mut encrypted.quic {
+            *address = free(*address)?;
+            quic.push(socket::bind(*address)?);
+        }
+        let encrypted = Arc::new(encrypted);
+        let (active, _) = watch::channel(Active::new(settings, &encrypted));
+        let handle = Handle { active, forwarder, encrypted: encrypted.clone() };
+        let mut server = Server { addresses, encrypted, stop: Some(stop), handle, threads: Vec::new() };
         for number in 0..settings.workers.max(1) {
             let sockets =
                 server.addresses.iter().map(|&address| Ok((socket::bind(address)?, socket::listen(address)?)));
-            let sockets = sockets.collect::<io::Result<Vec<_>>>()?;
+            let secure = |addresses: &[SocketAddr]| {
+                addresses.iter().map(|&address| socket::listen(address)).collect::<io::Result<Vec<_>>>()
+            };
+            let sockets = Sockets {
+                plain: sockets.collect::<io::Result<_>>()?,
+                tls: secure(&server.encrypted.tls)?,
+                https: secure(&server.encrypted.https)?,
+                quic: mem::take(&mut quic),
+            };
             let (forwarder, active) = (server.handle.forwarder.clone(), server.handle.active.subscribe());
             let (neighbours, log, stopped) = (Neighbours::open()?, settings.log.clone(), stopped.clone());
-            let run = move || work(sockets, Worker::new(forwarder, active, neighbours, log), stopped);
+            let certificate = server.encrypted.certificate.clone();
+            let worker = move || Worker { certificate, ..Worker::new(forwarder, active, neighbours, log) };
+            let run = move || work(sockets, worker(), stopped);
             server.threads.push(thread::Builder::new().name(format!("dns-{number}")).spawn(run)?);
         }
         Ok(server)
@@ -293,6 +340,11 @@ impl Server {
     /// The addresses in use, with the real port where 0 was given.
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    /// The addresses of the encrypted servers, with the real ports.
+    pub fn encrypted(&self) -> &Encrypted {
+        &self.encrypted
     }
 
     /// For changes and questions while the server runs.
@@ -320,18 +372,50 @@ impl Drop for Server {
 
 /// The address with its port, or with one that is free for UDP and TCP if its port is 0.
 fn free(address: SocketAddr) -> io::Result<SocketAddr> {
-    let mut tries = if address.port() == 0 { 20 } else { 1 };
+    if address.port() != 0 {
+        return Ok(address);
+    }
+    let mut tries = 20;
     loop {
-        let found = socket::bind(address)?.local_addr()?;
+        // Not with a socket that shares its address: for those, Linux also gives out ports that another
+        // process already shares, and then each of the two gets a part of the queries.
+        let found = StdUdpSocket::bind(address)?.local_addr()?;
         tries -= 1;
-        match socket::listen(found) {
+        match StdListener::bind(found) {
             Err(error) if error.kind() == io::ErrorKind::AddrInUse && tries > 0 => {}
             result => return result.map(|_| found),
         }
     }
 }
 
-type Sockets = Vec<(StdUdpSocket, StdListener)>;
+/// What one worker listens on.
+struct Sockets {
+    plain: Vec<(StdUdpSocket, StdListener)>,
+    tls: Vec<StdListener>,
+    https: Vec<StdListener>,
+    quic: Vec<StdUdpSocket>,
+}
+
+/// The data of the records that lead a client from this server to the encrypted ones (RFC 9461 and
+/// 9462): priority, name, then the parameters in the order of their numbers.
+fn announced(name: &Name, encrypted: &Encrypted) -> Vec<Vec<u8>> {
+    let kinds = [(&encrypted.quic, doq::PROTOCOL), (&encrypted.https, doh::PROTOCOL), (&encrypted.tls, DOT)];
+    let kinds = kinds.iter().filter_map(|(addresses, protocol)| Some((addresses.first()?.port(), *protocol)));
+    let record = |(priority, (port, protocol)): (u16, (u16, &[u8]))| {
+        let mut data = [&priority.to_be_bytes(), name.as_bytes()].concat();
+        let mut add = |key: u16, value: &[u8]| {
+            data.extend([key.to_be_bytes(), (value.len() as u16).to_be_bytes()].concat());
+            data.extend(value);
+        };
+        add(1, &[&[protocol.len() as u8], protocol].concat());
+        add(3, &port.to_be_bytes());
+        if protocol == doh::PROTOCOL {
+            add(7, format!("{}{{?dns}}", doh::PATH).as_bytes());
+        }
+        data
+    };
+    (1..).zip(kinds).map(record).collect()
+}
 
 /// Runs one thread until the server is dropped.
 fn work(sockets: Sockets, worker: Worker, mut stopped: watch::Receiver<()>) -> io::Result<()> {
@@ -339,9 +423,23 @@ fn work(sockets: Sockets, worker: Worker, mut stopped: watch::Receiver<()>) -> i
     let worker = Rc::new(worker);
     LocalSet::new().block_on(&runtime, async move {
         let mut loops = JoinSet::new();
-        for (udp, tcp) in sockets {
+        if let Some(certificate) = &worker.certificate {
+            for (listeners, protocol) in [(sockets.tls, DOT), (sockets.https, doh::PROTOCOL)] {
+                let tls = Arc::new(certificate.server(protocol).map_err(io::Error::other)?);
+                for listener in listeners {
+                    let way = Way::Encrypted(tls.clone(), protocol);
+                    loops.spawn_local(worker.clone().serve_streams(TcpListener::from_std(listener)?, way));
+                }
+            }
+            for socket in sockets.quic {
+                let endpoint =
+                    doq::endpoint(socket, certificate.server(doq::PROTOCOL).map_err(io::Error::other)?, IDLE)?;
+                loops.spawn_local(doq::serve(worker.clone(), endpoint, HANDSHAKE));
+            }
+        }
+        for (udp, tcp) in sockets.plain {
             loops.spawn_local(worker.clone().serve_udp(Rc::new(UdpSocket::from_std(udp)?)));
-            loops.spawn_local(worker.clone().serve_tcp(TcpListener::from_std(tcp)?));
+            loops.spawn_local(worker.clone().serve_streams(TcpListener::from_std(tcp)?, Way::Plain));
         }
         let mut stopped = pin!(stopped.changed());
         std::future::poll_fn(|context| {
@@ -355,7 +453,29 @@ fn work(sockets: Sockets, worker: Worker, mut stopped: watch::Receiver<()>) -> i
     })
 }
 
-struct Worker {
+/// The name of DNS over TLS in the handshake.
+const DOT: &[u8] = b"dot";
+
+/// How a connection is used.
+#[derive(Clone)]
+enum Way {
+    Plain,
+    /// With the protocol that follows after the handshake.
+    Encrypted(Arc<rustls::ServerConfig>, &'static [u8]),
+}
+
+/// Where the queries of a connection come from.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin {
+    address: IpAddr,
+    interface: u32,
+    encrypted: bool,
+}
+
+/// A query that must wait for another server.
+pub(crate) struct Later(Identity, Box<Ask>);
+
+pub(crate) struct Worker {
     forwarder: Arc<Forwarder>,
     changes: RefCell<watch::Receiver<Arc<Active>>>,
     active: RefCell<Arc<Active>>,
@@ -365,11 +485,14 @@ struct Worker {
     stored: RefCell<Box<[u8; STORED]>>,
     /// Room for an answer that is put together. Memory that is never used costs nothing.
     joined: RefCell<Vec<u8>>,
+    /// Room for a finished answer that is longer than a UDP packet.
+    wide: RefCell<Vec<u8>>,
     /// Room for answers that had to wait for upstream.
     late: RefCell<Batch<SEND>>,
     waiting: Counter,
     connections: Counter,
     log: Option<Arc<Log>>,
+    certificate: Option<Arc<Certificate>>,
     /// Only in the worker that explains an answer.
     explained: Option<Explained>,
     start: Instant,
@@ -446,10 +569,12 @@ impl Worker {
             known: RefCell::new(Clients::new(neighbours)),
             stored: RefCell::new(Box::new([0; STORED])),
             joined: RefCell::new(vec![0; MAX_MESSAGE]),
+            wide: RefCell::new(vec![0; MAX_MESSAGE]),
             late: RefCell::default(),
             waiting: Counter::new(WAITING, WAITING_PER_CLIENT),
             connections: Counter::new(CONNECTIONS, CONNECTIONS_PER_CLIENT),
             log,
+            certificate: None,
             explained: None,
             start: Instant::now(),
         }
@@ -498,38 +623,26 @@ impl Worker {
         let request: Box<[u8]> = request.into();
         spawn_local(async move {
             let _place = place;
-            let mut out = [0; SEND];
-            let Some(length) = self.ask(&request, &from, *ask, Transport::Udp, &mut out).await else {
-                return;
-            };
+            let Some(answer) = self.ask(&request, &from, *ask, Transport::Udp).await else { return };
             let mut late = self.late.borrow_mut();
             late.push(peer, |buffer| {
-                buffer[..length].copy_from_slice(&out[..length]);
-                Some(length)
+                buffer.get_mut(..answer.len())?.copy_from_slice(&answer);
+                Some(answer.len())
             });
             late.send(&*socket);
         });
     }
 
-    async fn serve_tcp(self: Rc<Self>, listener: TcpListener) {
+    /// Accepts connections for as long as the server runs.
+    async fn serve_streams(self: Rc<Self>, listener: TcpListener, way: Way) {
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
-                    let address = peer.ip();
-                    if !self.active().is_client(address) {
-                        continue;
-                    }
-                    // The system does not say through which interface a connection came. The way back
-                    // to the client cannot be forged: the connection exists only because of it.
-                    let interface = self.known.borrow_mut().lookup().interface(address).unwrap_or(0);
-                    let from = self.identify(address, interface);
-                    let Some(place) = self.connections.enter(from.number()) else { continue };
-                    let worker = self.clone();
-                    spawn_local(async move {
-                        let _place = place;
-                        // Errors concern only this client, and it notices them itself.
-                        let _ = worker.serve_connection(stream, &from).await;
-                    });
+                    let Some(origin) = self.origin(peer.ip(), matches!(way, Way::Encrypted(..))) else { continue };
+                    let Some(place) = self.connection(&origin) else { continue };
+                    // Errors concern only this client, and it notices them itself.
+                    let _ = stream.set_nodelay(true);
+                    spawn_local(self.clone().serve_stream(stream, way.clone(), origin, place));
                 }
                 // For example too many open files.
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -537,33 +650,59 @@ impl Worker {
         }
     }
 
-    async fn serve_connection(&self, mut stream: TcpStream, from: &Identity) -> io::Result<()> {
-        stream.set_nodelay(true)?;
-        // Grows with the messages, so that a quiet connection costs little.
-        let (mut request, mut out) = (Vec::new(), Vec::new());
-        loop {
-            timeout(TCP_IDLE, async {
-                let length = stream.read_u16().await?;
-                request.resize(length.into(), 0);
-                stream.read_exact(&mut request).await
-            })
-            .await??;
-            out.resize(2 + MAX_MESSAGE, 0);
-            let length = match self.handle(&request, from, Transport::Tcp, &mut out[2..]) {
-                Next::Reply(length) => length,
-                Next::Ignore => return Ok(()),
-                Next::Ask(ask) => {
-                    let Some(_place) = self.waiting.enter(from.number()) else { return Ok(()) };
-                    match self.ask(&request, from, *ask, Transport::Tcp, &mut out[2..]).await {
-                        Some(length) => length,
-                        None => return Ok(()),
-                    }
-                }
-            };
-            out[..2].copy_from_slice(&(length as u16).to_be_bytes());
-            timeout(TCP_IDLE, stream.write_all(&out[..2 + length])).await??;
-            out = Vec::new();
+    async fn serve_stream(self: Rc<Self>, stream: TcpStream, way: Way, origin: Origin, place: Place) {
+        let Way::Encrypted(tls, protocol) = way else {
+            let _ = stream::serve(self, stream, origin, place, TCP_IDLE).await;
+            return;
+        };
+        let Ok(Ok(stream)) = timeout(HANDSHAKE, TlsAcceptor::from(tls).accept(stream)).await else { return };
+        if protocol == DOT {
+            let _ = stream::serve(self, stream, origin, place, IDLE).await;
+        } else if stream.get_ref().1.alpn_protocol() == Some(protocol) {
+            let _ = doh::serve(self, stream, origin, place, IDLE).await;
         }
+    }
+
+    /// Where a connection comes from, or `None` if nobody there may ask.
+    ///
+    /// The system does not say through which interface a connection came. The way back to the client
+    /// cannot be forged: the connection exists only because of it.
+    pub(crate) fn origin(&self, address: IpAddr, encrypted: bool) -> Option<Origin> {
+        if !self.active().is_client(address) {
+            return None;
+        }
+        let interface = self.known.borrow_mut().lookup().interface(address).unwrap_or(0);
+        Some(Origin { address, interface, encrypted })
+    }
+
+    /// Counts a connection for as long as the place lives.
+    pub(crate) fn connection(&self, origin: &Origin) -> Option<Place> {
+        self.connections.enter(self.identify(origin.address, origin.interface).number())
+    }
+
+    /// Answers a query that came over a connection. `Ok(None)`: it gets no answer.
+    ///
+    /// The client is recognised for each query, because its group, and whether it may ask at all, can
+    /// change while the connection lasts.
+    pub(crate) fn at_once(&self, request: &[u8], origin: &Origin) -> Result<Option<Vec<u8>>, Later> {
+        if !self.active().is_client(origin.address) {
+            return Ok(None);
+        }
+        let from = self.identify(origin.address, origin.interface);
+        let mut wide = self.wide.borrow_mut();
+        match self.handle(request, &from, Transport::Tcp, &mut wide) {
+            Next::Reply(length) => Ok(Some(sealed(request, &wide[..length], origin))),
+            Next::Ignore => Ok(None),
+            Next::Ask(ask) => Err(Later(from, ask)),
+        }
+    }
+
+    /// Continues with what [`Worker::at_once`] could not answer.
+    pub(crate) async fn later(&self, request: &[u8], origin: &Origin, later: Later) -> Option<Vec<u8>> {
+        let Later(from, ask) = later;
+        let _place = self.waiting.enter(from.number())?;
+        let answer = self.ask(request, &from, *ask, Transport::Tcp).await?;
+        Some(sealed(request, &answer, origin))
     }
 
     /// Everything that needs no waiting. Must not allocate for a stored answer.
@@ -642,6 +781,21 @@ impl Worker {
             return failed(out);
         };
         if let Some(special) = judge.guard.specials.find(&name) {
+            let active = self.active();
+            let announced = self.certificate.as_ref().is_some_and(|certificate| certificate.is_loaded())
+                && special == Special::Resolver
+                && qtype == qtype::SVCB
+                && name.as_bytes() == b"\x04_dns\x08resolver\x04arpa\0";
+            if announced && !active.announced.is_empty() {
+                *note = Note { status: Status::Local, cause: qlog::Cause::Resolver, version };
+                for data in &active.announced {
+                    if builder.record(1, &name, qtype, 1, REDIRECTED, |builder| builder.bytes(data)).is_err() {
+                        return failed(out);
+                    }
+                }
+                let length = builder.finish();
+                return reply(answer::finish(request, query, transport, &mut joined[..length], 0, u32::MAX, out));
+            }
             let (code, cause) = match special {
                 Special::Firefox => (rcode::NXDOMAIN, qlog::Cause::Firefox),
                 Special::PrivateRelay => (rcode::NXDOMAIN, qlog::Cause::PrivateRelay),
@@ -805,14 +959,7 @@ impl Worker {
     }
 
     /// Asks other servers until the answer is complete.
-    async fn ask(
-        &self,
-        request: &[u8],
-        from: &Identity,
-        first: Ask,
-        transport: Transport,
-        out: &mut [u8],
-    ) -> Option<usize> {
+    async fn ask(&self, request: &[u8], from: &Identity, first: Ask, transport: Transport) -> Option<Vec<u8>> {
         let start = Instant::now();
         let query = Query::parse(request).ok()?;
         let mut note = Note::default();
@@ -821,17 +968,19 @@ impl Worker {
         while given.len() < ASKED {
             let reply = self.forwarder.ask(ask).await;
             given.push((ask, reply));
+            let out = &mut self.wide.borrow_mut()[..];
             let next = self.resolve(request, &query, from, transport, &given, &mut note, out);
             if let Next::Ask(next) = next {
                 ask = *next;
                 continue;
             }
             self.log(&query, from, &note, &next, Some(start), out);
-            return if let Next::Reply(length) = next { Some(length) } else { None };
+            return if let Next::Reply(length) = next { Some(out[..length].to_vec()) } else { None };
         }
+        let out = &mut self.wide.borrow_mut()[..];
         let length = answer::empty(request, &query, rcode::SERVFAIL, out)?;
         self.log(&query, from, &Note::failed(note.version), &Next::Reply(length), Some(start), out);
-        Some(length)
+        Some(out[..length].to_vec())
     }
 
     /// Milliseconds since the start, never 0.
@@ -883,6 +1032,16 @@ fn add_target(builder: &mut Builder, target: &Target, owner: &Name, qtype: u16) 
     Ok(None)
 }
 
+/// An answer for a connection. With encryption, its length says nothing about the name if the client
+/// fills its queries up too.
+fn sealed(request: &[u8], answer: &[u8], origin: &Origin) -> Vec<u8> {
+    let mut answer = answer.to_vec();
+    if origin.encrypted {
+        answer::pad(request, &mut answer);
+    }
+    answer
+}
+
 /// Limits how many things run at the same time, in total and for each client.
 struct Counter(Rc<Counts>);
 
@@ -894,7 +1053,7 @@ struct Counts {
 }
 
 /// Counts for as long as it lives.
-struct Place {
+pub(crate) struct Place {
     counts: Rc<Counts>,
     client: u128,
 }
@@ -986,7 +1145,7 @@ mod tests {
         let log = Log::start(qlog::Settings { directory, level: qlog::Level::Full, days: 1, limit: 1 << 20 });
         let log = log.expect("started");
         let settings = Settings { rate: 0, policy: Some(policy()), ..Settings::default() };
-        let (changes, receiver) = watch::channel(Active::new(&settings));
+        let (changes, receiver) = watch::channel(Active::new(&settings, &Encrypted::default()));
         let worker = Worker::new(forwarder, receiver, Neighbours::open().expect("a connection"), Some(Arc::new(log)));
         let request = query("www.example.com");
         let blocked = ["www.bad.example", "ad7.example", "a.old.example", "alias.example", "x.home.arpa"].map(query);
@@ -994,8 +1153,7 @@ mod tests {
         let from = &worker.identify([127, 0, 0, 1].into(), 1);
         let Next::Ask(first) = worker.handle(&request, from, Transport::Udp, &mut out) else { panic!("not stored") };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-        let expected =
-            runtime.block_on(worker.ask(&request, from, *first, Transport::Udp, &mut out)).expect("an answer");
+        let expected = runtime.block_on(worker.ask(&request, from, *first, Transport::Udp)).expect("an answer").len();
         // The states of the regular expressions are computed when a name first needs them.
         for blocked in &blocked {
             worker.handle(blocked, from, Transport::Udp, &mut out);
@@ -1013,7 +1171,7 @@ mod tests {
         assert_eq!(count, 0);
         // During a pause of another group, the time is compared for each query.
         let until = Instant::now() + Duration::from_secs(600);
-        changes.send_replace(Active::new(&Settings { paused: vec![(1, until)], ..settings }));
+        changes.send_replace(Active::new(&Settings { paused: vec![(1, until)], ..settings }, &Encrypted::default()));
         worker.active();
         let count = allocations(|| {
             for request in blocked.iter().chain([&request]) {
@@ -1021,6 +1179,17 @@ mod tests {
             }
         });
         assert_eq!(count, 0);
+    }
+
+    /// Two servers with the same port would share the queries without anybody noticing.
+    #[test]
+    fn a_free_port_belongs_to_nobody() {
+        let mut held = Vec::new();
+        for _ in 0..400 {
+            let address = free("127.0.0.1:0".parse().expect("an address")).expect("a port");
+            assert!(held.iter().all(|(other, _)| *other != address), "{address} twice");
+            held.push((address, socket::bind(address).expect("still free")));
+        }
     }
 
     #[test]

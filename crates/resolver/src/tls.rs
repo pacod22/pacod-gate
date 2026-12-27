@@ -47,7 +47,7 @@ pub(crate) fn authorities(pem: &[u8]) -> Result<Roots, String> {
 }
 
 /// The algorithms.
-fn provider() -> Arc<CryptoProvider> {
+pub fn provider() -> Arc<CryptoProvider> {
     #[expect(deprecated, reason = "only for its lack of post-quantum algorithms; see docs/adr/0017")]
     Arc::new(rustls::crypto::ring::default_provider())
 }

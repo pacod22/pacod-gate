@@ -70,6 +70,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "doh"
+path = "fuzz_targets/doh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "guard"
 path = "fuzz_targets/guard.rs"
 test = false

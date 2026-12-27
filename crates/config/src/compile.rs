@@ -21,6 +21,8 @@ pub struct Settings {
     pub checks: Checks,
     /// Who may ask; empty for all private networks.
     pub clients: Vec<Network>,
+    /// The name of the encrypted servers, if clients shall be told about them.
+    pub announce: Option<Name>,
     /// Names that may lead to private addresses.
     pub private_names: Vec<Name>,
     /// Networks whose addresses are refused.
@@ -72,6 +74,7 @@ impl Config {
             anchors: self.server.trust_anchors.clone(),
             time_servers: self.server.time_servers.iter().map(time_server).collect::<Result<_, _>>()?,
         };
+        let announce = self.encrypted()?;
         let protection = &self.protection;
         // They are compared one by one for each answer.
         for (place, count) in [
@@ -88,10 +91,36 @@ impl Config {
             upstream,
             checks,
             clients: clients.collect::<Result<_, _>>()?,
+            announce,
             private_names: protection.private_names.iter().map(private).collect::<Result<_, _>>()?,
             block_networks: protection.block_networks.iter().map(network).collect::<Result<_, _>>()?,
             log,
         })
+    }
+
+    /// Checks the encrypted servers and returns the name to announce.
+    fn encrypted(&self) -> Result<Option<Name>, Problem> {
+        let encrypted = &self.encrypted;
+        // All of them use TCP except DNS over QUIC. DNS without encryption uses both.
+        let tcp = [("server.listen", &self.server.listen), ("tls", &encrypted.tls), ("https", &encrypted.https)];
+        let udp = [("server.listen", &self.server.listen), ("quic", &encrypted.quic)];
+        for lists in [&tcp[..], &udp] {
+            for (number, (place, addresses)) in lists.iter().enumerate() {
+                for (other, others) in &lists[..number] {
+                    if addresses.iter().any(|address| others.iter().any(|other| overlap(*address, *other))) {
+                        let what = format!("an address with this port is already used by {other}");
+                        return Err(Problem::new(format!("encrypted.{place}"), what));
+                    }
+                }
+            }
+        }
+        let own = encrypted.name.as_ref().map(|text| name(text)).transpose();
+        let own = own.map_err(|what| Problem::new("encrypted.name", what))?;
+        if encrypted.is_used() && encrypted.announce && own.is_none() {
+            let what = "the name in the certificate is needed, or announce = false";
+            return Err(Problem::new("encrypted.name", what));
+        }
+        Ok(own.filter(|_| encrypted.is_used() && encrypted.announce))
     }
 
     /// Everything of the policy except the names on the lists. List number `n` is `self.list[n]`.
@@ -123,6 +152,14 @@ impl Config {
     /// Things that work but are probably not meant.
     pub fn warnings(&self) -> Vec<Problem> {
         let mut warnings = Vec::new();
+        if let Ok(Some(own)) = self.encrypted() {
+            let address =
+                |record: &crate::Record| matches!(&*record.rtype, "A" | "AAAA") && name(&record.name) == Ok(own);
+            if !self.record.iter().any(address) {
+                let what = format!("clients find the encrypted servers only if {own} has an address; add a [[record]]");
+                warnings.push(Problem::new("encrypted.name", what));
+            }
+        }
         for group in &self.group {
             let place = || format!("group {}", group.name);
             if group.clients.iter().any(|client| client.starts_with("host:")) {
@@ -388,4 +425,10 @@ fn mask(groups: impl IntoIterator<Item = usize>) -> Mask {
 fn is_label(text: &str) -> bool {
     let allowed = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
     (1..=40).contains(&text.len()) && text.bytes().all(allowed)
+}
+
+/// Whether two servers with the same protocol cannot have these addresses at the same time.
+fn overlap(one: std::net::SocketAddr, other: std::net::SocketAddr) -> bool {
+    let all = one.ip().is_unspecified() || other.ip().is_unspecified();
+    one.port() == other.port() && one.port() != 0 && one.is_ipv4() == other.is_ipv4() && (all || one.ip() == other.ip())
 }

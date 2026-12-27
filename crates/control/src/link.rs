@@ -104,6 +104,8 @@ pub struct State {
     pub bogus: u64,
     /// No signature could be verified since the start of the DNS process.
     pub unproven: bool,
+    /// Why certificate and key for encrypted DNS could not be used.
+    pub certificate: Option<String>,
     /// The upstream servers in order of preference.
     pub upstream: Vec<UpstreamState>,
 }

@@ -602,12 +602,18 @@ dependencies = [
 name = "pacod-gate-dns"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h2",
+ "http",
  "pacod-gate-policy",
  "pacod-gate-qlog",
  "pacod-gate-resolver",
  "pacod-gate-sys",
  "pacod-gate-wire",
+ "quinn",
+ "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

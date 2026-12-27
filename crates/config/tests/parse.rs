@@ -99,6 +99,13 @@ fn mistakes_are_found_and_named() {
         ("[server]\ncache_mb = 0".into(), "server.cache_mb"),
         ("[server]\ntrust_anchors = [\"x\"]".into(), "server.trust_anchors"),
         ("[server]\ntime_servers = [\"*.a\"]".into(), "server.time_servers"),
+        ("[encrypted]\ntls = [\"0.0.0.0:853\"]".into(), "encrypted.name: the name in the certificate is needed"),
+        ("[encrypted]\nannounce = false\ntls = [\"192.0.2.1:53\"]".into(), "encrypted.tls: an address with this port"),
+        ("[encrypted]\nannounce = false\nquic = [\"[::1]:53\"]".into(), "encrypted.quic: an address with this port"),
+        (
+            "[encrypted]\nannounce = false\ntls = [\"192.0.2.1:853\"]\nhttps = [\"192.0.2.1:853\"]".into(),
+            "encrypted.https: an address with this port is already used by tls",
+        ),
         ("[protection]\nprivate_names = [\"*.a\"]".into(), "protection.private_names"),
         ("[protection]\nblock_networks = [\"1.2.3.4/8\"]".into(), "protection.block_networks: the address has bits"),
         (format!("[protection]\nblock_networks = [{}]", "\"1.2.3.4\",".repeat(257)), "at most 256"),
@@ -145,4 +152,16 @@ fn a_secret_is_refused_and_not_repeated() {
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.starts_with("line 3"), "{error}");
     }
+}
+
+/// DNS over TLS and QUIC have the same port, and that is no conflict.
+#[test]
+fn encrypted_servers() {
+    let text = "[encrypted]\ntls = [\"0.0.0.0:853\"]\nquic = [\"0.0.0.0:853\"]\nhttps = [\"0.0.0.0:443\"]\nname = \"dns.home.arpa\"\n";
+    let config = Config::parse(&format!("{text}{UPSTREAM}")).expect("correct");
+    assert!(config.settings().expect("correct").announce.is_some());
+    assert!(config.warnings().iter().any(|warning| warning.to_string().contains("add a [[record]]")));
+    let record = "[[record]]\nname = \"DNS.home.arpa\"\ntype = \"A\"\ndata = \"192.168.1.2\"\n";
+    let config = Config::parse(&format!("{text}{UPSTREAM}{record}")).expect("correct");
+    assert!(config.warnings().is_empty());
 }
