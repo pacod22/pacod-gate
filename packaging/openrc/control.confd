@@ -1,0 +1,2 @@
+# More options for "pacod-gate control", for example "--allow-missing-protection".
+control_args=""

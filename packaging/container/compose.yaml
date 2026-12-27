@@ -1,0 +1,32 @@
+# The two processes of pacod-gate, each in a container of its own with only the rights it needs.
+#
+# With the network of the host, pacod-gate sees the hardware addresses of the devices, which groups
+# with "mac:" need. Port 53 of the host must be free. First configuration:
+#   docker compose run --rm -T control apply - < config.toml
+services:
+  control:
+    image: ghcr.io/pacod22/pacod-gate:latest
+    command: [control]
+    user: "5300:5300"
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["state:/var/lib/pacod-gate"]
+  dns:
+    image: ghcr.io/pacod22/pacod-gate:latest
+    # A second copy of the program with the right to open port 53. "no-new-privileges" would take
+    # this right away; the program sets it itself after the start.
+    entrypoint: [/usr/bin/pacod-gate-dns]
+    command: [dns]
+    user: "5301:5300"
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    volumes: ["state:/var/lib/pacod-gate"]
+volumes:
+  state:

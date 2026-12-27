@@ -1,0 +1,28 @@
+# The program is built, tested and signed before. Here it is only packed, so its bytes stay the same.
+# VERSION and REVISION are set by packaging/build.sh.
+pkgname=pacod-gate
+pkgver=@VERSION@
+pkgrel=@REVISION@
+pkgdesc="DNS security gateway for home and small networks"
+url="https://github.com/pacod22/pacod-gate"
+arch="x86_64 aarch64"
+license="Apache-2.0"
+depends="ca-certificates-bundle openrc"
+pkgusers="pacod-gate pacod-gate-dns"
+pkggroups="pacod-gate"
+install="$pkgname.pre-install $pkgname.pre-upgrade $pkgname.post-upgrade $pkgname.pre-deinstall"
+options="!strip !check !tracedeps"
+
+package() {
+	cd "$startdir"
+	install -Dm755 pacod-gate "$pkgdir"/usr/bin/pacod-gate
+	for role in control dns; do
+		install -Dm755 openrc/pacod-gate-$role "$pkgdir"/etc/init.d/pacod-gate-$role
+	done
+	install -Dm644 openrc/control.confd "$pkgdir"/etc/conf.d/pacod-gate-control
+	install -Dm644 config.example.toml "$pkgdir"/usr/share/pacod-gate/config.example.toml
+	# The same directories as for systemd.
+	grep '^d ' systemd/tmpfiles/pacod-gate.conf | while read -r _ path mode user group _; do
+		install -d -m "$mode" -o "$user" -g "$group" "$pkgdir$path"
+	done
+}

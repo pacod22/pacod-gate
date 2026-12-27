@@ -1,0 +1,12 @@
+# Copy this file, change it, and activate it with:  pacod-gate apply <file>
+
+[server]
+listen = ["0.0.0.0:53", "[::]:53"]
+
+[[upstream]]
+url  = "tls://9.9.9.9"
+name = "dns.quad9.net"
+
+[[upstream]]
+url  = "tls://149.112.112.112"
+name = "dns.quad9.net"

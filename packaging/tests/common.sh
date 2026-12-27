@@ -1,0 +1,71 @@
+# Shared by the tests of the packages. Needs openssl and, as "ask <name>", a way to ask 127.0.0.1.
+fail() { echo "FAILED: $1"; exit 1; }
+# Waits up to 20 seconds.
+until_ok() {
+	what=$1; shift
+	for _ in $(seq 40); do "$@" > /tmp/last 2>&1 && return 0; sleep 0.5; done
+	cat /tmp/last; fail "$what"
+}
+answers() { ask "$1" | grep -q "$2"; }
+
+# A provider of lists on 127.0.0.1:8443, and a configuration that uses it.
+start_provider() {
+	web=$(mktemp -d)
+	chmod 755 "$web"
+	new="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
+	openssl req -x509 $new -days 2 -subj /CN=authority -keyout "$web/ca.key" -out /etc/pacod-gate-test.pem 2>/dev/null
+	openssl req $new -subj /CN=test -keyout "$web/key.pem" -out "$web/request" 2>/dev/null
+	printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > "$web/more"
+	openssl x509 -req -in "$web/request" -CA /etc/pacod-gate-test.pem -CAkey "$web/ca.key" -set_serial 2 \
+		-days 2 -extfile "$web/more" -out "$web/cert.pem" 2>/dev/null
+	chmod 644 /etc/pacod-gate-test.pem
+	echo '||first.example^' > "$web/list.txt"
+	(cd "$web" && exec openssl s_server -quiet -accept 127.0.0.1:8443 -key key.pem \
+		-cert cert.pem -WWW > /dev/null 2>&1) &
+	provider=$!
+	until_ok "provider of lists" sh -c 'openssl s_client -connect 127.0.0.1:8443 < /dev/null'
+	umask 077
+	cat > /root/pacod-gate-test.toml <<'C'
+[server]
+listen = ["127.0.0.1:53"]
+[updates]
+ca_file = "/etc/pacod-gate-test.pem"
+[[upstream]]
+url = "udp://192.0.2.53"
+[[list]]
+name = "test"
+url = "https://127.0.0.1:8443/list.txt"
+action = "block"
+private = true
+[[group]]
+name = "default"
+lists = ["test"]
+[[record]]
+name = "own.example"
+type = "A"
+data = "192.0.2.7"
+C
+	umask 022
+}
+
+# After the first start of the services.
+check_installed() {
+	cmp "$program" /usr/bin/pacod-gate || fail "the program was changed by the package"
+	[ -z "$(find /var/lib/pacod-gate -user root)" ] || fail "files of root in /var/lib/pacod-gate"
+	pacod-gate apply /root/pacod-gate-test.toml || fail "apply"
+	until_ok "own record" answers own.example 192.0.2.7
+	until_ok "blocked name" answers first.example 0.0.0.0
+	[ -z "$(find /var/lib/pacod-gate -user root)" ] || fail "files of root in /var/lib/pacod-gate"
+	until_ok "dns is running" sh -c "pacod-gate status | grep -q 'dns: running'"
+	if pacod-gate status | grep 'protect'; then fail "a protection is missing"; fi
+}
+
+# After an update: the services are new, the configuration is the old one, and lists can be loaded.
+check_updated() {
+	[ "$1" != "$2" ] || fail "the services were not started again"
+	until_ok "own record after the update" answers own.example 192.0.2.7
+	until_ok "blocked name after the update" answers first.example 0.0.0.0
+	echo '||second.example^' >> "$web/list.txt"
+	until_ok "list update after the update" pacod-gate update --confirm
+	until_ok "name from the new list" answers second.example 0.0.0.0
+}

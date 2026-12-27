@@ -1,0 +1,6 @@
+#!/bin/sh
+for role in dns control; do
+	rc-service --quiet --ifstarted pacod-gate-$role stop
+	rc-update --quiet --all del pacod-gate-$role 2>/dev/null
+done
+exit 0

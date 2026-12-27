@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+# "remove" keeps configuration, lists and log. Only "purge" deletes them. The users stay, as Debian
+# recommends, so that their numbers are not given to somebody else.
+if [ "$1" = purge ]; then
+	rm -rf /var/lib/pacod-gate
+fi
+#DEBHELPER#

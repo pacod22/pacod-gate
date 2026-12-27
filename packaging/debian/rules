@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+# The program is built, tested and signed before. Here it is only packed, so its bytes stay the same.
+%:
+	dh $@ --with installsysusers
+
+override_dh_strip override_dh_dwz override_dh_shlibdeps override_dh_strip_nondeterminism:
+
+# After an update the services start again only when the new files are there: DNS is away for a
+# moment only. `control` has to start again, because it may start only the program it knows.
+override_dh_installsystemd:
+	dh_installsystemd --restart-after-upgrade

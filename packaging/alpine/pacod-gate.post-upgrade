@@ -1,0 +1,7 @@
+#!/bin/sh
+# Only services that run are started again. `control` has to, because it may start only the program
+# it knows.
+for role in control dns; do
+	rc-service --quiet --ifstarted pacod-gate-$role restart
+done
+exit 0
