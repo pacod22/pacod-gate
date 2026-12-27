@@ -343,6 +343,52 @@ fn dns_ends_in_order() {
     assert!(text(&world.run(&["log"])).contains(" last.example "));
 }
 
+/// Work package 4.1 with the real processes and, on Linux, inside the sandbox.
+#[test]
+fn encrypted_servers_can_be_used_from_one_moment_to_the_next() {
+    let mut world = World::new();
+    assert!(world.apply(&[], SERVER).status.success());
+    let control = Role::start(&world, CONTROL);
+    control.wait_for("started");
+    let (server, address) = dns(&world);
+    assert_eq!(ask(&address, "one.example"), OPEN);
+    let asked = |world: &World| world.asked.each_ref().map(|count| count.load(Ordering::SeqCst));
+    let [plain, 0] = asked(&world) else { panic!("nothing is encrypted yet") };
+
+    world.upstream = world.secure("lists.example");
+    let output = world.apply(&[], SERVER);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(ask(&address, "one.example"), OPEN);
+    assert_eq!(asked(&world), [plain, 1], "the stored answer came from the old server");
+
+    // The address of the provider is asked for with encryption too.
+    world.page("/a.txt", answer("200 OK", "", "||listed.example^\n"));
+    let output = world.apply(&[("a", &world.url("/a.txt"))], SERVER);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(ask(&address, "listed.example"), BLOCKED);
+    assert_eq!(asked(&world), [plain, 3]);
+    assert!(!text(&world.run(&["status"])).contains("upstream server"));
+
+    world.upstream = world.secure("other.example") + &world.secure("lists.example");
+    assert!(world.apply(&[], SERVER).status.success());
+    assert_eq!(ask(&address, "two.example"), OPEN, "from the second server");
+    assert_eq!(asked(&world), [plain, 4]);
+    let status = text(&world.run(&["status"]));
+    assert!(status.contains("attention: upstream server tls://127.0.0.1:"), "{status}");
+    assert!(status.contains("no safe connection: invalid peer certificate"), "{status}");
+    assert!(get(&world, "/metrics").contains("\npacod_gate_upstream_up{server=\"1\"} 0\n"));
+    server.wait_for("attention: upstream server tls://127.0.0.1:");
+
+    world.upstream = world.secure("other.example");
+    assert!(world.apply(&[], SERVER).status.success());
+    let socket = client(&address);
+    socket.send(&query(&[b"three", b"example"])).expect("sent");
+    let mut reply = [0; 600];
+    receive(&socket, &mut reply).expect("an answer");
+    assert_eq!(reply[3] & 15, 2, "SERVFAIL, and nothing without encryption");
+    assert_eq!(asked(&world), [plain, 4]);
+}
+
 /// Without a protection, `control` needs consent; with it, every thread of both processes has it.
 #[test]
 fn protection_is_complete_or_needs_consent() {

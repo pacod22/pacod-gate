@@ -1,10 +1,10 @@
-use std::net::SocketAddr;
-
 use pacod_gate_policy::{
     Action, BlockAnswer, CompileError, Compiler, Group, MAX_LISTS, RecordData, Rule, SafeSearch, Target, Types, Zone,
 };
 
 use pacod_gate_qlog::Level;
+use pacod_gate_resolver::endpoint::Endpoint;
+use pacod_gate_resolver::upstream::MIXED;
 
 use crate::text::{addresses, block_answer, mac, name, pattern, query_type, server};
 use crate::{Config, Network, Problem};
@@ -13,7 +13,7 @@ use crate::{Config, Network, Problem};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Upstream servers in order of preference.
-    pub upstream: Vec<SocketAddr>,
+    pub upstream: Vec<Endpoint>,
     /// Who may ask; empty for all private networks.
     pub clients: Vec<Network>,
     /// How much of each query is noted.
@@ -39,16 +39,11 @@ impl Config {
         }
         let mut upstream = Vec::new();
         for (number, entry) in (1..).zip(&self.upstream) {
-            let wrong = |what| Problem::new(format!("upstream {number}"), what);
-            let Some((scheme, address)) = entry.url.split_once("://") else {
-                return Err(wrong("the address must look like udp://9.9.9.9"));
-            };
-            match scheme {
-                "udp" => upstream.push(server(address).ok_or_else(|| wrong("it is not an address of a server"))?),
-                // Never a silent fallback to queries that everybody can read.
-                "tls" | "https" | "quic" => return Err(wrong("encrypted servers are not supported yet")),
-                _ => return Err(wrong("the address must look like udp://9.9.9.9")),
-            }
+            upstream.push(entry.endpoint().map_err(|what| Problem::new(format!("upstream {number}"), what))?);
+        }
+        if upstream.iter().any(Endpoint::encrypted) && !upstream.iter().all(Endpoint::encrypted) {
+            // Never a silent fallback to queries that everybody can read.
+            return Err(Problem::new("upstream", MIXED));
         }
         let clients =
             self.server.clients.iter().map(|text| text.parse().map_err(|what| Problem::new("server.clients", what)));

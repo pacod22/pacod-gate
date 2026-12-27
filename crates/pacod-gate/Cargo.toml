@@ -17,6 +17,7 @@ pacod-gate-control.workspace = true
 pacod-gate-dns.workspace = true
 pacod-gate-policy.workspace = true
 pacod-gate-qlog.workspace = true
+pacod-gate-resolver.workspace = true
 pacod-gate-sys.workspace = true
 pacod-gate-wire.workspace = true
 serde.workspace = true

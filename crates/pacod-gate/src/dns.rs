@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 
 use pacod_gate_config::{Config, type_name};
 use pacod_gate_control::{
-    Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top, listen,
+    Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top,
+    UpstreamState, listen,
 };
 use pacod_gate_dns::{Handle, Network, Server, Settings, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
+use pacod_gate_resolver::tls::{self, Roots};
+use pacod_gate_resolver::upstream::Health;
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use pacod_gate_sys::signal::End;
 use pacod_gate_wire::{Header, Name, Question, Records, qtype};
@@ -31,6 +34,8 @@ use crate::Finished;
 const CONNECTIONS: usize = 16;
 /// How long the other side may take to send its message or to take the answer.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How often the state of the upstream servers is looked at, for the journal.
+const LOOK: Duration = Duration::from_secs(5);
 
 /// A version of the configuration, ready for use.
 struct Prepared {
@@ -39,12 +44,13 @@ struct Prepared {
     level: Level,
 }
 
-fn prepare(store: &Store, version: u64) -> Result<Prepared, Box<dyn std::error::Error>> {
+fn prepare(store: &Store, version: u64, roots: Option<Roots>) -> Result<Prepared, Box<dyn std::error::Error>> {
     let (config, policy) = store.version(version)?;
     let found = config.settings()?;
     let mut settings = Settings {
         listen: config.server.listen.clone(),
         upstream: found.upstream,
+        roots,
         cache: config.server.cache_mb as usize * (1 << 20),
         rate: config.server.rate,
         version,
@@ -64,7 +70,9 @@ fn prepare(store: &Store, version: u64) -> Result<Prepared, Box<dyn std::error::
 /// Runs until an error.
 pub fn run(store: Store) -> Finished {
     let version = store.active()?.ok_or("there is no configuration yet; use: pacod-gate apply <file>")?;
-    let Prepared { config, mut settings, level } = prepare(&store, version)?;
+    // Always, because a later version may need them, and then the sandbox does not allow it any more.
+    let roots = tls::roots(None).ok();
+    let Prepared { config, mut settings, level } = prepare(&store, version, roots.clone())?;
     // Before the server: a second process must not take part of the queries.
     let socket = listen(&store.dns_socket(), Access::Group)?;
     let directory = store.log();
@@ -98,6 +106,7 @@ pub fn run(store: Store) -> Finished {
         paused: RefCell::default(),
         start: Instant::now(),
         unprotected,
+        roots,
     };
     let log = role.log.clone();
     let (sender, failed) = oneshot::channel();
@@ -112,6 +121,7 @@ pub fn run(store: Store) -> Finished {
         tokio::select! {
             _ = stop => Ok(()),
             result = failed => Ok(result.map_err(|_| "a thread has stopped")??),
+            result = watch(role.handle.clone()) => result,
             result = serve(socket, Rc::new(role)) => result,
         }
     });
@@ -163,6 +173,8 @@ struct Role {
     start: Instant,
     /// Protections that this system lacks.
     unprotected: Vec<String>,
+    /// The certificate authorities that the system trusted at the start.
+    roots: Option<Roots>,
 }
 
 async fn serve(socket: StdListener, role: Rc<Role>) -> Finished {
@@ -223,10 +235,13 @@ impl Role {
 
     /// Everything is read and checked before anything changes.
     fn activate(&self, version: u64) -> Result<Activated, Box<dyn std::error::Error>> {
-        let Prepared { config, mut settings, level } = prepare(&self.store, version)?;
-        self.groups.replace(groups(&config));
+        let Prepared { config, mut settings, level } = prepare(&self.store, version, self.roots.clone())?;
+        let old = self.groups.replace(groups(&config));
         settings.paused = self.paused_numbers();
-        self.handle.activate(&settings);
+        if let Err(error) = self.handle.activate(&settings) {
+            self.groups.replace(old);
+            return Err(error.into());
+        }
         self.log.configure(level, config.log.days, u64::from(config.log.max_mb) << 20);
         self.now.replace(Fixed::new(&config));
         eprintln!("pacod-gate dns: uses version {version}");
@@ -291,6 +306,7 @@ impl Role {
             paused: paused.map(|(name, until)| (name.clone(), left(until))).collect(),
             restart: self.restart(),
             unprotected: self.unprotected.clone(),
+            upstream: self.handle.health().into_iter().map(upstream).collect(),
         }
     }
 
@@ -330,6 +346,40 @@ impl Role {
             code: header.map(|header| header.rcode()),
             answer: records(&found.answer),
         })
+    }
+}
+
+fn upstream(health: Health) -> UpstreamState {
+    UpstreamState {
+        server: health.server,
+        works: health.works,
+        since: health.trouble.as_ref().map(|trouble| trouble.since.elapsed().as_secs()),
+        problem: health.trouble.map(|trouble| trouble.reason),
+    }
+}
+
+/// Tells the journal when an upstream server stops working and when it works again.
+async fn watch(handle: Handle) -> Finished {
+    let mut told: Vec<(String, Instant)> = Vec::new();
+    loop {
+        tokio::time::sleep(LOOK).await;
+        for health in handle.health() {
+            let before = told.iter().position(|(server, _)| *server == health.server);
+            match (health.trouble, before) {
+                (Some(trouble), before) if !health.works => {
+                    if before.is_none_or(|at| told[at].1 != trouble.since) {
+                        eprintln!("pacod-gate dns: attention: upstream server {}: {}", health.server, trouble.reason);
+                        told.retain(|(server, _)| *server != health.server);
+                        told.push((health.server, trouble.since));
+                    }
+                }
+                (_, Some(at)) => {
+                    eprintln!("pacod-gate dns: upstream server {} works again", health.server);
+                    told.swap_remove(at);
+                }
+                _ => {}
+            }
+        }
     }
 }
 

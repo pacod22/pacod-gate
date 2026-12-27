@@ -39,7 +39,7 @@ fn policy(group: Group, fill: impl FnOnce(&mut Compiler)) -> Arc<Policy> {
 fn settings(upstream: &Fake, policy: Option<Arc<Policy>>) -> Settings {
     Settings {
         listen: vec!["127.0.0.1:0".parse().expect("an address")],
-        upstream: vec![upstream.address],
+        upstream: vec![upstream.address.into()],
         rate: 0,
         policy,
         ..Settings::default()
@@ -342,10 +342,10 @@ fn a_zone_that_also_exists_on_the_internet_shows_its_public_side() {
     assert_eq!(content(&ask(&server, "app.corp.example", 1)).1[0].1, "198.51.100.1");
     assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.1");
     // Other groups: the public answer in the cache is not theirs.
-    server.handle().activate(&settings(&public, Some(make(0b01))));
+    server.handle().activate(&settings(&public, Some(make(0b01)))).expect("possible");
     assert_eq!(content(&ask(&server, "app.corp.example", 1)).1[0].1, "192.0.2.4");
     assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.2");
-    server.handle().activate(&settings(&public, Some(make(0b10))));
+    server.handle().activate(&settings(&public, Some(make(0b10)))).expect("possible");
     assert_eq!(content(&ask(&server, "x.corp.example", 1)).1[0].1, "198.51.100.1");
 }
 
@@ -395,7 +395,7 @@ fn the_log_names_status_and_cause() {
     });
     let server = Server::start(&Settings {
         listen: vec!["127.0.0.1:0".parse().expect("an address")],
-        upstream: vec![fake.address],
+        upstream: vec![fake.address.into()],
         policy: Some(filled),
         log: Some(log.clone()),
         // One query gets no answer. With two threads, the next one could overtake it in the log.
@@ -502,7 +502,7 @@ fn an_explanation_agrees_with_answer_and_log() {
         if paused {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
             settings.paused = vec![(0, until)];
-            handle.activate(&settings);
+            handle.activate(&settings).expect("possible");
         }
         for text in names {
             for qtype in [1, 28, 65] {
@@ -519,7 +519,7 @@ fn an_explanation_agrees_with_answer_and_log() {
     }
     // What blocks a name behind a CNAME record, and what does not count.
     settings.paused.clear();
-    handle.activate(&settings);
+    handle.activate(&settings).expect("possible");
     let step = |text| explain(text, 1).steps.pop().expect("a step");
     let last = step("to-listed--example.example");
     assert_eq!((last.name, last.overruled), (name("listed.example"), false));
@@ -581,9 +581,9 @@ fn servers_networks_and_limit_change_without_a_restart() {
     let handle = server.handle();
     let get = || content(&ask(&server, "www.example", 1)).1[0].1.clone();
     assert_eq!(get(), "198.51.100.1");
-    handle.activate(&settings(&one, None));
+    handle.activate(&settings(&one, None)).expect("possible");
     assert_eq!((get().as_str(), one.udp.load(Ordering::SeqCst)), ("198.51.100.1", 1), "the cache stays");
-    handle.activate(&settings(&two, None));
+    handle.activate(&settings(&two, None)).expect("possible");
     assert_eq!(get(), "198.51.100.2", "the cache was filled by the other server");
 
     let silent = |server: &Server| {
@@ -594,9 +594,9 @@ fn servers_networks_and_limit_change_without_a_restart() {
     };
     assert!(!silent(&server));
     let only = Network::new([192, 0, 2, 0].into(), 24).expect("valid");
-    handle.activate(&Settings { clients: vec![only], ..settings(&two, None) });
+    handle.activate(&Settings { clients: vec![only], ..settings(&two, None) }).expect("possible");
     assert!(silent(&server), "this client may not ask any more");
-    handle.activate(&Settings { rate: 1, workers: 1, ..settings(&two, None) });
+    handle.activate(&Settings { rate: 1, workers: 1, ..settings(&two, None) }).expect("possible");
     let answered = (0..12).filter(|_| !silent(&server)).count();
     assert!((1..12).contains(&answered), "{answered}");
 }

@@ -148,14 +148,7 @@ pub fn query_type(text: &str) -> Option<u16> {
     })
 }
 
-/// An upstream server or the server of a zone; port 53 if none is given.
+/// The server of a zone; port 53 if none is given.
 pub(crate) fn server(text: &str) -> Option<SocketAddr> {
-    let found = match text.parse::<IpAddr>() {
-        Ok(address) => SocketAddr::new(address, 53),
-        Err(_) => match text.strip_prefix('[').and_then(|text| text.strip_suffix(']')) {
-            Some(address) => SocketAddr::new(address.parse::<Ipv6Addr>().ok()?.into(), 53),
-            None => text.parse().ok()?,
-        },
-    };
-    (found.port() != 0 && !found.ip().is_unspecified() && !found.ip().is_multicast()).then_some(found)
+    pacod_gate_resolver::endpoint::address(text, 53)
 }

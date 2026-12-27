@@ -11,8 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route, Target};
 use pacod_gate_qlog::{self as qlog, Log, Status};
+use pacod_gate_resolver::endpoint::Endpoint;
 use pacod_gate_resolver::forward::Forwarder;
-use pacod_gate_resolver::upstream::{Ask, Reply, Upstream};
+use pacod_gate_resolver::tls::Roots;
+use pacod_gate_resolver::upstream::{Ask, Health, Reply, Upstream};
 use pacod_gate_sys::neighbour::Neighbours;
 use pacod_gate_sys::socket::{self, Batch, Peer, RECEIVE, SEND};
 use pacod_gate_wire::{Builder, Error, HEADER, Header, MAX_CHAIN, MAX_MESSAGE, Name, Query, qtype, rcode};
@@ -52,7 +54,9 @@ pub struct Settings {
     /// Addresses to listen on, UDP and TCP.
     pub listen: Vec<SocketAddr>,
     /// Upstream servers in order of preference.
-    pub upstream: Vec<SocketAddr>,
+    pub upstream: Vec<Endpoint>,
+    /// The certificate authorities that the system trusts.
+    pub roots: Option<Roots>,
     /// Who may ask. Queries from elsewhere get no answer.
     pub clients: Vec<Network>,
     /// Memory for stored answers, in bytes.
@@ -77,6 +81,7 @@ impl Default for Settings {
         Settings {
             listen: Vec::new(),
             upstream: Vec::new(),
+            roots: None,
             clients: Network::private(),
             cache: 4 << 20,
             rate: 1000,
@@ -162,10 +167,17 @@ pub struct Explanation {
 
 impl Handle {
     /// Uses other settings from the next query on. Queries in progress are not disturbed. Addresses
-    /// to listen on, memory and threads stay as they are, and the log too.
-    pub fn activate(&self, settings: &Settings) {
-        self.forwarder.replace(&settings.upstream);
+    /// to listen on, memory and threads stay as they are, and the log too. After an error, a text for
+    /// administrators, nothing has changed.
+    pub fn activate(&self, settings: &Settings) -> Result<(), String> {
+        self.forwarder.replace(&settings.upstream, settings.roots.as_ref())?;
         self.active.send_replace(Active::new(settings));
+        Ok(())
+    }
+
+    /// How the upstream servers are doing.
+    pub fn health(&self) -> Vec<Health> {
+        self.forwarder.health()
     }
 
     /// Stops blocking for these groups until the given moments, and for no others.
@@ -235,7 +247,8 @@ impl Handle {
 impl Server {
     /// Opens all sockets and starts the threads.
     pub fn start(settings: &Settings) -> io::Result<Server> {
-        let forwarder = Arc::new(Forwarder::new(settings.cache, Upstream::new(settings.upstream.iter().copied())));
+        let upstream = Upstream::new(&settings.upstream, settings.roots.as_ref()).map_err(io::Error::other)?;
+        let forwarder = Arc::new(Forwarder::new(settings.cache, upstream));
         let (stop, stopped) = watch::channel(());
         let (active, _) = watch::channel(Active::new(settings));
         let handle = Handle { active, forwarder };
@@ -912,7 +925,7 @@ mod tests {
             let length = builder.finish();
             upstream.send_to(&answer[..length], client).expect("sent");
         });
-        let forwarder = Arc::new(Forwarder::new(1 << 20, Upstream::new([address])));
+        let forwarder = Arc::new(Forwarder::new(1 << 20, Upstream::plain(address)));
         let directory = std::env::temp_dir().join("pacod-gate-log-that-does-not-exist");
         let log = Log::start(qlog::Settings { directory, level: qlog::Level::Full, days: 1, limit: 1 << 20 });
         let log = log.expect("started");

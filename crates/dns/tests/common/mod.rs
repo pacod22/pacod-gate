@@ -102,7 +102,7 @@ pub fn write_tcp(stream: &mut TcpStream, message: &[u8]) {
 pub fn server(upstream: &[&Fake]) -> Server {
     Server::start(&Settings {
         listen: vec!["127.0.0.1:0".parse().expect("an address")],
-        upstream: upstream.iter().map(|fake| fake.address).collect(),
+        upstream: upstream.iter().map(|fake| fake.address.into()).collect(),
         rate: 0,
         ..Settings::default()
     })

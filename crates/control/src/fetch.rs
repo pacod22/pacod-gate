@@ -2,10 +2,9 @@
 
 use std::future::poll_fn;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::body::Body;
@@ -13,11 +12,10 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri, header};
 use pacod_gate_policy::is_public;
+use pacod_gate_resolver::tls;
 use pacod_gate_resolver::upstream::{Ask, Upstream};
 use pacod_gate_wire::{Header, Name, Question, Records, qtype};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -32,21 +30,13 @@ const PAUSE: Duration = Duration::from_secs(30);
 const TOTAL: Duration = Duration::from_secs(900);
 /// Longest value that is kept to ask for changes only.
 const MAX_MARK: usize = 1024;
-/// Where systems keep the certificate authorities they trust.
-pub(crate) const ROOTS: [&str; 4] = [
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-];
-
 /// What to load.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Order {
     /// The address, starting with `https://`.
     pub url: String,
     /// The servers that know the address of the host.
-    pub resolvers: Vec<SocketAddr>,
+    pub resolvers: Vec<pacod_gate_config::Upstream>,
     /// The certificate authorities; without it, those of the system.
     pub ca_file: Option<PathBuf>,
     /// The host may be in a private network.
@@ -84,8 +74,12 @@ pub fn fetch(order: &Order, out: &mut impl Write) -> Result<Fetched, String> {
 }
 
 async fn run(order: &Order, out: &mut impl Write) -> Result<Fetched, String> {
-    let tls = TlsConnector::from(Arc::new(tls(order.ca_file.as_deref())?));
-    let upstream = Upstream::new(order.resolvers.iter().copied());
+    let roots = tls::roots(order.ca_file.as_deref()).map_err(|error| format!("{error}; see updates.ca_file"))?;
+    let tls = TlsConnector::from(tls::client(roots.clone(), &[])?);
+    let resolvers = order.resolvers.iter().map(pacod_gate_config::Upstream::endpoint).collect::<Result<Vec<_>, _>>()?;
+    // An own file is only for the providers of lists.
+    let system = if order.ca_file.is_some() { tls::roots(None).ok() } else { Some(roots) };
+    let upstream = Upstream::new(&resolvers, system.as_ref())?;
     let mut uri: Uri = order.url.parse().map_err(|_| "the address is wrong")?;
     for _ in 0..=REDIRECTS {
         let mut response = request(order, &uri, &tls, &upstream).await?;
@@ -232,25 +226,4 @@ async fn copy(body: &mut hyper::body::Incoming, limit: u64, out: &mut impl Write
         out.write_all(&data).map_err(|error| format!("the file cannot be stored: {error}"))?;
     }
     out.flush().map_err(|error| format!("the file cannot be stored: {error}"))
-}
-
-/// TLS 1.2 or 1.3; certificates are always checked.
-fn tls(ca_file: Option<&Path>) -> Result<ClientConfig, String> {
-    let system = || ROOTS.iter().map(Path::new).find(|path| path.exists());
-    let path =
-        ca_file.or_else(system).ok_or("the system has no file with certificate authorities; set updates.ca_file")?;
-    let wrong = |what: String| format!("{}: {what}", path.display());
-    let mut roots = RootCertStore::empty();
-    for certificate in CertificateDer::pem_file_iter(path).map_err(|error| wrong(error.to_string()))? {
-        // The file of a system may contain some that rustls does not understand.
-        roots.add_parsable_certificates([certificate.map_err(|error| wrong(error.to_string()))?]);
-    }
-    if roots.is_empty() {
-        return Err(wrong("it contains no certificate authority".into()));
-    }
-    #[expect(deprecated, reason = "only for its lack of post-quantum algorithms; see docs/adr/0017")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
-    let config = config.map_err(|error| error.to_string())?.with_root_certificates(roots);
-    Ok(config.with_no_client_auth())
 }

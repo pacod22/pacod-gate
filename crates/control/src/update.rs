@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pacod_gate_config::{Config, List};
+use pacod_gate_config::{Config, List, MAX_CONFIG};
 use pacod_gate_lists::Reason;
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use serde::de::DeserializeOwned;
@@ -186,7 +186,7 @@ impl<'a> Updater<'a> {
         let old = self.store.copy(&list.name).filter(|copy| copy.url == list.url);
         let order = Order {
             url: list.url.clone(),
-            resolvers: config.settings().map_err(|error| error.to_string())?.upstream,
+            resolvers: config.upstream.clone(),
             ca_file: config.updates.ca_file.clone(),
             private: list.private,
             marks: old.as_ref().map(|copy| copy.marks.clone()).unwrap_or_default(),
@@ -266,10 +266,10 @@ struct Parsed {
 /// The process that downloads: reads an [`Order`] from `input` and writes the file to `output`.
 /// Returns the answer for the parent.
 pub fn fetch_list(input: impl Read, output: impl Write) -> Result<String, String> {
-    let order: Order = serde_json::from_reader(input.take(MAX_ANSWER)).map_err(|error| error.to_string())?;
+    let order: Order = serde_json::from_reader(input.take(2 * MAX_CONFIG as u64)).map_err(|error| error.to_string())?;
     // Only what this one file needs. If the system cannot do it, `control` has asked for consent.
     let own = order.ca_file.iter().map(PathBuf::as_path);
-    let read: Vec<&Path> = own.chain(crate::fetch::ROOTS.iter().map(Path::new)).collect();
+    let read: Vec<&Path> = own.chain(pacod_gate_resolver::tls::ROOTS.iter().map(Path::new)).collect();
     protect(&read, Calls::Fetch)?;
     let mut output = BufWriter::with_capacity(64 << 10, output);
     let fetched = crate::fetch::fetch(&order, &mut output)?;

@@ -13,7 +13,13 @@ workspace = true
 
 [dependencies]
 pacod-gate-wire.workspace = true
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+rustls.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 pacod-gate-sys = { workspace = true, features = ["counting-allocator"] }
+rcgen.workspace = true

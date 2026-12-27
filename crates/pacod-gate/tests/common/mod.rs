@@ -26,6 +26,12 @@ pub struct World {
     web: SocketAddr,
     pages: Pages,
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// The part of the configuration with the upstream servers.
+    pub upstream: String,
+    /// The DNS server with encryption.
+    secure: SocketAddr,
+    /// Queries that arrived without and with encryption.
+    pub asked: Arc<[AtomicU32; 2]>,
 }
 
 impl World {
@@ -58,6 +64,7 @@ impl World {
         let web = listener.local_addr().expect("an address");
         let (pages, requests): (Pages, Arc<Mutex<Vec<String>>>) = Default::default();
         let (shown, seen, tls) = (pages.clone(), requests.clone(), Arc::new(tls));
+        let secure_tls = tls.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (shown, seen, tls) = (shown.clone(), seen.clone(), tls.clone());
@@ -83,24 +90,47 @@ impl World {
             }
         });
 
+        let asked: Arc<[AtomicU32; 2]> = Arc::default();
         let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
         let dns = socket.local_addr().expect("an address");
+        let count = asked.clone();
         thread::spawn(move || {
             let mut buffer = [0; 1500];
             while let Ok((length, client)) = socket.recv_from(&mut buffer) {
-                let query = Query::parse(&buffer[..length]).expect("valid");
-                let mut out = [0; 600];
-                let question = &buffer[HEADER..query.question.end];
-                let mut builder = Builder::new(&mut out, query.header.id, 0x8180, question).expect("room");
-                if query.question.qtype == 1 {
-                    let address = |data: &mut Builder| data.bytes(&[127, 0, 0, 1]);
-                    builder.record(1, &query.question.name, 1, 1, 300, address).expect("room");
-                }
-                let length = builder.finish();
-                socket.send_to(&out[..length], client).expect("sent");
+                count[0].fetch_add(1, Ordering::SeqCst);
+                socket.send_to(&dns_answer(&buffer[..length]), client).expect("sent");
             }
         });
-        World { place, dns, web, pages, requests }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a socket");
+        let secure = listener.local_addr().expect("an address");
+        let count = asked.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (count, tls) = (count.clone(), secure_tls.clone());
+                thread::spawn(move || {
+                    let connection = rustls::ServerConnection::new(tls).expect("a connection");
+                    let mut stream = rustls::StreamOwned::new(connection, stream);
+                    let mut length = [0; 2];
+                    while stream.read_exact(&mut length).is_ok() {
+                        let mut query = vec![0; u16::from_be_bytes(length).into()];
+                        stream.read_exact(&mut query).expect("a whole query");
+                        count[1].fetch_add(1, Ordering::SeqCst);
+                        let answer = dns_answer(&query);
+                        let framed = [&(answer.len() as u16).to_be_bytes()[..], &answer].concat();
+                        stream.write_all(&framed).expect("sent");
+                        stream.flush().expect("sent");
+                    }
+                });
+            }
+        });
+        let upstream = format!("[[upstream]]\nurl = \"udp://{dns}\"\n");
+        World { place, dns, web, pages, requests, upstream, secure, asked }
+    }
+
+    /// An entry for the encrypted DNS server, which has a certificate for `lists.example`.
+    pub fn secure(&self, name: &str) -> String {
+        let ca = fs::read_to_string(self.place.join("ca.pem")).expect("text");
+        format!("[[upstream]]\nurl = \"tls://{}\"\nname = \"{name}\"\nca = \"\"\"\n{ca}\"\"\"\n", self.secure)
     }
 
     pub fn store(&self) -> Store {
@@ -119,11 +149,8 @@ impl World {
 
     /// Applies a configuration with these lists.
     pub fn apply(&self, lists: &[(&str, &str)], more: &str) -> Output {
-        let mut text = format!(
-            "[[upstream]]\nurl = \"udp://{}\"\n[updates]\nca_file = \"{}\"\n{more}\n",
-            self.dns,
-            self.place.join("ca.pem").display()
-        );
+        let mut text =
+            format!("{}[updates]\nca_file = \"{}\"\n{more}\n", self.upstream, self.place.join("ca.pem").display());
         let mut names = Vec::new();
         for (name, url) in lists {
             let private = if url.contains("public") { "" } else { "private = true\n" };
@@ -150,6 +177,20 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.place);
     }
+}
+
+/// Knows one address for every name.
+fn dns_answer(message: &[u8]) -> Vec<u8> {
+    let query = Query::parse(message).expect("valid");
+    let mut out = [0; 600];
+    let question = &message[HEADER..query.question.end];
+    let mut builder = Builder::new(&mut out, query.header.id, 0x8180, question).expect("room");
+    if query.question.qtype == 1 {
+        let address = |data: &mut Builder| data.bytes(&[127, 0, 0, 1]);
+        builder.record(1, &query.question.name, 1, 1, 300, address).expect("room");
+    }
+    let length = builder.finish();
+    out[..length].to_vec()
 }
 
 pub fn answer(status: &str, headers: &str, body: &str) -> Vec<u8> {

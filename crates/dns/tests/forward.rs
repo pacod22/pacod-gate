@@ -159,7 +159,7 @@ fn strangers_get_no_answer_and_floods_are_limited() {
     let fake = upstream(|query, _| vec![answer(query, 1, 300, 0x8180)]);
     let settings = |clients: &str, rate| Settings {
         listen: vec!["127.0.0.1:0".parse().expect("an address")],
-        upstream: vec![fake.address],
+        upstream: vec![fake.address.into()],
         clients: vec![clients.parse().expect("a network")],
         rate,
         workers: 1,

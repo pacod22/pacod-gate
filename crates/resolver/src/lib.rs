@@ -2,6 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+mod doh;
+mod dot;
+pub mod endpoint;
 pub mod forward;
+mod link;
 mod random;
+pub mod tls;
 pub mod upstream;

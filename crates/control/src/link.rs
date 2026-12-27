@@ -98,6 +98,21 @@ pub struct State {
     pub restart: Vec<String>,
     /// Protections that the system lacks.
     pub unprotected: Vec<String>,
+    /// The upstream servers in order of preference.
+    pub upstream: Vec<UpstreamState>,
+}
+
+/// How an upstream server is doing.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct UpstreamState {
+    /// Its address.
+    pub server: String,
+    /// Whether it works, as far as anybody knows.
+    pub works: bool,
+    /// The last problem, also if it is over.
+    pub problem: Option<String>,
+    /// Seconds since that problem began.
+    pub since: Option<u64>,
 }
 
 /// The most frequent names and clients since the start of the DNS process.

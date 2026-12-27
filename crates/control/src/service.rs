@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::answers::{Failure, Line, ListStatus, Reason, Status};
 use crate::call::{Call, Search};
-use crate::link::{LinkError, Request, State, Top};
+use crate::link::{LinkError, Request, State, Top, UpstreamState};
 use crate::store::{Error, Store};
 use crate::update::Updater;
 
@@ -129,6 +129,10 @@ impl Service {
             }
             messages.extend(dns.restart.iter().map(|what| format!("{what} is used only after a restart of dns")));
             messages.extend(dns.unprotected.iter().map(|what| format!("dns runs without {what}")));
+            for server in dns.upstream.iter().filter(|server| !server.works) {
+                let problem = server.problem.as_deref().unwrap_or("it does not work");
+                messages.push(format!("upstream server {}: {problem}", server.server));
+            }
             if dns.failing {
                 messages.push("the query log cannot be written".into());
             }
@@ -179,6 +183,12 @@ impl Service {
             metric("dns_config_version", "gauge", "Version that the DNS process uses.", &one(dns.version));
             metric("policy_names", "gauge", "Different names in the policy.", &one(dns.names as u64));
             metric("paused_groups", "gauge", "Groups for which nothing is blocked.", &one(dns.paused.len() as u64));
+            // By position, so that no address leaves the gateway this way.
+            let server = |(number, server): (usize, &UpstreamState)| {
+                (format!("{{server=\"{number}\"}}"), u8::from(server.works).to_string())
+            };
+            let servers: Vec<_> = (1..).zip(&dns.upstream).map(server).collect();
+            metric("upstream_up", "gauge", "Whether an upstream server works.", &servers);
             metric("log_skipped_total", "counter", "Queries that are missing in the log.", &one(dns.skipped));
             metric("log_failing", "gauge", "Whether the log cannot be written.", &one(dns.failing.into()));
         }

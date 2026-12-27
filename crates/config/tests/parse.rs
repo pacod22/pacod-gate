@@ -73,7 +73,10 @@ to           = "wiki.home.arpa"
 #[test]
 fn a_full_file_is_understood() {
     let config = Config::parse(FULL).expect("correct");
-    assert_eq!(config.settings().expect("correct").upstream, ["9.9.9.9:53".parse().expect("an address")]);
+    assert_eq!(
+        config.settings().expect("correct").upstream,
+        ["9.9.9.9:53".parse::<std::net::SocketAddr>().expect("an address").into()]
+    );
     assert_eq!(config.warnings().iter().map(ToString::to_string).collect::<Vec<_>>().len(), 1, "host name and zone");
 }
 
@@ -94,7 +97,9 @@ fn mistakes_are_found_and_named() {
         ("[server]\nlisten = []".into(), "server.listen"),
         ("[server]\nclients = [\"192.168.1.1/24\"]".into(), "server.clients: the address has bits after"),
         ("[server]\ncache_mb = 0".into(), "server.cache_mb"),
-        ("[[upstream]]\nurl = \"tls://9.9.9.9\"".into(), "upstream 1: encrypted servers"),
+        ("[[upstream]]\nurl = \"tls://dns.quad9.net\"".into(), "upstream 1: it is not the IP address"),
+        ("[[upstream]]\nurl = \"tls://9.9.9.9\"\nca = \"x\"".into(), "upstream 1: ca contains no"),
+        ("[[upstream]]\nurl = \"udp://9.9.9.9\"\n[[upstream]]\nurl = \"tls://9.9.9.9\"".into(), "without encryption"),
         ("[[upstream]]\nurl = \"9.9.9.9\"".into(), "upstream 1"),
         ("[[upstream]]\nurl = \"udp://0.0.0.0\"".into(), "upstream 1"),
         (group("lists = [\"x\"]"), "group g: there is no list \"x\""),

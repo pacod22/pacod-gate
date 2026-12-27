@@ -8,7 +8,9 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use crate::cache::{Cache, Hit, Key};
-use crate::upstream::{Ask, Reply, Upstream};
+use crate::endpoint::Endpoint;
+use crate::tls::Roots;
+use crate::upstream::{Ask, Health, Reply, Upstream};
 
 /// Ended answers may be used for a day while no server answers (RFC 8767).
 const STALE: u32 = 86_400;
@@ -41,14 +43,20 @@ impl Forwarder {
     }
 
     /// Asks other upstream servers from now on. Stored answers are forgotten, because the new servers
-    /// may answer differently on purpose. Does nothing if the servers are the same.
-    pub fn replace(&self, servers: &[SocketAddr]) {
+    /// may answer differently on purpose. Does nothing if the servers are the same or cannot be used.
+    pub fn replace(&self, servers: &[Endpoint], roots: Option<&Roots>) -> Result<(), String> {
         let mut upstream = self.upstream.write().unwrap_or_else(PoisonError::into_inner);
-        if !upstream.servers().eq(servers.iter().copied()) {
-            *upstream = Arc::new(Upstream::new(servers.iter().copied()));
+        if !upstream.servers().eq(servers) {
+            *upstream = Arc::new(Upstream::new(servers, roots)?);
             // While nobody can store an answer; see `ask`.
             self.cache.clear();
         }
+        Ok(())
+    }
+
+    /// How the upstream servers are doing.
+    pub fn health(&self) -> Vec<Health> {
+        self.upstream.read().unwrap_or_else(PoisonError::into_inner).health()
     }
 
     /// The number of a server for single domains. Allocates only for a new one.
@@ -62,7 +70,7 @@ impl Forwarder {
         }
         let mut others = self.others.write().unwrap_or_else(PoisonError::into_inner);
         if number(&others).is_none() && others.len() < usize::from(u16::MAX) {
-            others.push((server, Arc::new(Upstream::new([server]))));
+            others.push((server, Arc::new(Upstream::plain(server))));
         }
         number(&others)
     }

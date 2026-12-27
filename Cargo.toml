@@ -23,6 +23,10 @@ pacod-gate-sys = { path = "crates/sys" }
 pacod-gate-wire = { path = "crates/wire" }
 # Pinned exactly: PLAN.md, "Technology choices".
 domain = { version = "=0.13.1", default-features = false, features = ["std"] }
+# The types in the interface of `h2`; `hyper` uses the same ones.
+bytes = "1"
+h2 = "0.4.21"
+http = "1"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
 landlock = "0.4.8"
 libc = "0.2.192"

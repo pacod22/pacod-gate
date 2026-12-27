@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
-use serde::Deserialize;
+use pacod_gate_resolver::endpoint::Endpoint;
+use serde::{Deserialize, Serialize};
 
 use crate::{MAX_CONFIG, Problem, contains_secret};
 
@@ -102,11 +103,22 @@ impl Default for Updates {
 }
 
 /// `[[upstream]]`
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
-    /// For example `udp://9.9.9.9`.
+    /// For example `tls://9.9.9.9`, `https://9.9.9.9/dns-query` or `udp://9.9.9.9`.
     pub url: String,
+    /// The name in the certificate of an encrypted server; without it, the address must be there.
+    pub name: Option<String>,
+    /// The certificate authorities of an own server, as PEM text. They replace those of the system.
+    pub ca: Option<String>,
+}
+
+impl Upstream {
+    /// How the server is reached.
+    pub fn endpoint(&self) -> Result<Endpoint, &'static str> {
+        Endpoint::parse(&self.url, self.name.as_deref(), self.ca.as_deref())
+    }
 }
 
 /// `[[group]]`
