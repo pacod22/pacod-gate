@@ -236,6 +236,10 @@ version = "0.1.0"
 [[package]]
 name = "pacod-gate-lists"
 version = "0.1.0"
+dependencies = [
+ "pacod-gate-wire",
+ "proptest",
+]
 
 [[package]]
 name = "pacod-gate-policy"
