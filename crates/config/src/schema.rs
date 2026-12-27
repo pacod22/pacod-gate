@@ -106,7 +106,7 @@ impl Default for Updates {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
-    /// For example `tls://9.9.9.9`, `https://9.9.9.9/dns-query` or `udp://9.9.9.9`.
+    /// For example `tls://9.9.9.9`, `https://9.9.9.9/dns-query`, `quic://9.9.9.9` or `udp://9.9.9.9`.
     pub url: String,
     /// The name in the certificate of an encrypted server; without it, the address must be there.
     pub name: Option<String>,

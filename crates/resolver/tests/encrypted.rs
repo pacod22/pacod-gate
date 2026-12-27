@@ -24,9 +24,10 @@ const PATH: &str = "/dns-query";
 enum Kind {
     Tls,
     Https,
+    Quic,
 }
 
-const KINDS: [Kind; 2] = [Kind::Tls, Kind::Https];
+const KINDS: [Kind; 3] = [Kind::Tls, Kind::Https, Kind::Quic];
 
 /// What the server does with a query.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,6 +119,16 @@ impl Fake {
             .expect("a port that is free for both");
         let address = listener.local_addr().expect("an address");
         let seen: Arc<Seen> = Arc::default();
+        if kind == Kind::Quic {
+            let (tcp, shared) = (seen.clone(), seen.clone());
+            thread::spawn(move || {
+                while listener.accept().is_ok() {
+                    tcp.plain.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            thread::spawn(move || runtime().block_on(quic_server(udp, tls, shared)));
+            return Fake { kind, address, seen };
+        }
         let plain = seen.clone();
         thread::spawn(move || {
             while udp.recv(&mut [0; 1500]).is_ok() {
@@ -144,6 +155,7 @@ impl Fake {
                         match kind {
                             Kind::Tls => tls_connection(stream, &seen).await,
                             Kind::Https => https_connection(stream, &seen).await,
+                            Kind::Quic => unreachable!("has no TCP"),
                         }
                     });
                 }
@@ -160,6 +172,7 @@ impl Fake {
         let url = match self.kind {
             Kind::Tls => format!("tls://{}", self.address),
             Kind::Https => format!("https://{}{PATH}", self.address),
+            Kind::Quic => format!("quic://{}", self.address),
         };
         Endpoint::parse(&url, name, Some(&authority.pem)).expect("correct")
     }
@@ -179,7 +192,11 @@ impl Fake {
 }
 
 fn protocols(kind: Kind) -> &'static [&'static [u8]] {
-    if kind == Kind::Https { &[b"h2"] } else { &[] }
+    match kind {
+        Kind::Tls => &[],
+        Kind::Https => &[b"h2"],
+        Kind::Quic => &[b"doq"],
+    }
 }
 
 impl Seen {
@@ -286,6 +303,56 @@ async fn https_connection(stream: Stream, seen: &Seen) {
             answer.await;
             connection.graceful_shutdown();
             continue;
+        }
+        tokio::spawn(answer);
+    }
+}
+
+async fn quic_server(udp: UdpSocket, tls: rustls::ServerConfig, seen: Arc<Seen>) {
+    let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("TLS 1.3");
+    let config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+    let runtime = Arc::new(quinn::TokioRuntime);
+    let endpoint = quinn::Endpoint::new(Default::default(), Some(config), udp, runtime).expect("a server");
+    while let Some(incoming) = endpoint.accept().await {
+        seen.connections.fetch_add(1, Ordering::SeqCst);
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            if let Ok(connection) = incoming.await {
+                quic_connection(connection, &seen).await;
+            }
+        });
+    }
+}
+
+async fn quic_connection(connection: quinn::Connection, seen: &Seen) {
+    let mut silent = Vec::new();
+    while let Ok((mut send, mut receive)) = connection.accept_bi().await {
+        // The client must end its side of the stream.
+        let query = receive.read_to_end(1000).await.expect("a whole query");
+        assert_eq!(usize::from(u16::from_be_bytes([query[0], query[1]])), query.len() - 2);
+        let query = query[2..].to_vec();
+        assert_eq!(query[..2], [0, 0], "the ID");
+        let act = seen.next(&query);
+        if act == Act::Silence || !silent.is_empty() {
+            silent.push((send, receive));
+            continue;
+        }
+        if act == Act::Close {
+            return connection.close(0u32.into(), b"");
+        }
+        let answer = async move {
+            if let Act::Late(time) = act {
+                tokio::time::sleep(Duration::from_millis(time)).await;
+            }
+            let answer = reply(&query, act);
+            let framed = [&(answer.len() as u16).to_be_bytes()[..], &answer].concat();
+            let _ = send.write_all(&framed).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+        };
+        if act == Act::AnswerAndClose {
+            answer.await;
+            return connection.close(0u32.into(), b"");
         }
         tokio::spawn(answer);
     }
@@ -458,7 +525,7 @@ fn without_a_safe_server_there_is_no_answer() {
 #[test]
 fn a_server_without_encryption_is_noticed() {
     let authority = Authority::new();
-    for kind in KINDS {
+    for kind in [Kind::Tls, Kind::Https] {
         // Speaks first, like a server for mail.
         let listener = TcpListener::bind("127.0.0.1:0").expect("a socket");
         let address = listener.local_addr().expect("an address");
@@ -477,16 +544,43 @@ fn a_server_without_encryption_is_noticed() {
     }
 }
 
+/// Something that never answers takes only a part of the time that a client waits.
 #[test]
-fn https_needs_http2() {
+fn a_dead_server_leads_to_the_next_one() {
     let authority = Authority::new();
-    for protocols in [&[][..], &[&b"http/1.1"[..]]] {
-        let bad = Fake::with(Kind::Https, authority.server(&[NAME], false, protocols));
-        let good = Fake::new(Kind::Https, &authority);
+    let (tcp, udp) = (TcpListener::bind("127.0.0.1:0").expect("a socket"), UdpSocket::bind("127.0.0.1:0"));
+    let (tcp_address, udp) = (tcp.local_addr().expect("an address"), udp.expect("a socket"));
+    let addresses = [tcp_address, tcp_address, udp.local_addr().expect("an address")];
+    let tests = KINDS.into_iter().zip(addresses).map(|(kind, address)| {
+        let good = Fake::new(kind, &authority);
+        let mut dead = good.endpoint(Some(NAME), &authority);
+        dead.address = address;
+        let upstream = upstream(&[dead, good.endpoint(Some(NAME), &authority)]);
+        thread::spawn(move || {
+            let start = Instant::now();
+            assert!(right(runtime().block_on(upstream.ask(&ask("one.example")))), "{kind:?}");
+            assert!(start.elapsed() < Duration::from_secs(4), "{kind:?}: {:?}", start.elapsed());
+        })
+    });
+    for test in tests.collect::<Vec<_>>() {
+        test.join().expect("no panic");
+    }
+}
+
+#[test]
+fn the_server_must_offer_the_right_protocol() {
+    let authority = Authority::new();
+    for (kind, protocols, expected) in [
+        (Kind::Https, &[][..], "does not offer HTTP/2"),
+        (Kind::Https, &[&b"http/1.1"[..]], "does not offer HTTP/2"),
+        (Kind::Quic, &[&b"h3"[..]], "does not offer DNS over QUIC"),
+    ] {
+        let bad = Fake::with(kind, authority.server(&[NAME], false, protocols));
+        let good = Fake::new(kind, &authority);
         let upstream = upstream(&[bad.endpoint(Some(NAME), &authority), good.endpoint(Some(NAME), &authority)]);
         assert!(right(runtime().block_on(upstream.ask(&ask("one.example")))));
         let reason = upstream.health()[0].trouble.clone().expect("an alert").reason;
-        assert!(reason.contains("does not offer HTTP/2"), "{reason}");
+        assert!(reason.contains(expected), "{reason}");
     }
 }
 

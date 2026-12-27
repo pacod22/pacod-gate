@@ -18,7 +18,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::endpoint::{Endpoint, Transport};
 use crate::tls::{self, Roots};
-use crate::{doh, dot};
+use crate::{doh, doq, dot};
 
 /// How long a new connection may take. Longer than one query waits: the next one can use it.
 const CONNECT: Duration = Duration::from_secs(4);
@@ -58,6 +58,7 @@ impl fmt::Display for Failure {
 enum Connection {
     Tls(dot::Connection),
     Https(doh::Connection),
+    Quic(doq::Connection),
 }
 
 impl Connection {
@@ -66,6 +67,7 @@ impl Connection {
         match self {
             Connection::Tls(connection) => connection.exchange(message).await,
             Connection::Https(connection) => connection.exchange(&message[2..]).await,
+            Connection::Quic(connection) => connection.exchange(message).await,
         }
     }
 }
@@ -82,12 +84,20 @@ struct Slot {
     opened: watch::Receiver<Option<Opened>>,
 }
 
+/// What differs between the transports.
+#[derive(Clone)]
+enum Way {
+    Tls,
+    /// With the address of the service.
+    Https(http::Uri),
+    Quic,
+}
+
 /// The way to one encrypted server.
 pub(crate) struct Link {
     address: SocketAddr,
     name: ServerName<'static>,
-    /// For HTTPS: the address of the service.
-    uri: Option<http::Uri>,
+    way: Way,
     tls: Arc<ClientConfig>,
     slot: Mutex<Option<Slot>>,
 }
@@ -95,21 +105,27 @@ pub(crate) struct Link {
 impl Link {
     /// `None` for a server without encryption. An error is a text for administrators.
     pub(crate) fn new(endpoint: &Endpoint, system: Option<&Roots>) -> Result<Option<Link>, String> {
-        let (identity, path) = match &endpoint.transport {
+        let (identity, way) = match &endpoint.transport {
             Transport::Plain => return Ok(None),
-            Transport::Tls(identity) => (identity, None),
-            Transport::Https(identity, path) => (identity, Some(path)),
+            Transport::Tls(identity) => (identity, Way::Tls),
+            Transport::Https(identity, path) => {
+                (identity, Way::Https(doh::uri(&identity.name, endpoint.address, path)?))
+            }
+            Transport::Quic(identity) => (identity, Way::Quic),
         };
         let roots = match &identity.ca {
             Some(ca) => tls::authorities(ca.as_bytes())?,
             None => system.cloned().ok_or("the system has no file with certificate authorities")?,
         };
-        let uri = path.map(|path| doh::uri(&identity.name, endpoint.address, path)).transpose()?;
-        let protocols: &[&[u8]] = if uri.is_some() { &[doh::PROTOCOL] } else { &[] };
+        let protocols: &[&[u8]] = match way {
+            Way::Tls => &[],
+            Way::Https(_) => &[doh::PROTOCOL],
+            Way::Quic => &[doq::PROTOCOL],
+        };
         Ok(Some(Link {
             address: endpoint.address,
             name: identity.name.clone(),
-            uri,
+            way,
             tls: tls::client(roots, protocols)?,
             slot: Mutex::new(None),
         }))
@@ -159,10 +175,10 @@ impl Link {
         let number = slot.as_ref().map_or(0, |slot| slot.number + 1);
         let new = Slot { number, used: now, heard: Arc::default(), opened };
         *slot = Some(new.clone());
-        let (address, name, uri, tls) = (self.address, self.name.clone(), self.uri.clone(), self.tls.clone());
+        let (address, name, way, tls) = (self.address, self.name.clone(), self.way.clone(), self.tls.clone());
         // In a task of its own: whoever asked may give up earlier, and others wait for it too.
         tokio::spawn(async move {
-            let opened = timeout(CONNECT, open(address, name, uri, tls)).await;
+            let opened = timeout(CONNECT, open(address, name, way, tls)).await;
             let opened = opened.unwrap_or_else(|_| Err(Failure::Unreachable("no reply within 4 seconds".into())));
             sender.send_replace(Some(opened.map_err(|failure| (failure, Instant::now()))));
         });
@@ -205,16 +221,19 @@ impl Slot {
 async fn open(
     address: SocketAddr,
     name: ServerName<'static>,
-    uri: Option<http::Uri>,
+    way: Way,
     tls: Arc<ClientConfig>,
 ) -> Result<Connection, Failure> {
+    if matches!(way, Way::Quic) {
+        return Ok(Connection::Quic(doq::Connection::open(address, &name, tls).await?));
+    }
     let unreachable = |error: io::Error| Failure::Unreachable(error.to_string());
     let stream = TcpStream::connect(address).await.map_err(unreachable)?;
     stream.set_nodelay(true).map_err(unreachable)?;
     let stream = TlsConnector::from(tls).connect(name, stream).await.map_err(handshake)?;
-    Ok(match uri {
-        None => Connection::Tls(dot::Connection::new(stream)),
-        Some(uri) => Connection::Https(doh::Connection::new(stream, uri).await?),
+    Ok(match way {
+        Way::Https(uri) => Connection::Https(doh::Connection::new(stream, uri).await?),
+        _ => Connection::Tls(dot::Connection::new(stream)),
     })
 }
 

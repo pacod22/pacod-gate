@@ -27,6 +27,8 @@ pub enum Transport {
     Tls(Identity),
     /// DNS over HTTPS (RFC 8484), with the path.
     Https(Identity, String),
+    /// DNS over QUIC (RFC 9250).
+    Quic(Identity),
 }
 
 /// How an encrypted server proves who it is.
@@ -41,7 +43,8 @@ pub struct Identity {
 impl Endpoint {
     /// Reads an address such as `tls://9.9.9.9`. An error is a text for administrators.
     pub fn parse(url: &str, name: Option<&str>, ca: Option<&str>) -> Result<Endpoint, &'static str> {
-        const FORM: &str = "the address must look like tls://9.9.9.9, https://9.9.9.9/dns-query or udp://9.9.9.9";
+        const FORM: &str =
+            "the address must look like tls://9.9.9.9, https://9.9.9.9/dns-query, quic://9.9.9.9 or udp://9.9.9.9";
         const HOST: &str = "it is not the IP address of a server; the name of the server belongs into name";
         let (scheme, rest) = url.split_once("://").ok_or(FORM)?;
         let (host, path) = match rest.find('/') {
@@ -50,9 +53,8 @@ impl Endpoint {
         };
         let port = match scheme {
             "udp" => 53,
-            "tls" => 853,
+            "tls" | "quic" => 853,
             "https" => 443,
-            "quic" => return Err("DNS over QUIC is not supported yet"),
             _ => return Err(FORM),
         };
         let address = address(host, port).ok_or(HOST)?;
@@ -75,6 +77,8 @@ impl Endpoint {
         let identity = Identity { name, ca: ca.map(String::from) };
         let transport = if scheme == "tls" {
             Transport::Tls(identity)
+        } else if scheme == "quic" {
+            Transport::Quic(identity)
         } else {
             let proper = path.len() <= MAX_PATH && path.bytes().all(|byte| byte.is_ascii_graphic());
             if !proper || path.contains(['{', '#', '"', '\\']) || path.parse::<http::uri::PathAndQuery>().is_err() {
@@ -104,6 +108,7 @@ impl fmt::Display for Endpoint {
             Transport::Plain => ("udp", 53, ""),
             Transport::Tls(_) => ("tls", 853, ""),
             Transport::Https(_, path) => ("https", 443, &path[..]),
+            Transport::Quic(_) => ("quic", 853, ""),
         };
         match self.address {
             address if address.port() != port => write!(f, "{scheme}://{address}{path}"),
@@ -137,6 +142,7 @@ mod tests {
             ("tls://9.9.9.9", Some("dns.quad9.net"), "tls://9.9.9.9"),
             ("tls://9.9.9.9:853", None, "tls://9.9.9.9"),
             ("tls://[2620:fe::fe]", None, "tls://[2620:fe::fe]"),
+            ("quic://9.9.9.9", Some("dns.quad9.net"), "quic://9.9.9.9"),
             ("https://9.9.9.9", None, "https://9.9.9.9/dns-query"),
             ("https://9.9.9.9:8443/own?x=1", Some("dns.quad9.net"), "https://9.9.9.9:8443/own?x=1"),
         ] {
@@ -151,7 +157,7 @@ mod tests {
         for (url, name, ca, expected) in [
             ("9.9.9.9", None, None, "must look like"),
             ("http://9.9.9.9/dns-query", None, None, "must look like"),
-            ("quic://9.9.9.9", None, None, "not supported yet"),
+            ("quic://9.9.9.9/x", None, None, "not the IP address"),
             ("tls://dns.quad9.net", None, None, "belongs into name"),
             ("https://dns.quad9.net/dns-query", None, None, "belongs into name"),
             ("tls://9.9.9.9/x", None, None, "not the IP address"),

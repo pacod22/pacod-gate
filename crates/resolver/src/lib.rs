@@ -3,6 +3,7 @@
 
 pub mod cache;
 mod doh;
+mod doq;
 mod dot;
 pub mod endpoint;
 pub mod forward;

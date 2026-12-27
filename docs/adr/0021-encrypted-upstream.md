@@ -4,7 +4,7 @@
 
 ## Decision
 
-1. `url = "tls://9.9.9.9"` is DNS over TLS, `url = "https://9.9.9.9/dns-query"` is DNS over HTTPS with HTTP/2. The address is always an IP address, because a name would have to be looked up without encryption. `name` is the name in the certificate; without it, the certificate must contain the IP address.
+1. `url = "tls://9.9.9.9"` is DNS over TLS, `url = "https://9.9.9.9/dns-query"` is DNS over HTTPS with HTTP/2, `url = "quic://9.9.9.9"` is DNS over QUIC. The address is always an IP address, because a name would have to be looked up without encryption. `name` is the name in the certificate; without it, the certificate must contain the IP address.
 2. `ca` contains the certificate authority of an own server as PEM text. It is public, belongs to the version of the configuration, and needs no file rights in the sandbox. It replaces the authorities of the system for this server.
 3. The authorities of the system are read once, before the sandbox. A new file of the system is used after a restart of `dns`.
 4. A configuration with encrypted and plain main servers together is refused. Otherwise, whoever disturbs the encrypted server would get to read the questions. Servers of local zones stay plain.
@@ -23,3 +23,9 @@
 ## Dependencies and size
 
 `h2` is named in PLAN.md. `bytes` and `http` are the types in its interface and were part of the program already, through `hyper`. New through `h2`: `fnv`, `futures-sink`, `slab`, `tokio-util`, `tracing`, `tracing-core` (MIT, some also Apache-2.0). The program for aarch64 has 3,412,384 bytes; before, it had 3,150,240.
+
+`quinn` (work package 4.2) is named in PLAN.md. New through it: `quinn-proto`, `quinn-udp`, `rand_pcg`, `rustc-hash`, `lru-slab`, `tinyvec` and, only while building, `cfg_aliases`; other new entries in `Cargo.lock` belong to systems that are not used here. The program grows by 393,232 bytes to 3,805,616. PLAN.md expected 0.13 MB for QUIC. The limit is 6 MB.
+
+## Not tested
+
+The tests for QUIC look for queries without encryption only on TCP. On UDP, such a query would reach the QUIC server, which drops it without a word.
