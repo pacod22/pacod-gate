@@ -12,12 +12,15 @@ repository = "https://github.com/pacod22/pacod-gate"
 publish = false
 
 [workspace.dependencies]
+pacod-gate-dns = { path = "crates/dns" }
+pacod-gate-resolver = { path = "crates/resolver" }
 pacod-gate-sys = { path = "crates/sys" }
 pacod-gate-wire = { path = "crates/wire" }
 # Pinned exactly: PLAN.md, "Technology choices".
 domain = { version = "=0.13.1", default-features = false, features = ["std"] }
 libc = "0.2.192"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+tokio = { version = "1.55", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

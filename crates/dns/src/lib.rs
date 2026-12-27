@@ -1,4 +1,14 @@
 //! DNS process.
-//!
-//! Empty until work package 1.2 of PLAN.md.
 #![forbid(unsafe_code)]
+
+mod answer;
+mod limit;
+mod network;
+mod server;
+
+pub use network::Network;
+pub use server::{Server, Settings};
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: pacod_gate_sys::counting::Counting = pacod_gate_sys::counting::Counting;

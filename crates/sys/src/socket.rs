@@ -1,11 +1,11 @@
-//! UDP sockets that receive and send several messages with one system call.
+//! Sockets of the DNS server. Those for UDP receive and send several messages with one system call.
 //!
 //! On Linux with `recvmmsg` and `sendmmsg`. Other systems, for development only, handle one at a time.
 
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, UdpSocket};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
 use libc::{c_int, c_void, cmsghdr, iovec, msghdr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t};
@@ -31,9 +31,34 @@ pub struct Peer {
 /// Opens a non-blocking socket. Several sockets can have the same address; the system spreads
 /// clients over them.
 pub fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
+    let fd = open(address, libc::SOCK_DGRAM, |raw| {
+        if address.is_ipv4() {
+            set(raw, libc::IPPROTO_IP, libc::IP_PKTINFO, 1)?;
+            // Ignores forged reports of a small packet size, which would cause fragments.
+            #[cfg(target_os = "linux")]
+            set(raw, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_OMIT)?;
+        } else {
+            set(raw, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
+            #[cfg(target_os = "linux")]
+            set(raw, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_OMIT)?;
+        }
+        Ok(())
+    })?;
+    Ok(fd.into())
+}
+
+/// Opens a non-blocking TCP listener that shares its address as [`bind`] does.
+pub fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    let fd = open(address, libc::SOCK_STREAM, |raw| set(raw, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1))?;
+    // SAFETY: `fd` is open, and no pointers are passed.
+    check(unsafe { libc::listen(fd.as_raw_fd(), 256) })?;
+    Ok(fd.into())
+}
+
+fn open(address: SocketAddr, kind: c_int, options: impl FnOnce(RawFd) -> io::Result<()>) -> io::Result<OwnedFd> {
     let family = if address.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     // SAFETY: no pointers are passed.
-    let fd = check(unsafe { libc::socket(family, libc::SOCK_DGRAM, 0) })?;
+    let fd = check(unsafe { libc::socket(family, kind, 0) })?;
     // SAFETY: `fd` was just opened and belongs to nobody else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let raw = fd.as_raw_fd();
@@ -43,21 +68,15 @@ pub fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
         check(libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK))?;
     }
     set(raw, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
-    if address.is_ipv4() {
-        set(raw, libc::IPPROTO_IP, libc::IP_PKTINFO, 1)?;
-        // Ignores forged reports of a small packet size, which would cause fragments.
-        #[cfg(target_os = "linux")]
-        set(raw, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_OMIT)?;
-    } else {
+    if address.is_ipv6() {
+        // IPv4 has its own socket.
         set(raw, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
-        set(raw, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
-        #[cfg(target_os = "linux")]
-        set(raw, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_OMIT)?;
     }
+    options(raw)?;
     let (storage, length) = to_system(address);
     // SAFETY: `storage` holds a valid address of `length` bytes and lives during the call.
     check(unsafe { libc::bind(raw, ptr::from_ref(&storage).cast(), length) })?;
-    Ok(fd.into())
+    Ok(fd)
 }
 
 /// Room for one round of messages.
@@ -131,7 +150,7 @@ impl<const SIZE: usize> Batch<SIZE> {
     }
 
     /// Receives what is there, at most [`BATCH`] messages, in place of the earlier ones.
-    pub fn receive(&mut self, socket: &UdpSocket) -> io::Result<()> {
+    pub fn receive(&mut self, socket: &impl AsFd) -> io::Result<()> {
         self.count = 0;
         let mut headers = Headers::new();
         for (part, buffer) in headers.parts.iter_mut().zip(&mut self.buffers) {
@@ -141,7 +160,7 @@ impl<const SIZE: usize> Batch<SIZE> {
             messages(&mut headers, |_| (size_of::<sockaddr_storage>() as socklen_t, size_of::<Control>()));
         // SAFETY: each header points to a name, a control area and a buffer with exactly the sizes
         // given. All of them live until the end of this function, and nothing else uses them.
-        let count = unsafe { receive_many(socket.as_raw_fd(), &mut messages) }?;
+        let count = unsafe { receive_many(socket.as_fd().as_raw_fd(), &mut messages) }?;
         for (index, (header, length)) in messages[..count].iter().enumerate() {
             let cut = header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
             self.lengths[index] = (*length).min(SIZE);
@@ -154,7 +173,7 @@ impl<const SIZE: usize> Batch<SIZE> {
 
     /// Sends all messages and forgets them. A message that the system refuses is dropped, as any
     /// UDP message can be; the client asks again. Returns how many were sent.
-    pub fn send(&mut self, socket: &UdpSocket) -> usize {
+    pub fn send(&mut self, socket: &impl AsFd) -> usize {
         let mut headers = Headers::new();
         let mut sizes = [(0, 0); BATCH];
         // One pass over all buffers: borrowing them again would make the earlier pointers invalid.
@@ -169,7 +188,7 @@ impl<const SIZE: usize> Batch<SIZE> {
         let (mut at, mut sent) = (0, 0);
         while at < self.count {
             // SAFETY: as in `receive`; the first `count` headers were filled above.
-            match unsafe { send_many(socket.as_raw_fd(), &mut messages[at..self.count]) } {
+            match unsafe { send_many(socket.as_fd().as_raw_fd(), &mut messages[at..self.count]) } {
                 Ok(count) => {
                     at += count.max(1);
                     sent += count;

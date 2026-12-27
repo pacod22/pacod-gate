@@ -123,8 +123,9 @@ pub struct Edns {
     pub options: Range<usize>,
 }
 
-impl Edns {
-    fn new(record: &Record) -> Edns {
+impl From<&Record> for Edns {
+    /// Only for a record of type [`qtype::OPT`].
+    fn from(record: &Record) -> Edns {
         let [extended_rcode, version, flags, _] = record.ttl.to_be_bytes();
         Edns {
             udp_size: record.class,
@@ -134,7 +135,9 @@ impl Edns {
             options: record.data.clone(),
         }
     }
+}
 
+impl Edns {
     /// The content of the first option with this code.
     pub fn option<'a>(&self, message: &'a [u8], code: u16) -> Option<&'a [u8]> {
         let mut rest = message.get(self.options.clone())?;
@@ -178,7 +181,7 @@ impl Query {
         let mut edns = None;
         for record in Records::new(message, question.end, header.counts[3].into()) {
             let record = record?;
-            if record.rtype == qtype::OPT && (record.owner != Name::ROOT || edns.replace(Edns::new(&record)).is_some())
+            if record.rtype == qtype::OPT && (record.owner != Name::ROOT || edns.replace(Edns::from(&record)).is_some())
             {
                 return Err(Error::Format);
             }

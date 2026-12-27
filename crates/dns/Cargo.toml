@@ -10,3 +10,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pacod-gate-resolver.workspace = true
+pacod-gate-sys.workspace = true
+pacod-gate-wire.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+pacod-gate-sys = { workspace = true, features = ["counting-allocator"] }

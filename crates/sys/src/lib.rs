@@ -4,4 +4,4 @@
 
 #[cfg(feature = "counting-allocator")]
 pub mod counting;
-pub mod udp;
+pub mod socket;

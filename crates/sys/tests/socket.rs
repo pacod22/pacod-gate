@@ -4,7 +4,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::thread::sleep;
 use std::time::Duration;
 
-use pacod_gate_sys::udp::{BATCH, Batch, RECEIVE, SEND, bind};
+use pacod_gate_sys::socket::{BATCH, Batch, RECEIVE, SEND, bind, listen};
 
 fn receive(batch: &mut Batch<RECEIVE>, socket: &UdpSocket) {
     for _ in 0..500 {
@@ -77,6 +77,15 @@ fn echo_on_a_second_address() {
 fn two_sockets_share_an_address() {
     let first = bind("127.0.0.1:0".parse().expect("an address")).expect("a socket");
     bind(first.local_addr().expect("an address")).expect("a second socket");
+    let first = listen("127.0.0.1:0".parse().expect("an address")).expect("a listener");
+    listen(first.local_addr().expect("an address")).expect("a second listener");
+}
+
+#[test]
+fn ipv4_and_ipv6_can_have_the_same_port() {
+    let v6 = listen("[::]:0".parse().expect("an address")).expect("a listener");
+    let port = v6.local_addr().expect("an address").port();
+    listen(SocketAddr::new([0, 0, 0, 0].into(), port)).expect("IPv4 is free");
 }
 
 #[test]
