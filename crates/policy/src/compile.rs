@@ -282,6 +282,14 @@ impl Compiler {
         Ok((bytes, first))
     }
 
+    /// Finds everything that `write` would refuse in rules and local names, without writing anything.
+    pub fn check(self) -> Result<(), CompileError> {
+        self.link_rules()?;
+        self.compile_regexes()?;
+        let known = self.known_groups();
+        self.local.compile(known).map(drop)
+    }
+
     /// Writes the policy to a new file and waits until it is on the disk.
     ///
     /// Fails if the file exists: a file in use must never change.

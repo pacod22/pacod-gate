@@ -42,7 +42,7 @@ export const kinds = {
 		one: 'zone', title: 'Local zones', key: 'name', empty: 'No local zones yet.',
 		fields: [
 			{ key: 'name', label: 'Name', needed: true, placeholder: 'home.arpa' },
-			{ key: 'forward', label: 'Server that knows it', placeholder: 'udp://192.168.1.1', help: 'Empty: only your own records count.' },
+			{ key: 'forward', label: 'Server that knows it', placeholder: '192.168.1.1', help: 'Empty: only your own records count.' },
 			{ key: 'reverse', label: 'Networks for reverse names', type: 'words' },
 			groups,
 			{ key: 'hidden', label: 'What other groups get', type: 'choice', options: ['', 'nxdomain', 'public'] }

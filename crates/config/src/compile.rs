@@ -217,6 +217,17 @@ impl Config {
                 warnings.push(Problem::new(place(), "there is no [[receiver]] for its alerts"));
             }
         }
+        for (number, redirect) in (1..).zip(&self.redirect) {
+            let Ok((from, _)) = pattern(&redirect.matches) else { continue };
+            let covers = |zone: &&crate::Zone| name(&zone.name).is_ok_and(|zone| from.is_within(&zone));
+            if let Some(zone) = self.zone.iter().find(covers) {
+                let what = format!(
+                    "{} is in the local zone {}, whose entries count instead; use a [[record]]",
+                    redirect.matches, zone.name
+                );
+                warnings.push(Problem::new(format!("redirect {number}"), what));
+            }
+        }
         warnings.extend(self.bypass_warnings());
         warnings.extend(self.receivers().iter().flatten().filter(|receiver| receiver.is_secret()).map(|receiver| {
             let what = "the address looks like a secret; put it into a file and use url_file";
@@ -402,7 +413,7 @@ impl Config {
                 Some((v4, v6)) => Target::Address(v4, v6),
                 None => Target::Name(name(&redirect.to).map_err(wrong)?),
             };
-            if target == Target::Name(from) {
+            if !subdomains && target == Target::Name(from) {
                 return Err(wrong("it leads to itself"));
             }
             let groups = self.mask(redirect.groups.as_ref()).map_err(|what| wrong(&what))?;

@@ -36,7 +36,7 @@
 <ol class="history">
 	{#each entries as { hash, entry } (hash)}
 		<li class="card">
-			<header><small>{moment(entry.time * (entry.time < 1e11 ? 1000 : 1))}</small> <strong>{who(entry.by)}</strong> <span class="tag">{clean(entry.action)}</span> <small>no. {entry.number}</small></header>
+			<header><small>{moment(entry.time)}</small> <strong>{who(entry.by)}</strong> <span class="tag">{clean(entry.action)}</span> <small>no. {entry.number}</small></header>
 			<p>{clean(entry.about)}</p>
 			{#if entry.difference}
 				<details><summary>Difference</summary><pre>{#each entry.difference.split('\n') as line, at (at)}<span class={kind(line)}>{clean(line)}{'\n'}</span>{/each}</pre></details>

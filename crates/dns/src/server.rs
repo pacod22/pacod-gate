@@ -847,6 +847,11 @@ impl Worker {
                     }
                     continue;
                 }
+                // An exception from a redirection of everything below: a CNAME to itself would be a circle.
+                Route::Redirect { target: Target::Name(target), .. } if target == name => {
+                    redirected = true;
+                    continue;
+                }
                 Route::Redirect { target, .. } => {
                     match add_target(&mut builder, &target, &name, qtype) {
                         Ok(None) => break,

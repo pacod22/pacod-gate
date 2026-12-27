@@ -5,6 +5,7 @@ mod bypass;
 mod check;
 mod compile;
 mod edit;
+pub mod import;
 mod protect;
 mod receiver;
 mod schedule;

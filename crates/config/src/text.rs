@@ -64,7 +64,7 @@ pub(crate) fn name(text: &str) -> Result<Name, &'static str> {
         return Err("a name with other letters must be written in its xn-- form");
     }
     // Most likely one of the other notations, which would never match.
-    if text.contains(['*', '/', '^', '|', ' ', ':']) {
+    if text.contains(['*', '/', '^', '|', ' ', ':']) || text.bytes().any(|byte| byte.is_ascii_control()) {
         return Err("the name contains a character that no name has");
     }
     Name::from_text(text).map_err(|_| "it is not a valid name")

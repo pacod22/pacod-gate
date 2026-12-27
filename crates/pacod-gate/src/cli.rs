@@ -15,7 +15,7 @@ use pacod_gate_sys::{clock, user};
 use pacod_gate_wire::Name;
 use serde::de::DeserializeOwned;
 
-use crate::{Finished, firewall};
+use crate::{Finished, firewall, import};
 
 /// A command with everything it needs.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum Command {
     Apply(String),
     /// `firewall …`
     Firewall(firewall::Action),
+    /// `import pihole <directory>` or `import adguard <file>`
+    Import(import::From, String),
     /// Anything without a file.
     Call(Call),
 }
@@ -38,6 +40,8 @@ impl Command {
             ("check", [file]) => Command::Check(file.to_string()),
             ("apply", [file]) => Command::Apply(file.to_string()),
             ("firewall", words) => Command::Firewall(firewall::Action::parse(words)?),
+            ("import", ["pihole", path]) => Command::Import(import::From::PiHole, path.to_string()),
+            ("import", ["adguard", path]) => Command::Import(import::From::AdGuard, path.to_string()),
             ("rollback", []) => Command::Call(Call::Rollback { from: None }),
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
@@ -161,6 +165,10 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
     {
         return firewall::change(*action, &store);
     }
+    // Changes nothing, and only the caller can read the files.
+    if let Command::Import(from, path) = command {
+        return import::run(*from, path, &store);
+    }
     // For the file of the configuration, it does not matter whether `control` is running.
     let reads = matches!(command, Command::Firewall(_)) && user::effective() == 0;
     if let Some(owner) = other_owner(&store, reads) {
@@ -180,6 +188,7 @@ pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
         }
         Command::Firewall(firewall::Action::Show(format)) => say(&firewall::show(service.store(), *format)?),
         Command::Firewall(action) => firewall::change(*action, service.store()),
+        Command::Import(from, path) => import::run(*from, path, service.store()),
         Command::Call(call) => show(&service, call),
     }
 }
@@ -207,7 +216,7 @@ fn run_as((user, group): (u32, u32), command: &Command, words: &[&str], store: &
             words[1] = "-";
             Some(read(file)?)
         }
-        Command::Call(_) | Command::Firewall(_) => None,
+        Command::Call(_) | Command::Firewall(_) | Command::Import(..) => None,
     };
     process.args(words).arg("--state").arg(store.root()).current_dir("/").uid(user).gid(group);
     process.env(BY, user::effective().to_string());

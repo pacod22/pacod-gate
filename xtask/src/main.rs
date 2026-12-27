@@ -77,7 +77,8 @@ fn fuzz(target: &str, minutes: &str) -> Result<(), String> {
         "run",
         target,
         "--",
-        "-max_len=4096",
+        // The smallest database with all tables of an import has nine pages of 512 bytes.
+        if target == "import" { "-max_len=16384" } else { "-max_len=4096" },
         "-timeout=10",
         &format!("-max_total_time={seconds}"),
     ]))

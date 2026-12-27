@@ -209,6 +209,18 @@ fn a_secret_is_refused_and_not_repeated() {
     }
 }
 
+/// In a local zone, only its own entries count.
+#[test]
+fn a_redirection_without_effect() {
+    let zone = "[[zone]]\nname = \"home.arpa\"\n";
+    for (name, warned) in [("nas.Home.arpa", true), ("||home.arpa^", true), ("nas.example", false)] {
+        let redirect = format!("[[redirect]]\nmatch = \"{name}\"\nto = \"192.0.2.1\"\n");
+        let config = Config::parse(&format!("{UPSTREAM}{zone}{redirect}")).expect("correct");
+        let warnings = config.warnings();
+        assert_eq!(warnings.iter().any(|warning| warning.to_string().starts_with("redirect 1: ")), warned, "{name}");
+    }
+}
+
 /// DNS over TLS and QUIC have the same port, and that is no conflict.
 #[test]
 fn encrypted_servers() {

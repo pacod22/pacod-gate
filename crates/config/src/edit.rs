@@ -181,6 +181,11 @@ fn entries<'a>(document: &'a mut DocumentMut, table: &str) -> Result<&'a mut Arr
 }
 
 fn fill(table: &mut dyn TableLike, set: &Map<String, Json>) -> Result<(), &'static str> {
+    // New settings in the order in which people read them.
+    const FIRST: [&str; 9] = ["name", "match", "type", "data", "url", "to", "action", "clients", "lists"];
+    let place = |key: &str| FIRST.iter().position(|first| *first == key).unwrap_or(FIRST.len());
+    let mut set: Vec<(&String, &Json)> = set.iter().collect();
+    set.sort_by_key(|(key, _)| place(key));
     for (key, value) in set {
         if value.is_null() {
             table.remove(key);

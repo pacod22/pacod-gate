@@ -4,6 +4,7 @@
 mod cli;
 mod dns;
 mod firewall;
+mod import;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -30,6 +31,10 @@ Commands:
   check <file>  check a configuration without activating it
   apply <file>  check a configuration, load missing lists and make it the active one;
                 the last 5 versions are kept
+  import pihole <directory> | adguard <file>
+                write a configuration with everything that can be taken over from an unpacked
+                export of Pi-hole 6 or from AdGuardHome.yaml, and a report of all the rest;
+                activates nothing
   rollback      make the version before the active one active again
   update        load the lists now; with --confirm, also accept a change of more than half
   explain <name or URL> --client <address> [--type <type>]

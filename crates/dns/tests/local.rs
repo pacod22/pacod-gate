@@ -123,6 +123,7 @@ fn redirections_are_consistent() {
             compiler.add_redirect(&name("old.example"), true, ALL, own);
             compiler.add_redirect(&name("wiki.example"), false, ALL, Target::Name(name("new.wiki.example")));
             compiler.add_redirect(&name("loop.example"), true, ALL, Target::Name(name("safe.loop.example")));
+            compiler.add_redirect(&name("self.example"), true, ALL, Target::Name(name("self.example")));
             compiler.add_redirect(&name("bad.example"), false, ALL, Target::Name(name("listed.example")));
             compiler.add(0, &name("listed.example"), true);
             compiler.add(0, &name("wiki.example"), false);
@@ -148,6 +149,9 @@ fn redirections_are_consistent() {
     assert_eq!(get("x.wiki.example", 1), (0, vec![a("198.51.100.1")]));
     // The target is itself below the redirected name.
     assert_eq!(get("loop.example", 1), (0, vec![cname("safe.loop.example"), a("198.51.100.1")]));
+    // Everything below the name leads to the name, which itself is answered as usual.
+    assert_eq!(get("x.self.example", 1), (0, vec![cname("self.example"), a("198.51.100.1")]));
+    assert_eq!(get("self.example", 1), (0, vec![a("198.51.100.1")]));
     assert_eq!(get("bad.example", 1), (0, vec![a("0.0.0.0")]), "a blocked target blocks");
     assert_eq!(get("www.google.co.uk", 1).1[0], cname("forcesafesearch.google.com"));
     // Mail and other services of the name stay as they are.
