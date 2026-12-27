@@ -309,6 +309,8 @@ mod system {
         libc::SYS_renameat2,
         libc::SYS_seccomp,
         libc::SYS_socketpair,
+        // How much space is left on the disk.
+        libc::SYS_statfs,
         libc::SYS_symlinkat,
         libc::SYS_umask,
         libc::SYS_wait4,

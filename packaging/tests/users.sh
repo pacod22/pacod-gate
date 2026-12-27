@@ -39,6 +39,9 @@ setpriv --reuid pacod-gate-dns --regid pacod-gate --clear-groups --no-new-privs 
 	--bounding-set -all,+net_bind_service pacod-gate dns &
 sleep 2
 pacod-gate status | grep -q 'dns: running' || fail "dns is not running"
+for what in 'control: running' 'machine: load ' ' MB memory free' ' MB disk free'; do
+	pacod-gate status | grep -q "$what" || fail "the status lacks $what"
+done
 if pacod-gate status | grep 'without protection'; then fail "a protection is missing"; fi
 pacod-gate apply /root/config.toml | grep -q 'version 2 is active' || fail "no change through control"
 pacod-gate explain blocked.example --client 127.0.0.1 | grep -q 'blocked by rule 1' || fail "not blocked"

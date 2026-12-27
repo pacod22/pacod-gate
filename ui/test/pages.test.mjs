@@ -129,6 +129,11 @@ test('every page shows hostile text and runs none of it', async () => {
 	await admin.click('Search the log');
 	await admin.shows('probably sends data through DNS');
 	assert.ok((await admin.text()).includes('<img/src=x'), 'the domain of the tunnel');
+	await admin.shows('Free on the disk');
+	await admin.click('Make a report');
+	await admin.shows('pacod-gate debug report');
+	const report = await admin.run(`document.querySelector('main pre').textContent`);
+	assert.ok(report.includes('[configuration]') && !report.includes('pwned') && !report.includes('127.0.0'), report);
 	await admin.picture('overview');
 
 	await admin.open('log', 'Query log');

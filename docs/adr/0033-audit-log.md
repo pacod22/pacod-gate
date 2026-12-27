@@ -21,6 +21,7 @@
 - After such a change with a copy, somebody has to compare: the receiver has the right hashes, but this gateway does not ask it.
 - Whoever can make many changes can push out old entries, also an operator with many pauses. They remain at the receiver.
 - Damage in the middle is found each time the log is read. It has no entry of its own, so it is forgotten when its file is removed because of its age.
+- A receiver can get an entry twice, if `control` is killed between the delivery and the note about it. The number of the entry shows it. The other order could lose entries.
 - A difference has at most 128 KB. After that, it says how many changed lines are missing.
 - A receiver that is removed while `control` is not running does not get the entry about it.
 - A receiver that is removed gets the rest of the log for at most 2 minutes, and nothing more after the first error.

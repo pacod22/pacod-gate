@@ -6,6 +6,7 @@ use pacod_gate_config::Config;
 use pacod_gate_qlog::Cause;
 use serde::{Deserialize, Serialize};
 
+use crate::host::Host;
 use crate::link::State;
 use crate::update::{Attempts, Copy};
 
@@ -187,6 +188,12 @@ pub struct Status {
     pub version: Option<u64>,
     /// All versions that are kept.
     pub versions: Vec<u64>,
+    /// The machine.
+    #[serde(default)]
+    pub host: Host,
+    /// Whether `control` is running.
+    #[serde(default)]
+    pub control: bool,
     /// The DNS process, if it is running.
     pub dns: Option<State>,
     /// The copies of the lists.

@@ -51,7 +51,9 @@ Commands:
   log [--client <address>] [--name <part>] [--status <status>] [--limit <number>] [--follow]
                 show the latest queries; the status is forwarded, cached, blocked, local,
                 redirected or failed
-  status        show processes, versions, lists and messages
+  status        show processes, versions, lists, messages and the state of the machine
+  debug-report  write a report for somebody who helps, without passwords, keys, names and
+                addresses; it is never sent anywhere
   findings      show what looks like a tunnel or like malware in the whole query log
   devices       show the devices in the network, with first and last contact
   firewall show [--format nftables|iptables|addresses]

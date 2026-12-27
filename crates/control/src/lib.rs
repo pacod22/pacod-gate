@@ -11,12 +11,14 @@ mod detect;
 mod devices;
 mod diff;
 mod fetch;
+mod host;
 mod io;
 mod link;
 mod login;
 mod makers;
 mod net;
 mod oidc;
+mod report;
 mod send;
 mod service;
 mod store;
@@ -41,6 +43,7 @@ pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};
 pub use devices::{Device, DeviceAddress, Overview};
 pub use fetch::Marks;
+pub use host::Host;
 pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
 };

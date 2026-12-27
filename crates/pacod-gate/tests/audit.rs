@@ -33,7 +33,7 @@ fn count(world: &World) -> usize {
 fn changes(call: &Call) -> Option<Action> {
     match call {
         Call::Config | Call::Check | Call::Explain { .. } | Call::Queries(_) | Call::Findings => None,
-        Call::Devices => None,
+        Call::Devices | Call::DebugReport => None,
         Call::Backup => Some(Action::Backup),
         Call::Restore => Some(Action::Restore),
         Call::Users | Call::Apps | Call::Audit { .. } | Call::Status | Call::Statistics { .. } | Call::Metrics => None,
@@ -65,6 +65,7 @@ fn calls() -> Vec<Call> {
         Call::Users,
         Call::Audit { before: None, limit: 9, known: None },
         Call::Status,
+        Call::DebugReport,
         Call::Statistics { count: 5 },
         Call::Metrics,
         Call::TestAlert,
@@ -274,6 +275,15 @@ fn receivers_get_every_entry_even_the_one_that_ends_the_copy() {
     let hash = first.split("hash=").nth(1).and_then(|rest| rest.split(' ').next()).expect("a hash");
     assert!(world.run(&["audit", "--known", &format!("1:{hash}")]).status.success());
 
+    // Killed between the delivery and the note about it, it would send the entry again: better twice than
+    // never. From the note on, it must not.
+    let note = world.place.join("state/control/audit-for-siem.json");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while fs::read_to_string(&note).ok().is_none_or(|text| text.trim() != "1") {
+        assert!(std::time::Instant::now() < end, "the delivery is not noted");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
     // While nobody listens to changes, nothing is lost.
     control.stop();
     for _ in 0..3 {
@@ -283,7 +293,9 @@ fn receivers_get_every_entry_even_the_one_that_ends_the_copy() {
     for number in 2..=4 {
         wait_for(&received, &format!("entry={number} "), 30);
     }
-    assert_eq!(all("entry=1 "), 1, "nothing comes twice");
+    for number in 1..=4 {
+        assert_eq!(all(&format!("entry={number} ")), 1, "nothing comes twice");
+    }
 
     // Without the receiver: this very change still gets there, also behind more than one delivery.
     for _ in 0..60 {

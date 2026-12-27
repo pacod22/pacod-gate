@@ -5,6 +5,7 @@
 pub mod clock;
 #[cfg(feature = "counting-allocator")]
 pub mod counting;
+pub mod disk;
 pub mod map;
 pub mod neighbour;
 pub mod sandbox;

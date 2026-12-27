@@ -7,8 +7,8 @@ use std::net::IpAddr;
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
     Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, Explained, Failure, Finding, Firewall,
-    Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Overview, Role, RolledBack, Search,
-    Service, Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
+    Host, Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Overview, Role, RolledBack,
+    Search, Service, Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -54,6 +54,7 @@ impl Command {
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
             ("status", []) => Command::Call(Call::Status),
+            ("debug-report", []) => Command::Call(Call::DebugReport),
             ("user", ["list"]) => Command::Call(Call::Users),
             ("user", ["remove", name]) => Command::Call(Call::RemoveUser { name: name.to_string() }),
             ("user", ["code", name, options @ ..]) => {
@@ -322,6 +323,14 @@ fn show(service: &Service, call: &Call) -> Finished {
             let status: Status = ask(service, call, Vec::new())?;
             say(&show_status(&status))
         }
+        Call::DebugReport => {
+            let mut report = Vec::new();
+            send(service, call, Vec::new(), &mut |part| {
+                report.extend(part);
+                true
+            })?;
+            say(&String::from_utf8(report)?)
+        }
         Call::Queries(_) => show_queries(service, call),
         Call::Users => {
             let users: Vec<Account> = ask(service, call, Vec::new())?;
@@ -574,6 +583,8 @@ fn show_status(status: &Status) -> String {
     if let Some(version) = status.version {
         text += &format!("configuration: version {version} is active; kept: {}\n", versions.join(", "));
     }
+    text += &show_host(&status.host);
+    text += if status.control { "control: running\n" } else { "control: not running\n" };
     if let Some(dns) = &status.dns {
         let total: u64 = dns.queries.values().sum();
         text += &format!("dns: running for {} s, {} names, {total} queries\n", dns.uptime, dns.names);
@@ -592,6 +603,22 @@ fn show_status(status: &Status) -> String {
     }
     text.extend(status.messages.iter().map(|message| format!("attention: {}\n", printable(message))));
     text
+}
+
+/// One line about the machine, with what the system tells.
+fn show_host(host: &Host) -> String {
+    let mb = |bytes: u64| bytes >> 20;
+    let load = host.load.map(|load| {
+        let [one, five, fifteen] = load.map(|load| format!("{}.{:02}", load / 100, load % 100));
+        format!("load {one} {five} {fifteen} on {} cores", host.cores)
+    });
+    let of = |what: &str, value: Option<(u64, u64)>| {
+        value.map(|(all, free)| format!("{} of {} MB {what} free", mb(free), mb(all)))
+    };
+    let degrees = host.temperature.map(|degrees| format!("{degrees} degrees Celsius"));
+    let parts = [load, of("memory", host.memory), of("disk", host.disk), degrees];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    if parts.is_empty() { String::new() } else { format!("machine: {}\n", parts.join(", ")) }
 }
 
 fn show_queries(service: &Service, call: &Call) -> Finished {

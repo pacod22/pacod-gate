@@ -100,6 +100,7 @@ pub(crate) async fn carry_out(
     let kind = match call {
         Call::Config => "application/toml",
         Call::Metrics => "text/plain; version=0.0.4",
+        Call::DebugReport => "text/plain; charset=utf-8",
         Call::Backup => "application/octet-stream",
         Call::Queries(_) | Call::Audit { .. } => "application/x-ndjson",
         _ => "application/json",

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pacod_gate_config::{Config, FirewallRules, MAX_RULES, Receiver, Severity, type_name};
+use pacod_gate_config::{Config, FirewallRules, List, MAX_RULES, Receiver, Severity, type_name};
 use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
@@ -18,7 +18,8 @@ use crate::audit::{Action, Actor, AuditError, Audited, Change, Mark};
 use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::devices::{Devices, Overview};
-use crate::link::{LinkError, Request, State, Top, UpstreamState};
+use crate::host::Host;
+use crate::link::{LinkError, Request, State, Top, UpstreamState, is_running};
 use crate::login::{Caller, Logins, Role, fingerprint};
 use crate::makers::Makers;
 use crate::store::{Error, Store};
@@ -63,6 +64,20 @@ pub struct Service {
     makers: Mutex<Makers>,
     /// The only copy of the users in this process, once somebody has needed them.
     logins: Mutex<Option<Arc<Logins>>>,
+}
+
+/// Everything at one moment.
+pub(crate) struct Present {
+    pub version: Result<Option<u64>, Error>,
+    /// The active configuration, if there is one.
+    pub config: Option<Result<Config, Error>>,
+    pub dns: Option<State>,
+    pub updates: Attempts,
+    pub host: Host,
+    pub receivers: Vec<ReceiverState>,
+    pub control: bool,
+    /// What needs attention.
+    pub conditions: Vec<Condition>,
 }
 
 #[derive(Debug)]
@@ -318,7 +333,8 @@ impl Service {
     }
 
     /// Carries out a call. May take long. The answer is one JSON value; for `Queries` one in each
-    /// line, and for `Config` and `Metrics` text. Nothing is sent before an error.
+    /// line, and for `Config`, `Metrics` and
+    /// `DebugReport` text. Nothing is sent before an error.
     pub fn call(&self, caller: &Caller, call: Call, body: &[u8], out: Out) -> Result<(), Failure> {
         call.permit(caller)?;
         self.permit_secrets(caller, &call, body)?;
@@ -348,6 +364,10 @@ impl Service {
             Call::Backup => self.back_up(by, body, out),
             Call::Restore => json(&self.restore(by, &mut &*body)?, out),
             Call::Status => json(&self.status()?, out),
+            Call::DebugReport => {
+                out(self.report().into_bytes());
+                Ok(())
+            }
             Call::Users => json(&self.entrance()?.logins.accounts(), out),
             Call::Invite { name, role } => json(&self.invite(by, &name, role)?, out),
             Call::RemoveUser { name } => {
@@ -393,6 +413,7 @@ impl Service {
         dns: &Result<State, LinkError>,
         version: Option<u64>,
         updates: &Attempts,
+        host: &Host,
         past: bool,
     ) -> Vec<Condition> {
         use Severity::{Error, Notice, Warning};
@@ -459,37 +480,52 @@ impl Service {
                 add(RECEIVER, &receiver.name, Warning, false, text);
             }
         }
+        found.extend(host.conditions());
         found
     }
 
-    fn status(&self) -> Result<Status, Failure> {
-        let version = self.store.active()?;
+    /// Looks at everything once. What cannot be read is an error of its own, so that the rest can still
+    /// be shown.
+    pub(crate) fn present(&self) -> Present {
+        let version = self.store.active();
+        let active = version.as_ref().ok().copied().flatten();
+        let config = active.map(|_| self.store.load().map(|(config, _)| config));
         let dns = self.store.link().ask::<State>(&Request::State);
-        let mut messages: Vec<String> = Vec::new();
-        let mut lists = Vec::new();
-        if version.is_some() {
-            let (config, _) = self.store.load()?;
-            for list in &config.list {
-                let copy = self.store.copy(&list.name);
-                lists.push(ListStatus { name: list.name.clone(), copy });
+        let (updates, host) = (self.updater().attempts(), Host::look(self.store.root()));
+        let mut conditions = Vec::new();
+        let mut add = |kind, level, text| {
+            conditions.push(Condition { kind, subject: String::new(), level, text, from_dns: false });
+        };
+        match &config {
+            Some(Ok(config)) => {
+                if let Some(text) = firewall(config) {
+                    add("firewall", Severity::Warning, text);
+                }
             }
-            messages.extend(firewall(&config));
-        } else {
-            messages.push("there is no configuration yet".into());
+            Some(Err(_)) => add("configuration", Severity::Error, "the configuration cannot be read".into()),
+            None => add("no-configuration", Severity::Notice, "there is no configuration yet".into()),
         }
-        let updates = self.updater().attempts();
-        messages.extend(self.conditions(&dns, version, &updates, false).into_iter().map(|condition| condition.text));
+        conditions.extend(self.conditions(&dns, active, &updates, &host, false));
         let receivers = self.receivers.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let dns = dns.ok();
+        let control = is_running(&self.store.api_socket());
+        Present { version, config, dns: dns.ok(), updates, host, receivers, control, conditions }
+    }
+
+    fn status(&self) -> Result<Status, Failure> {
+        let now = self.present();
+        let config = now.config.transpose()?;
+        let list = |list: &List| ListStatus { name: list.name.clone(), copy: self.store.copy(&list.name) };
         Ok(Status {
             program: env!("CARGO_PKG_VERSION").into(),
-            version,
+            version: now.version?,
             versions: self.store.versions()?,
-            dns,
-            lists,
-            updates,
-            receivers,
-            messages,
+            host: now.host,
+            control: now.control,
+            dns: now.dns,
+            lists: config.iter().flat_map(|config| &config.list).map(list).collect(),
+            updates: now.updates,
+            receivers: now.receivers,
+            messages: now.conditions.into_iter().map(|condition| condition.text).collect(),
         })
     }
 
@@ -526,6 +562,23 @@ impl Service {
             metric("dnssec_bogus_total", "counter", "Answers with wrong or missing signatures.", &one(dns.bogus));
             metric("log_skipped_total", "counter", "Queries that are missing in the log.", &one(dns.skipped));
             metric("log_failing", "gauge", "Whether the log cannot be written.", &one(dns.failing.into()));
+        }
+        let host = &status.host;
+        if let Some((all, free)) = host.memory {
+            metric("host_memory_bytes", "gauge", "Memory of the machine.", &one(all));
+            metric("host_memory_available_bytes", "gauge", "Memory that programs can still get.", &one(free));
+        }
+        if let Some((all, free)) = host.disk {
+            metric("host_disk_bytes", "gauge", "Size of the file system with the data.", &one(all));
+            metric("host_disk_free_bytes", "gauge", "Free space on it.", &one(free));
+        }
+        if let Some([load, ..]) = host.load {
+            let load = [(String::new(), format!("{}.{:02}", load / 100, load % 100))];
+            metric("host_load1", "gauge", "Processes that want to run, on average over a minute.", &load);
+        }
+        if let Some(degrees) = host.temperature {
+            let degrees = [(String::new(), degrees.to_string())];
+            metric("host_temperature_celsius", "gauge", "The hottest sensor.", &degrees);
         }
         // Names of lists consist of letters, digits, - and _.
         let copies =

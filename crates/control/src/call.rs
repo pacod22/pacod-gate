@@ -123,6 +123,8 @@ pub enum Call {
     NoteFirewall(Firewall),
     /// `GET /v1/status`
     Status,
+    /// `POST /v1/debug-report`: a text without secrets and without anything about clients.
+    DebugReport,
     /// `POST /v1/alerts/test`: sends a message to every receiver.
     TestAlert,
     /// `GET /v1/statistics`
@@ -256,6 +258,7 @@ impl Call {
                 Call::NoteFirewall(parameters.read("what", Firewall::parse)?.ok_or_else(|| missing("what"))?)
             }
             ("GET", "/v1/status") => Call::Status,
+            ("POST", "/v1/debug-report") => Call::DebugReport,
             ("POST", "/v1/alerts/test") => Call::TestAlert,
             ("GET", "/v1/statistics") => {
                 let count = parameters.read("count", |text| number(text).filter(|count| *count <= MAX_TOP))?;
@@ -266,7 +269,7 @@ impl Call {
             | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
-            | (_, "/metrics" | "/v1/backup" | "/v1/restore") => {
+            | (_, "/metrics" | "/v1/backup" | "/v1/restore" | "/v1/debug-report") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
             _ => return Err(Failure::new(404, "there is nothing at this address")),
@@ -286,7 +289,8 @@ impl Call {
             // It contains addresses of lists and webhooks. Whoever changes it decides where this
             // gateway connects to.
             Call::Config | Call::Check | Call::Apply { .. } | Call::Rollback { .. } => (Role::Administrator, false),
-            Call::Settings | Call::Edit { .. } => (Role::Administrator, false),
+            // It shows how the configuration is built, but no text of it.
+            Call::Settings | Call::Edit { .. } | Call::DebugReport => (Role::Administrator, false),
             // It contains the differences of configurations.
             Call::Users | Call::Apps | Call::Audit { .. } => (Role::Administrator, false),
             Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit => (Role::Administrator, true),
@@ -422,6 +426,7 @@ impl Call {
                 method
             }
             Call::Status => out.path("GET", "/v1/status"),
+            Call::DebugReport => out.path("POST", "/v1/debug-report"),
             Call::TestAlert => out.path("POST", "/v1/alerts/test"),
             Call::Statistics { count } => {
                 let method = out.path("GET", "/v1/statistics");
@@ -592,6 +597,7 @@ mod tests {
             Call::NoteFirewall(Firewall::Activate),
             Call::NoteFirewall(Firewall::Failed),
             Call::Status,
+            Call::DebugReport,
             Call::Statistics { count: 3 },
             Call::Metrics,
         ] {
@@ -625,6 +631,7 @@ mod tests {
             ("GET", "/v1/audit?number=5", 400),
             ("GET", "/v1/audit?number=5&hash=0A", 400),
             ("GET", "/v1/audit/accept", 405),
+            ("GET", "/v1/debug-report", 405),
             ("POST", "/v1/firewall/note", 400),
             ("POST", "/v1/firewall/note?what=nothing", 400),
         ] {

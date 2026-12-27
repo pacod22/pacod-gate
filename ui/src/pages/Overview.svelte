@@ -1,5 +1,5 @@
 <script>
-	import { app, attempt, get, link, may, often, post, tell } from '../lib/state.svelte.js';
+	import { app, attempt, call, get, link, may, often, post, tell } from '../lib/state.svelte.js';
 	import { clean, duration, moment, number, percent } from '../lib/text.js';
 
 	let status = $state(null);
@@ -8,6 +8,7 @@
 	let busy = $state('');
 	let minutes = $state(5);
 	let group = $state('');
+	let text = $state('');
 
 	const total = $derived(Object.values(status?.dns?.queries ?? {}).reduce((sum, value) => sum + value, 0));
 	const blocked = $derived(status?.dns?.queries.blocked ?? 0);
@@ -42,6 +43,14 @@
 		else if (failed.length) tell(failed.map(({ name, problem }) => clean(`${name}: ${problem}`)).join('; '), { wrong: true });
 		else tell('Every receiver has got the message.');
 	});
+	const report = () => run('report', async () => (text = await (await call('POST', '/v1/debug-report')).text()));
+	const save = () => {
+		const address = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+		const node = document.createElement('a');
+		Object.assign(node, { href: address, download: 'pacod-gate-report.txt' }).click();
+		setTimeout(() => URL.revokeObjectURL(address), 60000);
+	};
+	const mb = (bytes) => `${number(Math.floor(bytes / 1048576))} MB`;
 	const groups = $derived((may('administrator') ? (app.config?.settings.group ?? []) : []).map((entry) => entry.name));
 </script>
 
@@ -75,6 +84,16 @@
 		</dl>
 	{:else}
 		<p class="problem" role="alert">The DNS process is not running.</p>
+	{/if}
+
+	{#if status.host.memory || status.host.disk || status.host.load}
+		{@const { load, cores, memory, disk, temperature } = status.host}
+		<dl class="tiles">
+			{#if load}<div><dt>Load of the machine</dt><dd>{(load[0] / 100).toFixed(2)}</dd><small>{cores} cores; {(load[2] / 100).toFixed(2)} over 15 minutes</small></div>{/if}
+			{#if memory}<div><dt>Free memory</dt><dd>{mb(memory[1])}</dd><small>of {mb(memory[0])}</small></div>{/if}
+			{#if disk}<div><dt>Free on the disk</dt><dd>{mb(disk[1])}</dd><small>of {mb(disk[0])}</small></div>{/if}
+			{#if temperature != null}<div><dt>Temperature</dt><dd>{temperature} °C</dd></div>{/if}
+		</dl>
 	{/if}
 
 	{#if status.dns && may('operator')}
@@ -138,5 +157,13 @@
 			</ul>
 		{/if}
 	</section>
+	{#if may('administrator')}
+		<section class="card">
+			<header class="bar"><h2>Debug report</h2><button disabled={!!busy} onclick={report}>{busy === 'report' ? 'Working …' : 'Make a report'}</button>
+				{#if text}<button onclick={save}>Save as a file</button>{/if}</header>
+			<p><small>For somebody who helps you. It contains no passwords, keys, names or addresses, and is never sent anywhere. Read it before you give it to somebody.</small></p>
+			{#if text}<pre class="mono result">{text.split('\n').map(clean).join('\n')}</pre>{/if}
+		</section>
+	{/if}
 	<p><small>pacod-gate {clean(status.program)}</small></p>
 {/if}

@@ -135,6 +135,7 @@ fn control_starts_only_its_own_program() {
     let rights = Rights { read: &[Path::new("/")], write: &[&versions], execute: &execute, calls: Calls::Control };
     with(rights, || {
         assert!(Command::new(&program).status().expect("allowed").success());
+        assert!(pacod_gate_sys::disk::space(&versions).expect("allowed").0 > 0, "for the status");
         assert!(refused(Command::new("/bin/sh").spawn()));
         fs::rename(versions.join("policy"), versions.join("other")).expect("allowed");
         fs::create_dir(versions.join("new")).expect("allowed");

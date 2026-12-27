@@ -17,6 +17,7 @@ use crate::answers::{Failure, ReceiverState, Tested, printable};
 use crate::audit::{Action, Shown, summary};
 use crate::detect::{Detector, Kind};
 use crate::devices::{Devices, Kernel};
+use crate::host::Host;
 use crate::link::{Request, State};
 use crate::send::Delivery;
 use crate::service::{Names, RECEIVER, Service};
@@ -141,7 +142,8 @@ impl Service {
             if !wanted.workers.is_empty() {
                 let dns = self.store().link().ask::<State>(&Request::State);
                 let version = self.store().active().ok().flatten();
-                let conditions = self.conditions(&dns, version, &self.updater().attempts(), true);
+                let host = Host::look(self.store().root());
+                let conditions = self.conditions(&dns, version, &self.updater().attempts(), &host, true);
                 let messages = tracker.step(now(), &conditions, dns.is_ok());
                 if !messages.is_empty() {
                     messages.into_iter().for_each(|message| self.tell(&wanted.workers, &message));
