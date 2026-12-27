@@ -24,4 +24,16 @@ Everything with 3 brings no gain that is certain. Memory of `dns` when idle with
 
 With `z` for `control`, the configuration and their libraries, the sum of all sections was only 88,516 bytes smaller. With `z` for the crate `pacod-gate` too, stored answers were 12 % slower.
 
+## The command line in a crate of its own
+
+With leases (7.3) the program had 8,812,112 bytes on aarch64, too close to the limit on x86_64. The command line, the imports, the backup commands and the DHCP process are now in `crates/commands`, built with `s`. The process `dns` stays in `crates/pacod-gate`, built with `3`. Measured as above:
+
+| Setting | Stored | Blocked | New | Bytes |
+| --- | --- | --- | --- | --- |
+| Before | 482,441 | 662,497 | 84,093 | 8,812,112 |
+| The same program again | 482,138 | 659,519 | 85,272 | 8,812,112 |
+| **`commands` with `s`** | **480,078** | **662,461** | **84,111** | **8,431,712** |
+
+Two other ways were smaller and are not used. With the process `dns` moved into the crate `dns`, the program had 7,826,592 bytes, but stored answers were about 3 % slower in five measurements of nine rounds. With `commands` at `3` they were as slow, so the place of the process is the cause and not the setting; why is not known. With `pacod-gate` at `s` as well, it had 7,690,176 bytes and was 5.5 % slower.
+
 `panic = "abort"` is not used: an error in the program in one request would end the whole process.

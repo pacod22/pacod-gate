@@ -41,7 +41,23 @@ pub fn receiver(interface: &str, port: u16) -> io::Result<UdpSocket> {
     system::receiver(interface, port)
 }
 
-/// Sends IPv4 packets to a MAC address. Receives nothing.
+/// Receives all ARP messages of an interface: only the part after the header of Ethernet. The socket has
+/// the type for UDP because that is what can wait for it; it can only receive. Needs the right to use raw
+/// packets.
+pub fn arp(interface: u32) -> io::Result<UdpSocket> {
+    system::arp(interface)
+}
+
+/// What a packet contains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// IPv4, from its header on.
+    Ipv4,
+    /// An ARP message.
+    Arp,
+}
+
+/// Sends packets to a MAC address. Receives nothing.
 #[derive(Debug)]
 pub struct Sender(#[allow(dead_code, reason = "only Linux uses it")] std::os::fd::OwnedFd);
 
@@ -51,15 +67,15 @@ impl Sender {
         system::open().map(Sender)
     }
 
-    /// Sends a whole packet, which begins with the header of IPv4.
-    pub fn send(&self, interface: u32, to: Mac, packet: &[u8]) -> io::Result<()> {
-        system::send(self, interface, to, packet)
+    /// Sends a whole packet, without the header of Ethernet.
+    pub fn send(&self, interface: u32, to: Mac, content: Content, packet: &[u8]) -> io::Result<()> {
+        system::send(self, interface, to, content, packet)
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod system {
-    use super::{Interface, Mac, Sender, UdpSocket, io};
+    use super::{Content, Interface, Mac, Sender, UdpSocket, io};
 
     fn unsupported<T>() -> io::Result<T> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "DHCP works only on Linux"))
@@ -73,11 +89,21 @@ mod system {
         unsupported()
     }
 
+    pub(super) fn arp(_interface: u32) -> io::Result<UdpSocket> {
+        unsupported()
+    }
+
     pub(super) fn open() -> io::Result<std::os::fd::OwnedFd> {
         unsupported()
     }
 
-    pub(super) fn send(_sender: &Sender, _interface: u32, _to: Mac, _packet: &[u8]) -> io::Result<()> {
+    pub(super) fn send(
+        _sender: &Sender,
+        _interface: u32,
+        _to: Mac,
+        _content: Content,
+        _packet: &[u8],
+    ) -> io::Result<()> {
         unsupported()
     }
 }
@@ -88,7 +114,7 @@ mod system {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr;
 
-    use super::{Interface, Ipv4Addr, Mac, Sender, UdpSocket, io};
+    use super::{Content, Interface, Ipv4Addr, Mac, Sender, UdpSocket, io};
 
     pub(super) fn find(socket: &UdpSocket, name: &str) -> io::Result<Interface> {
         // SAFETY: `SIOCGIFINDEX` fills the number.
@@ -158,6 +184,32 @@ mod system {
         Ok(fd.into())
     }
 
+    pub(super) fn arp(interface: u32) -> io::Result<UdpSocket> {
+        // Without a protocol, nothing arrives before the socket belongs to the interface.
+        let fd = socket(libc::AF_PACKET, libc::SOCK_DGRAM)?;
+        let address = place(interface, Content::Arp);
+        // SAFETY: `address` lives during the call and has the size given.
+        check(unsafe {
+            let size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            libc::bind(fd.as_raw_fd(), ptr::from_ref(&address).cast(), size)
+        })?;
+        Ok(fd.into())
+    }
+
+    /// An interface and the kind of packets.
+    fn place(interface: u32, content: Content) -> libc::sockaddr_ll {
+        // SAFETY: a plain C structure, for which all bits zero is a valid value.
+        let mut address: libc::sockaddr_ll = unsafe { zeroed() };
+        let protocol = match content {
+            Content::Ipv4 => libc::ETH_P_IP,
+            Content::Arp => libc::ETH_P_ARP,
+        };
+        address.sll_family = libc::AF_PACKET as _;
+        address.sll_protocol = (protocol as u16).to_be();
+        address.sll_ifindex = interface as _;
+        address
+    }
+
     pub(super) fn open() -> io::Result<OwnedFd> {
         // Without a protocol, it receives nothing.
         socket(libc::AF_PACKET, libc::SOCK_DGRAM)
@@ -170,12 +222,8 @@ mod system {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    pub(super) fn send(sender: &Sender, interface: u32, to: Mac, packet: &[u8]) -> io::Result<()> {
-        // SAFETY: a plain C structure, for which all bits zero is a valid value.
-        let mut address: libc::sockaddr_ll = unsafe { zeroed() };
-        address.sll_family = libc::AF_PACKET as _;
-        address.sll_protocol = (libc::ETH_P_IP as u16).to_be();
-        address.sll_ifindex = interface as _;
+    pub(super) fn send(sender: &Sender, interface: u32, to: Mac, content: Content, packet: &[u8]) -> io::Result<()> {
+        let mut address = place(interface, content);
         address.sll_halen = to.len() as _;
         address.sll_addr[..to.len()].copy_from_slice(&to);
         // SAFETY: both pointers and lengths belong to values that live during the call.

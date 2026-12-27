@@ -4,7 +4,8 @@
 use libfuzzer_sys::fuzz_target;
 use pacod_gate_config::{Change, Config, edit, settings};
 
-const TEXT: &str = "# a\n[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[rule]]\nmatch = \"a.example\" # b\naction = \"block\"\n";
+const TEXT: &str =
+    "# a\n[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[rule]]\nmatch = \"a.example\" # b\naction = \"block\"\n";
 
 fuzz_target!(|input: &str| {
     let (changes, text) = input.split_once('\u{0}').unwrap_or((input, TEXT));

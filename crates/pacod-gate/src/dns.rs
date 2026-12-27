@@ -28,7 +28,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::LocalSet;
 use tokio::time::timeout;
 
-use crate::Finished;
+use pacod_gate_commands::Finished;
 
 /// Connections at the same time.
 const CONNECTIONS: usize = 16;

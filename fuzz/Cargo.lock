@@ -830,6 +830,7 @@ dependencies = [
  "argon2",
  "hyper",
  "pacod-gate-config",
+ "pacod-gate-dhcp",
  "pacod-gate-lists",
  "pacod-gate-policy",
  "pacod-gate-qlog",

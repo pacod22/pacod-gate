@@ -38,6 +38,8 @@ fn the_layout_has_the_crates_of_the_plan() {
         "gateway",
         "control",
         "pacod-gate",
+        // Not in the plan: docs/adr/0009.
+        "commands",
         "xtask",
     ];
     expected.sort_unstable();

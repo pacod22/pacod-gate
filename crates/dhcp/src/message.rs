@@ -12,6 +12,10 @@ const COOKIE: [u8; 4] = [99, 130, 83, 99];
 /// Where the fields for the name of the server and for a file are. Options can go on there.
 const SERVER_NAME: std::ops::Range<usize> = 44..108;
 const FILE: std::ops::Range<usize> = 108..236;
+/// What every device accepts, and the most that fits into one Ethernet packet, with the headers of IP and
+/// UDP.
+const PACKET: std::ops::RangeInclusive<usize> = 576..=1500;
+const HEADERS: usize = 28;
 /// Longest client identifier: more is not possible in one option.
 const MAX_ID: usize = 255;
 
@@ -42,12 +46,18 @@ pub mod option {
     pub const KIND: u8 = 53;
     /// The address of the server.
     pub const SERVER: u8 = 54;
+    /// The options that the device wants.
+    pub const WANTED: u8 = 55;
+    /// The longest message that the device accepts.
+    pub const LONGEST: u8 = 57;
     /// After this time, the device asks this server again.
     pub const RENEW: u8 = 58;
     /// After this time, it asks every server.
     pub const REBIND: u8 = 59;
     /// How the device wants to be recognised.
     pub const CLIENT_ID: u8 = 61;
+    /// An address without an offer before.
+    pub const RAPID_COMMIT: u8 = 80;
 }
 
 /// What a message is for.
@@ -102,6 +112,12 @@ pub struct Message {
     pub server: Option<Ipv4Addr>,
     /// What it calls itself. Nothing about it is checked.
     pub name: Option<Vec<u8>>,
+    /// The options that it wants. Without this list, it did not say so.
+    pub wanted: Option<Vec<u8>>,
+    /// Longest answer that it accepts, in bytes.
+    pub room: usize,
+    /// It wants an address without an offer before.
+    pub rapid_commit: bool,
 }
 
 impl Message {
@@ -147,8 +163,29 @@ impl Message {
             requested: optional(found.requested)?,
             server: optional(found.server)?,
             name: found.name.filter(|name| !name.is_empty()),
+            wanted: found.wanted,
+            room: found.room.clamp(*PACKET.start(), *PACKET.end()) - HEADERS,
+            rapid_commit: found.rapid_commit,
         })
     }
+
+    /// Whether the device has use for an option.
+    pub fn wants(&self, number: u8) -> bool {
+        self.wanted.as_ref().is_none_or(|wanted| wanted.contains(&number))
+    }
+}
+
+/// What a device calls itself as one part of a DNS name: small letters, digits and `-`, without the
+/// domain. `None` if nothing is left.
+pub fn label(name: &[u8]) -> Option<String> {
+    let first = name.split(|byte| *byte == b'.').next()?;
+    let fits = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
+    let text: String =
+        first.iter().filter(|byte| fits(byte)).map(|byte| char::from(byte.to_ascii_lowercase())).collect();
+    let text = text.trim_start_matches('-');
+    // Only ASCII, so every place is the border of a letter.
+    let text = text[..text.len().min(63)].trim_end_matches('-');
+    (!text.is_empty()).then(|| text.into())
 }
 
 /// `Some(None)` for a missing address, `None` for a wrong one.
@@ -174,6 +211,9 @@ struct Options {
     server: Option<Vec<u8>>,
     id: Option<Vec<u8>>,
     name: Option<Vec<u8>>,
+    wanted: Option<Vec<u8>>,
+    room: usize,
+    rapid_commit: bool,
     overload: u8,
 }
 
@@ -199,6 +239,16 @@ impl Options {
                 option::SERVER => &mut self.server,
                 option::CLIENT_ID => &mut self.id,
                 option::HOST_NAME => &mut self.name,
+                option::WANTED => &mut self.wanted,
+                option::LONGEST => {
+                    // A wrong one is no reason to leave a device without an address.
+                    self.room = <[u8; 2]>::try_from(value).map_or(0, |value| u16::from_be_bytes(value).into());
+                    continue;
+                }
+                option::RAPID_COMMIT => {
+                    self.rapid_commit = true;
+                    continue;
+                }
                 option::OVERLOAD => {
                     self.overload = one(value)?;
                     continue;
@@ -231,6 +281,11 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// The number of bytes without the padding.
+    pub(crate) fn length(&self) -> usize {
+        HEAD + 3 + self.options.iter().map(|(_, value)| 2 + value.len()).sum::<usize>() + 1
+    }
+
     /// The bytes of the answer.
     pub fn write(&self) -> Vec<u8> {
         let mut out = vec![0; HEAD];
@@ -243,6 +298,9 @@ impl Reply {
         out[236..].copy_from_slice(&COOKIE);
         out.extend([option::KIND, 1, self.kind as u8]);
         for (number, value) in &self.options {
+            if value.is_empty() {
+                out.extend([*number, 0]);
+            }
             for part in value.chunks(255) {
                 out.extend([*number, part.len() as u8]);
                 out.extend(part);
@@ -309,6 +367,36 @@ pub(crate) mod tests {
         let mut bytes = request(Kind::Discover, MAC, &[]);
         bytes[FILE][..5].copy_from_slice(&[61, 3, b'a', b'b', b'c']);
         assert_eq!(Message::parse(&bytes).expect("valid").client, Client::Mac(MAC));
+    }
+
+    #[test]
+    fn what_a_device_accepts() {
+        let read = |options: &[(u8, &[u8])]| Message::parse(&request(Kind::Discover, MAC, options)).expect("valid");
+        let plain = read(&[]);
+        assert_eq!((plain.room, plain.rapid_commit, plain.wants(66)), (548, false, true));
+        let more = read(&[(option::LONGEST, &[4, 0]), (option::RAPID_COMMIT, b""), (option::WANTED, &[1, 3])]);
+        assert_eq!((more.room, more.rapid_commit, more.wants(3), more.wants(66)), (996, true, true, false));
+        for (wrong, room) in [(&[0, 1][..], 548), (&[255, 255], 1472), (&[1], 548), (&[], 548)] {
+            assert_eq!(read(&[(option::LONGEST, wrong)]).room, room);
+        }
+    }
+
+    #[test]
+    fn names_of_devices() {
+        for (name, wanted) in [
+            (&b"TV"[..], Some("tv")),
+            (b"Anna's iPhone", Some("annasiphone")),
+            (b"pc.example.com", Some("pc")),
+            (b"-a_b-\xc3\xa4-", Some("ab")),
+            (b".x", None),
+            (b"--", None),
+            (b"\0\n\x1b[2J", Some("2j")),
+            (b"", None),
+        ] {
+            assert_eq!(label(name).as_deref(), wanted, "{name:?}");
+        }
+        assert_eq!(label(&[b'a'; 200]).expect("a name").len(), 63);
+        assert_eq!(label(&[&[b'a'; 62][..], b"-bc"].concat()).expect("a name"), "a".repeat(62));
     }
 
     #[test]

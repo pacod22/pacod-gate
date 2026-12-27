@@ -6,9 +6,9 @@ use std::net::IpAddr;
 
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
-    Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, Explained, Failure, Finding, Firewall,
-    Host, Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Overview, Role, RolledBack,
-    Search, Service, Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
+    Account, Activated, AppPassword, Applied, Audited, Call, Caller, Checked, DhcpLeases, Explained, Failure, Finding,
+    Firewall, Host, Invited, Line, MAX_ENTRIES, MAX_LINES, MAX_PAUSE, NewAppPassword, Outcome, Overview, Role,
+    RolledBack, Search, Service, Shown, Status, Store, Tested, Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -85,6 +85,7 @@ impl Command {
             ("note-firewall", [what]) => Command::Call(Call::NoteFirewall(Firewall::parse(what)?)),
             ("findings", []) => Command::Call(Call::Findings),
             ("devices", []) => Command::Call(Call::Devices),
+            ("leases", []) => Command::Call(Call::Leases),
             ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
                 let mut options = Options::parse(options, &[])?;
@@ -275,6 +276,10 @@ fn show(service: &Service, call: &Call) -> Finished {
                 |finding: &Finding| format!("{} {}\n", time(finding.time.div_euclid(1000)), printable(&finding.text()));
             let text: String = found.iter().map(line).collect();
             say(if found.is_empty() { "nothing suspicious in the query log\n" } else { &text })
+        }
+        Call::Leases => {
+            let found: DhcpLeases = ask(service, call, Vec::new())?;
+            say(&show_leases(&found))
         }
         Call::Devices => {
             let found: Overview = ask(service, call, Vec::new())?;
@@ -493,6 +498,27 @@ fn show_devices(found: &Overview) -> String {
         for address in &device.addresses {
             text += &format!("  {}\n", address.address);
         }
+    }
+    text
+}
+
+fn show_leases(found: &DhcpLeases) -> String {
+    if found.leases.is_empty() {
+        return "no device has an address\n".into();
+    }
+    let mut text = String::new();
+    for lease in &found.leases {
+        let until = match lease.until {
+            Some(until) => format!("until {}", time(until)),
+            None => "not in use".into(),
+        };
+        let mac = lease.mac.as_deref().unwrap_or("MAC address not known");
+        let name = lease.name.iter().map(|name| format!(", {}", printable(name))).collect::<String>();
+        let fixed = if lease.fixed { ", fixed" } else { "" };
+        text += &format!("{} {mac}{name}\n  {}, {until}{fixed}\n", lease.address, lease.interface);
+    }
+    if found.total > found.leases.len() {
+        text += &format!("and {} more\n", found.total - found.leases.len());
     }
     text
 }

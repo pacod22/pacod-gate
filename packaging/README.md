@@ -57,7 +57,25 @@ It is off after the installation: two DHCP servers in one network disturb each o
    - Containers: `docker compose --profile dhcp up -d`
 3. `pacod-gate status` shows how many addresses are in use, or why there are none.
 
-Devices get the address of this machine as DNS server.
+Devices get the address of this machine as DNS server. More is possible:
+
+```toml
+[[dhcp]]
+interface = "eth0"
+range = ["192.168.1.100", "192.168.1.200"]
+router = "192.168.1.1"
+known_only = false             # true: only devices with a fixed address get one
+domain = "home.arpa"           # where devices search for short names
+ntp = ["192.168.1.1"]          # time servers
+option = [{ number = 66, text = "boot.home.arpa" }]   # others by number: text, addresses or hex
+
+[[dhcp.fixed]]                 # always the same address, also outside of the range
+mac = "02:00:00:00:00:02"      # or id = "ff00...", the identifier that the device sends
+address = "192.168.1.20"
+name = "printer"
+```
+
+`pacod-gate leases` shows which device has which address.
 
 ## Access from the network
 

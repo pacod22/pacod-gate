@@ -3,6 +3,7 @@
 # Runs as root in a container WITHOUT network that is thrown away: this server must never answer devices of
 # a real network. dhcp.Dockerfile makes an image with the clients. The container needs NET_ADMIN, SYS_ADMIN
 # and NET_RAW for the networks, and NET_BROADCAST and BPF for systemd-networkd.
+# dhcp-load.py needs python3.
 #
 # Usage: dhcp.sh <program>, with the least number of clients in CLIENTS
 set -eu
@@ -125,11 +126,95 @@ pacod-gate status | tee /tmp/status
 grep -q 'dhcp: running' /tmp/status || fail "the status does not show it"
 grep -q "  lan0: $(echo "$all" | wc -l | tr -d ' ') of 51 addresses in use" /tmp/status || fail "the number of leases"
 
-# Another version without a restart: the range is smaller, and who has an address outside must move.
+pacod-gate leases > /tmp/leases
+[ "$(grep -c '^10.77.0.1.. 02:00:00:00:0' /tmp/leases)" = "$(echo "$all" | wc -l | tr -d ' ')" ] || { cat /tmp/leases; fail "the list of leases"; }
+
+# Another version without a restart. The first address belongs to a device that nobody has told the server
+# about, and the last one is for one device.
+device printer 02:00:00:00:09:01
+ip -n printer addr add 10.77.0.200/24 dev eth0
 config '[[dhcp]]
 interface = "lan0"
-range = ["10.77.0.200", "10.77.0.210"]'
+range = ["10.77.0.200", "10.77.0.202"]
+domain = "home.arpa"
+ntp = ["10.77.0.9"]
+option = [{ number = 66, text = "boot.example" }]
+[[dhcp.fixed]]
+mac = "02:00:00:00:09:02"
+address = "10.77.0.250"
+name = "camera"'
 until_ok "new range" grep -q 'lan0: addresses 10.77.0.200 to' /tmp/dhcp.log
+if command -v busybox > /dev/null && busybox --list | grep -qx udhcpc; then
+	printf '#!/bin/sh\n[ $1 != bound ] || echo "$ip $domain $ntpsrv $tftp" > "/tmp/got-$interface"\n' > /tmp/udhcpc
+	get() {
+		rm -f /tmp/got-eth0
+		ip netns exec "$1" busybox udhcpc -i eth0 -s /tmp/udhcpc -f -q -n -t 3 -O ntpsrv -O tftp > "/tmp/$1.out" 2>&1 && cat /tmp/got-eth0
+	}
+	device next 02:00:00:00:09:03
+	[ "$(get next)" = '10.77.0.201 home.arpa 10.77.0.9 boot.example' ] || { cat /tmp/got-eth0; fail "an address in use, or the settings"; }
+	grep -q 'lan0: 10.77.0.200 is in use by 02:00:00:00:09:01' /tmp/dhcp.log || fail "nobody says who uses the address"
+	device camera 02:00:00:00:09:02
+	get camera | grep -q '^10.77.0.250 ' || fail "the fixed address"
+	pacod-gate leases | grep -A1 '10.77.0.250 02:00:00:00:09:02, camera' | grep -q ', fixed$' || fail "the fixed address in the list"
+	device last 02:00:00:00:09:04
+	get last | grep -q '^10.77.0.202 ' || fail "the last address"
+	pacod-gate status | grep -q 'attention: almost no addresses left on lan0: 3 of 3 are in use' || fail "no word about a full range"
+	echo "address in use, fixed address, settings: right"
+fi
+
+# Many devices at once.
+if command -v python3 > /dev/null; then
+	ip link add big0 type bridge
+	ip link set big0 address 02:00:00:00:00:03 up
+	ip addr add 10.80.0.1/22 dev big0
+	ip link add load0 type veth peer name load1
+	ip link set load0 master big0 up
+	ip link set load1 up
+	config '[[dhcp]]
+interface = "big0"
+range = ["10.80.0.10", "10.80.3.250"]'
+	until_ok "the network for many devices" grep -q 'big0: addresses' /tmp/dhcp.log
+	python3 "$(dirname "$0")/dhcp-load.py" load1 250 5 || fail "250 new devices"
+	pacod-gate status | grep -q 'big0: 250 of ' || fail "the number of devices"
+	# The same devices again: they get the same addresses, so nobody else can have them.
+	python3 "$(dirname "$0")/dhcp-load.py" load1 250 5 || fail "250 known devices"
+	pacod-gate status | grep -q 'big0: 250 of ' || fail "the number of devices the second time"
+	awk '/^(RssAnon|VmRSS)/ {printf "%s %s kB  ", $1, $2} END {print "with 250 devices"}' "/proc/$(pgrep -x -f 'pacod-gate dhcp')/status"
+	# The leases are in the file, also after an end without warning. Another user can only read them.
+	server() { pgrep -x -f 'pacod-gate dhcp'; }
+	before=$(pacod-gate leases); old=$(server)
+	kill -9 "$old"
+	until_ok "a new start" sh -c "pgrep -x -f 'pacod-gate dhcp' | grep -qv '^$old$' && pacod-gate leases > /tmp/after"
+	[ "$(cat /tmp/after)" = "$before" ] || { diff /tmp/after /tmp/last; fail "leases were lost"; }
+	[ "$(stat -c '%a %U:%G' $root/dhcp/leases)" = '640 pacod-gate-dhcp:pacod-gate' ] || fail "the rights of the file"
+	# From a backup, on a machine that knows nothing. It also has those of the networks before.
+	echo 'a passphrase of this test' | pacod-gate backup /root/backup | grep -qE ' 2[5-9][0-9] leases' || fail "the backup lacks the leases"
+	rm $root/dhcp/leases; kill -9 "$(server)"
+	until_ok "a start without leases" sh -c "pacod-gate status | grep -q 'big0: 0 of '"
+	echo 'a passphrase of this test' | pacod-gate restore /root/backup > /tmp/last || fail "restore"
+	until_ok "the leases of the backup" sh -c "pacod-gate status | grep -q 'big0: 250 of '"
+	[ "$(pacod-gate leases)" = "$before" ] || fail "other leases than in the backup"
+	# If nothing can be written, no device gets an address, and somebody hears about it.
+	mkdir $root/dhcp/leases.new
+	old=$(server); kill -9 "$old"
+	until_ok "a start without a place for leases" sh -c "pacod-gate status | grep -q 'attention: devices get no addresses, because the leases cannot be written'"
+	if python3 "$(dirname "$0")/dhcp-load.py" load1 3 3 5000 > /tmp/last; then fail "an address without a lease in the file"; fi
+	grep -q '^0 of 3' /tmp/last || { cat /tmp/last; fail "some got an address without a lease in the file"; }
+	rmdir $root/dhcp/leases.new
+	python3 "$(dirname "$0")/dhcp-load.py" load1 3 10 5000 || fail "no addresses after the problem is over"
+	if pacod-gate status | grep 'cannot be written'; then fail "the problem stays"; fi
+	# On a full disk, the reserve is enough for many leases.
+	mount -t tmpfs -o "size=1200k,mode=750,uid=$(id -u pacod-gate-dhcp),gid=$(getent group pacod-gate | cut -d: -f3)" tmpfs $root/dhcp
+	kill -9 "$(server)"
+	until_ok "a start on a small disk" test -s $root/dhcp/reserve
+	dd if=/dev/zero of=$root/dhcp/rest bs=1k 2> /dev/null || true
+	python3 "$(dirname "$0")/dhcp-load.py" load1 100 10 6000 || fail "no addresses on a full disk"
+	[ ! -e $root/dhcp/reserve ] || fail "the disk was not full"
+	rm $root/dhcp/rest
+	# More than that is suspicious: some have to wait, and somebody hears about it.
+	if python3 "$(dirname "$0")/dhcp-load.py" load1 600 3 1000 > /tmp/last; then cat /tmp/last; fail "no limit for new devices"; fi
+	pacod-gate status | grep -q 'attention: too many new devices at once on big0' || fail "no word about too many devices"
+fi
 # A new interface needs new sockets.
 ip link add lan1 type bridge
 ip link set lan1 address 02:00:00:00:00:02 up
@@ -144,6 +229,4 @@ until_ok "new interface" grep -q 'lan1: addresses 10.78.0.100' /tmp/dhcp.log
 until_ok "wrong range" sh -c "pacod-gate status | grep -q 'attention: no addresses on lan0: the range is not in the network'"
 config ''
 until_ok "no DHCP any more" sh -c "! pacod-gate status | grep -q ' addresses in use'"
-memory=$(awk '/^(RssAnon|VmRSS)/ {printf "%s %s kB  ", $1, $2}' "/proc/$(pgrep -f 'pacod-gate dhcp' | head -1)/status")
-echo "memory: $memory"
 echo "dhcp: everything as expected"

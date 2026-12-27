@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use serde::Deserialize;
 
 use crate::bypass::is_interface;
+use crate::text::{mac, name};
 use crate::{Config, Problem};
 
 /// Most entries `[[dhcp]]`.
@@ -11,6 +13,15 @@ const MAX_ENTRIES: usize = 16;
 const MAX_ADDRESSES: u32 = 65_536;
 /// Longest lease in seconds: a year.
 const LONGEST: u32 = 365 * 86_400;
+/// Most devices with a fixed address behind one interface.
+const MAX_FIXED: usize = 4096;
+/// Most further options.
+const MAX_OPTIONS: usize = 32;
+/// Most servers of one kind.
+const MAX_SERVERS: usize = 8;
+/// Options that the server sets itself, or that only devices send.
+const OWN_OPTIONS: [u8; 24] =
+    [0, 1, 3, 6, 12, 15, 28, 42, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 61, 80, 81, 82, 118, 255];
 
 /// `[[dhcp]]`: addresses for the devices behind one interface.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -25,6 +36,54 @@ pub struct Dhcp {
     /// How long an address belongs to a device, for example `30m`, `24h` or `7d`.
     #[serde(default = "day")]
     pub lease: String,
+    /// Only devices with an entry in `fixed` get an address.
+    #[serde(default)]
+    pub known_only: bool,
+    /// Devices that ask for it get their address with one question instead of two. Only for networks in
+    /// which this is the only DHCP server.
+    #[serde(default)]
+    pub rapid_commit: bool,
+    /// DNS servers for the devices. Without them: this machine.
+    pub dns: Option<Vec<Ipv4Addr>>,
+    /// The domain in which devices search for short names.
+    pub domain: Option<String>,
+    /// Time servers.
+    #[serde(default)]
+    pub ntp: Vec<Ipv4Addr>,
+    /// Further options, by their number.
+    #[serde(default)]
+    pub option: Vec<DhcpOption>,
+    /// Devices that always get the same address.
+    #[serde(default)]
+    pub fixed: Vec<Fixed>,
+}
+
+/// `[[dhcp.option]]`: one more setting for devices, with exactly one kind of value.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpOption {
+    /// The number of the option, as in the list of IANA.
+    pub number: u8,
+    /// A text.
+    pub text: Option<String>,
+    /// IPv4 addresses.
+    pub addresses: Option<Vec<Ipv4Addr>>,
+    /// Bytes, for example `01 04 c0a80101`.
+    pub hex: Option<String>,
+}
+
+/// `[[dhcp.fixed]]`: a device that always gets the same address.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fixed {
+    /// Its MAC address.
+    pub mac: Option<String>,
+    /// Or the identifier that it sends, as bytes.
+    pub id: Option<String>,
+    /// The address. It can be outside of the range.
+    pub address: Ipv4Addr,
+    /// Its name.
+    pub name: Option<String>,
 }
 
 fn day() -> String {
@@ -44,6 +103,38 @@ pub struct Range {
     pub router: Option<Ipv4Addr>,
     /// Lease time in seconds.
     pub lease: u32,
+    /// Only devices in `fixed` get an address.
+    pub known_only: bool,
+    /// Addresses with one question instead of two.
+    pub rapid_commit: bool,
+    /// DNS servers, or `None` for this machine.
+    pub dns: Option<Vec<Ipv4Addr>>,
+    /// The domain.
+    pub domain: Option<String>,
+    /// Further options, with their bytes.
+    pub options: Vec<(u8, Vec<u8>)>,
+    /// Devices with a fixed address.
+    pub fixed: Vec<FixedAddress>,
+}
+
+/// How a device is recognised.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DhcpDevice {
+    /// By its MAC address.
+    Mac([u8; 6]),
+    /// By the identifier that it sends.
+    Id(Vec<u8>),
+}
+
+/// A checked [`Fixed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedAddress {
+    /// The device.
+    pub device: DhcpDevice,
+    /// Its address.
+    pub address: Ipv4Addr,
+    /// Its name, in small letters.
+    pub name: Option<String>,
 }
 
 impl Config {
@@ -78,13 +169,135 @@ impl Config {
             if found.iter().any(|other| first <= other.last && other.first <= last) {
                 return Err(wrong("another entry has the same addresses"));
             }
+            // The leases of all interfaces are in one file.
+            let has_same =
+                |fixed: &Fixed| found.iter().flat_map(|other| &other.fixed).any(|other| other.address == fixed.address);
+            if entry.fixed.iter().any(has_same) {
+                return Err(wrong("another entry has the same fixed address"));
+            }
             let lease = duration(&entry.lease)
                 .filter(|lease| (120..=LONGEST).contains(lease))
                 .ok_or_else(|| wrong("lease must be between 2 minutes and a year, such as 30m, 24h or 7d"))?;
-            found.push(Range { interface: entry.interface.clone(), first, last, router: entry.router, lease });
+            let is_device = |address: &Ipv4Addr| !address.is_unspecified() && !address.is_multicast();
+            if entry.dns.iter().chain([&entry.ntp]).any(|all| all.len() > MAX_SERVERS || !all.iter().all(is_device)) {
+                return Err(wrong("dns and ntp are lists with at most 8 addresses of servers"));
+            }
+            let domain = entry.domain.as_deref().map(|domain| match name(domain) {
+                Ok(name) if name.to_string() != "." => Ok(name.to_string().to_ascii_lowercase()),
+                _ => Err(wrong("domain must be a name such as home.arpa")),
+            });
+            let mut options = Vec::new();
+            if !entry.ntp.is_empty() {
+                options.push((42, bytes(&entry.ntp)));
+            }
+            if entry.option.len() > MAX_OPTIONS {
+                return Err(wrong("at most 32 options are possible"));
+            }
+            for option in &entry.option {
+                let wrong = |what| Problem::new(format!("dhcp {number}, option {}", option.number), what);
+                if OWN_OPTIONS.contains(&option.number) {
+                    return Err(wrong("this option is set in another way, or cannot be set"));
+                }
+                if options.iter().any(|(other, _)| *other == option.number) {
+                    return Err(wrong("it is there twice"));
+                }
+                let value = option.value().ok_or_else(|| wrong("it needs one value: text, addresses or hex"))?;
+                if !(1..=255).contains(&value.len()) {
+                    return Err(wrong("the value must have between 1 and 255 bytes"));
+                }
+                options.push((option.number, value));
+            }
+            found.push(Range {
+                interface: entry.interface.clone(),
+                first,
+                last,
+                router: entry.router,
+                lease,
+                known_only: entry.known_only,
+                rapid_commit: entry.rapid_commit,
+                dns: entry.dns.clone(),
+                domain: domain.transpose()?,
+                options,
+                fixed: entry.fixed(number)?,
+            });
         }
         Ok(found)
     }
+}
+
+impl Dhcp {
+    fn fixed(&self, number: usize) -> Result<Vec<FixedAddress>, Problem> {
+        if self.fixed.len() > MAX_FIXED {
+            return Err(Problem::new(format!("dhcp {number}"), "at most 4096 fixed addresses are possible"));
+        }
+        let (mut devices, mut addresses, mut names) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let mut one = |entry: &Fixed| {
+            let device = match (&entry.mac, &entry.id) {
+                (Some(text), None) => {
+                    // The lowest bit of the first byte: for many devices at once.
+                    let mac = mac(text).filter(|mac| mac[0] & 1 == 0 && *mac != [0; 6]);
+                    DhcpDevice::Mac(mac.ok_or("mac must be a MAC address such as 02:00:00:00:00:01")?)
+                }
+                (None, Some(text)) => {
+                    let id = hex(text).filter(|id| (2..=255).contains(&id.len()));
+                    DhcpDevice::Id(id.ok_or("id must have between 2 and 255 bytes, such as 01020000000001")?)
+                }
+                _ => return Err("it needs mac or id"),
+            };
+            let name = entry.name.as_deref().map(|text| match name(text) {
+                Ok(name) if is_label(text) => Ok(name.to_string().to_ascii_lowercase()),
+                _ => Err("name must have only letters, digits and -, without the domain"),
+            });
+            let name = name.transpose()?;
+            if !devices.insert(device.clone()) {
+                return Err("another entry has the same device");
+            }
+            if !addresses.insert(entry.address) {
+                return Err("another entry has the same address");
+            }
+            if name.as_ref().is_some_and(|name| !names.insert(name.clone())) {
+                return Err("another entry has the same name");
+            }
+            Ok(FixedAddress { device, address: entry.address, name })
+        };
+        let place = |entry: &Fixed| format!("dhcp {number}, fixed address {}", entry.address);
+        self.fixed.iter().map(|entry| one(entry).map_err(|what| Problem::new(place(entry), what))).collect()
+    }
+}
+
+impl DhcpOption {
+    /// The bytes, if there is exactly one value.
+    fn value(&self) -> Option<Vec<u8>> {
+        match (&self.text, &self.addresses, &self.hex) {
+            (Some(text), None, None) => Some(text.as_bytes().into()),
+            (None, Some(addresses), None) => Some(bytes(addresses)),
+            (None, None, Some(text)) => hex(text),
+            _ => None,
+        }
+    }
+}
+
+fn is_label(text: &str) -> bool {
+    let fits = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    (1..=63).contains(&text.len()) && text.bytes().all(fits) && !text.starts_with('-') && !text.ends_with('-')
+}
+
+fn bytes(addresses: &[Ipv4Addr]) -> Vec<u8> {
+    addresses.iter().flat_map(|address| address.octets()).collect()
+}
+
+/// Bytes from pairs of digits, with or without `:` or spaces between them.
+fn hex(text: &str) -> Option<Vec<u8>> {
+    let parts = text.split([':', ' ']).filter(|part| !part.is_empty());
+    let mut found = Vec::new();
+    for part in parts {
+        if part.len() % 2 != 0 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        // Only ASCII, so every place is the border of a letter.
+        found.extend((0..part.len()).step_by(2).filter_map(|at| u8::from_str_radix(&part[at..at + 2], 16).ok()));
+    }
+    Some(found)
 }
 
 /// Seconds.
@@ -129,8 +342,76 @@ mod tests {
             (entry("eth0", "127.0.0.1", "127.0.0.9", ""), "no device"),
             (entry("eth0", "10.0.0.1", "10.0.0.9", "lease = \"1m\""), "lease"),
             (entry("eth0", "10.0.0.1", "10.0.0.9", "leese = \"1h\""), "unknown field"),
+            (entry("eth0", "10.0.0.1", "10.0.0.9", "dns = [\"0.0.0.0\"]"), "dns and ntp"),
+            (entry("eth0", "10.0.0.1", "10.0.0.9", "domain = \"a b\""), "domain"),
             ([&good[..], &entry("eth0", "10.0.0.1", "10.0.0.9", "")].concat(), "same interface"),
             ([&good[..], &entry("eth1", "192.168.1.199", "192.168.1.200", "")].concat(), "same addresses"),
+        ] {
+            let problem = read(&text).expect_err(what).to_string();
+            assert!(problem.contains(what), "{what}: {problem}");
+        }
+    }
+
+    #[test]
+    fn options_and_fixed_addresses() {
+        let read = |more: &str| {
+            let text = "[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[dhcp]]\ninterface = \"eth0\"\nrange = [\"192.0.2.10\", \"192.0.2.20\"]";
+            Config::parse(&format!("{text}\n{more}"))?.dhcp()
+        };
+        let found = read(
+            r#"
+            known_only = true
+            domain = "Home.arpa"
+            ntp = ["192.0.2.4"]
+            option = [
+                { number = 66, text = "boot" },
+                { number = 150, addresses = ["192.0.2.7", "192.0.2.8"] },
+                { number = 43, hex = "01 04:c0a80101" },
+            ]
+            [[dhcp.fixed]]
+            mac = "02-00-00-00-00-0A"
+            address = "192.0.2.5"
+            name = "Printer"
+            [[dhcp.fixed]]
+            id = "ff00aa"
+            address = "192.0.2.6"
+            "#,
+        );
+        let range = &found.expect("right")[0];
+        assert_eq!((range.known_only, range.rapid_commit, range.dns.as_ref()), (true, false, None));
+        assert_eq!(range.domain.as_deref(), Some("home.arpa"));
+        let options: [(u8, Vec<u8>); 4] = [
+            (42, vec![192, 0, 2, 4]),
+            (66, b"boot".to_vec()),
+            (150, vec![192, 0, 2, 7, 192, 0, 2, 8]),
+            (43, vec![1, 4, 192, 168, 1, 1]),
+        ];
+        assert_eq!(range.options, options);
+        let device = DhcpDevice::Mac([2, 0, 0, 0, 0, 10]);
+        let printer = FixedAddress { device, address: [192, 0, 2, 5].into(), name: Some("printer".into()) };
+        assert_eq!(range.fixed[0], printer);
+        assert_eq!(range.fixed[1].device, DhcpDevice::Id(vec![255, 0, 170]));
+
+        let fixed = |more: &str| format!("[[dhcp.fixed]]\n{more}\n");
+        let good = fixed("mac = \"02:00:00:00:00:01\"\naddress = \"192.0.2.5\"\nname = \"tv\"");
+        for (text, what) in [
+            ("option = [{ number = 6, text = \"x\" }]".into(), "another way"),
+            ("option = [{ number = 66 }]".into(), "one value"),
+            ("option = [{ number = 66, text = \"x\", hex = \"00\" }]".into(), "one value"),
+            ("option = [{ number = 66, hex = \"0\" }]".into(), "one value"),
+            ("option = [{ number = 66, text = \"\" }]".into(), "between 1 and 255"),
+            ("option = [{ number = 66, text = \"x\" }, { number = 66, text = \"y\" }]".into(), "twice"),
+            (fixed("address = \"192.0.2.5\""), "mac or id"),
+            (fixed("mac = \"01:00:00:00:00:01\"\naddress = \"192.0.2.5\""), "mac must"),
+            (fixed("id = \"01\"\naddress = \"192.0.2.5\""), "id must"),
+            (fixed("mac = \"02:00:00:00:00:01\"\naddress = \"192.0.2.5\"\nname = \"a.b\""), "name must"),
+            ([&good[..], &fixed("mac = \"02:00:00:00:00:01\"\naddress = \"192.0.2.6\"")].concat(), "same device"),
+            (
+                [&good[..], "[[dhcp]]\ninterface = \"eth1\"\nrange = [\"10.0.0.1\", \"10.0.0.9\"]\n", &good].concat(),
+                "same fixed address",
+            ),
+            ([&good[..], &fixed("mac = \"02:00:00:00:00:02\"\naddress = \"192.0.2.5\"")].concat(), "same address"),
+            ([&good[..], &fixed("id = \"0102\"\naddress = \"192.0.2.6\"\nname = \"TV\"")].concat(), "same name"),
         ] {
             let problem = read(&text).expect_err(what).to_string();
             assert!(problem.contains(what), "{what}: {problem}");

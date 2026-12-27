@@ -38,15 +38,17 @@ pub use api::{request, serve};
 pub use audit::{Action, Actor, AuditError, Audited, Entry, MAX_ENTRIES, Shown};
 #[cfg(fuzzing)]
 pub use backup::fuzz_backup;
-pub use backup::{MAX_BACKUP, Origin, Restored, Summary, backup_order, has_newer_lists, read_backup};
+pub use backup::{
+    MAX_BACKUP, MAX_LEASE_FILE, Origin, RESTORED_LEASES, Restored, Summary, backup_order, has_newer_lists, read_backup,
+};
 pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};
 pub use devices::{Device, DeviceAddress, Overview};
 pub use fetch::Marks;
 pub use host::Host;
 pub use link::{
-    Access, Activated, DhcpRequest, DhcpState, Link, LinkError, MAX_PAUSE, MAX_REQUEST, RangeState, Request, State,
-    Top, UpstreamState, is_running, listen,
+    Access, Activated, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, Link, LinkError, MAX_LEASES, MAX_PAUSE,
+    MAX_REQUEST, RangeState, Request, State, Top, UpstreamState, is_running, listen,
 };
 pub use login::{Account, AppPassword, Caller, NewAppPassword, Role};
 #[cfg(fuzzing)]

@@ -1,14 +1,27 @@
 //! Whole conversations of up to eight devices with the DHCP server: no address belongs to two devices.
 #![no_main]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use libfuzzer_sys::fuzz_target;
-use pacod_gate_dhcp::{Action, Client, Kind, Message, Server, Settings, Target, frame};
+use pacod_gate_dhcp::{Action, Book, Client, Fixed, Kind, Message, Server, Settings, Target, frame, label, option};
 
 fuzz_target!(|bytes: &[u8]| {
     // The whole input as one message.
-    let _ = Message::parse(bytes);
+    if let Some(name) = Message::parse(bytes).and_then(|message| label(&message.name?)) {
+        assert!((1..=63).contains(&name.len()) && !name.starts_with('-') && !name.ends_with('-'));
+    }
+    let _ = frame::holder(bytes);
+    // The file with leases: what is read can be written, and is read again.
+    let (mut book, _) = Book::read(bytes);
+    let short = book.write(0);
+    assert_eq!(Book::read(short.as_bytes()).1, 0);
+    // Devices 0 and 1 have a fixed address, one of them in the range.
+    let fixed = |device: u8, last: u8| {
+        let client = Client::Mac([2, 0, 0, 0, 0, device]);
+        Fixed { client, address: [192, 0, 2, last].into(), name: None }
+    };
+    let kind = bytes.first().copied().unwrap_or(0);
     let settings = Settings {
         server: [192, 0, 2, 1].into(),
         prefix: 24,
@@ -18,6 +31,10 @@ fuzz_target!(|bytes: &[u8]| {
         dns: vec![[192, 0, 2, 1].into()],
         domain: None,
         lease: 600,
+        known_only: kind & 1 != 0,
+        rapid_commit: kind & 2 != 0,
+        options: vec![(43, vec![0; 250]), (66, b"boot".to_vec())],
+        fixed: if kind & 4 != 0 { vec![fixed(0, 20), fixed(1, 100)] } else { Vec::new() },
     };
     let mut server = Server::new(settings, []).expect("right settings");
     let mut now = 1_800_000_000;
@@ -41,10 +58,24 @@ fuzz_target!(|bytes: &[u8]| {
             message[249..255].copy_from_slice(&[54, 4, 192, 0, 2, step[6] % 3]);
         }
         message[255] = 255;
-        let Some(message) = Message::parse(&message) else { continue };
+        let Some(mut message) = Message::parse(&message) else { continue };
+        message.rapid_commit = step[7] & 0x80 != 0;
         let mut stored = None;
-        for action in server.handle(&message, now) {
+        let mut actions = VecDeque::from(server.handle(&message, now));
+        while let Some(action) = actions.pop_front() {
             match action {
+                Action::Probe(address) => {
+                    // The answer comes later, or never, for one of eight addresses each.
+                    if step[7] & 7 != address.octets()[3] & 7 {
+                        // Some addresses belong to a stranger.
+                        let is_taken = step[7] >> 3 & 7 == address.octets()[3] & 7;
+                        actions.extend(server.probed(address, is_taken.then_some([2, 9, 9, 9, 9, 9]), now));
+                    }
+                }
+                Action::Conflict(address, mac) => {
+                    assert_eq!(mac, [2, 9, 9, 9, 9, 9]);
+                    assert!(server.leases(now).all(|lease| lease.address != address));
+                }
                 Action::Store(lease) => {
                     assert_eq!(lease.client, message.client);
                     if lease.until <= now {
@@ -59,16 +90,33 @@ fuzz_target!(|bytes: &[u8]| {
                     assert!(target != Target::Address([0; 4].into()));
                     if !reply.yours.is_unspecified() {
                         let last = reply.yours.octets()[3];
-                        assert!((100..=105).contains(&last) && last != 101, "{}", reply.yours);
+                        let device = message.mac[5];
+                        let is_fixed = kind & 4 != 0 && (last == 20 && device == 0 || last == 100 && device == 1);
+                        let is_reserved = kind & 4 != 0 && last == 100;
+                        let may = kind & 1 == 0 || kind & 4 != 0 && device < 2;
+                        assert!(is_fixed || may && !is_reserved && (100..=105).contains(&last) && last != 101);
                         let holder = known.get(&reply.yours);
                         assert!(holder.is_none_or(|(client, until)| *client == message.client || *until <= now));
                     }
                     if reply.kind == Kind::Ack && !reply.yours.is_unspecified() {
-                        let lease = stored.take().expect("stored before the answer");
-                        assert_eq!(lease.address, reply.yours);
-                        // Whoever gets a new address gives up the old one.
-                        known.retain(|_, (client, _)| *client != message.client);
-                        known.insert(lease.address, (lease.client, lease.until));
+                        match stored.take() {
+                            Some(lease) => {
+                                assert_eq!(lease.address, reply.yours);
+                                // Whoever gets a new address gives up the old one.
+                                known.retain(|_, (client, _)| *client != message.client);
+                                known.insert(lease.address, (lease.client, lease.until));
+                            }
+                            // Renewed a moment ago: what is stored still counts for as long as the device thinks.
+                            None => {
+                                let (client, until) = known.get(&reply.yours).expect("stored before");
+                                let time = reply.options.iter().find(|(number, _)| *number == option::LEASE);
+                                let time = time.expect("a lease time").1[..].try_into().expect("4 bytes");
+                                assert_eq!(
+                                    (client, *until),
+                                    (&message.client, now + i64::from(u32::from_be_bytes(time)))
+                                );
+                            }
+                        }
                     }
                 }
             }

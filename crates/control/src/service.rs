@@ -19,7 +19,7 @@ use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::devices::{Devices, Overview};
 use crate::host::Host;
-use crate::link::{DhcpState, LinkError, RangeState, Request, State, Top, UpstreamState, is_running};
+use crate::link::{DhcpLeases, DhcpState, LinkError, RangeState, Request, State, Top, UpstreamState, is_running};
 use crate::login::{Caller, Logins, Role, fingerprint};
 use crate::makers::Makers;
 use crate::store::{Error, Store};
@@ -300,6 +300,13 @@ impl Service {
         problems
     }
 
+    fn leases(&self) -> Result<DhcpLeases, Failure> {
+        self.store.dhcp_leases().map_err(|error| match error {
+            LinkError::NotRunning => Failure::new(503, "the DHCP process is not running"),
+            _ => Failure::new(502, "the DHCP process does not answer"),
+        })
+    }
+
     fn overview(&self) -> Result<Overview, Failure> {
         let config = self.store.load()?.0;
         let mut makers = self.makers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -362,6 +369,7 @@ impl Service {
             Call::Queries(search) => self.queries(&search, out),
             Call::Findings => json(&self.findings()?, out),
             Call::Devices => json(&self.overview()?, out),
+            Call::Leases => json(&self.leases()?, out),
             Call::Backup => self.back_up(by, body, out),
             Call::Restore => json(&self.restore(by, &mut &*body)?, out),
             Call::Status => json(&self.status()?, out),
@@ -746,7 +754,35 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
         let text = format!("no addresses on {}: {}", range.interface, range.problem.as_ref()?);
         Some(condition("dhcp", &range.interface, Severity::Error, text))
     };
-    dhcp.unprotected.iter().map(lacks).chain(dhcp.ranges.iter().filter_map(wrong)).collect()
+    let full = |range: &RangeState| {
+        let RangeState { interface, leased, size, .. } = range;
+        let level = match range {
+            _ if range.problem.is_some() || u64::from(*leased) * 10 < u64::from(*size) * 9 || *size == 0 => {
+                return None;
+            }
+            _ if leased >= size => Severity::Error,
+            _ => Severity::Warning,
+        };
+        let text = format!("almost no addresses left on {interface}: {leased} of {size} are in use");
+        Some(condition("dhcp-range", interface, level, text))
+    };
+    let flood = |range: &RangeState| {
+        let text = format!("too many new devices at once on {}: only some of them get an address", range.interface);
+        range.limited.then(|| condition("dhcp-flood", &range.interface, Severity::Warning, text))
+    };
+    let storage = dhcp.problem.iter().map(|what| {
+        let text = format!("devices get no addresses, because the leases cannot be written: {what}");
+        condition("dhcp-leases", "", Severity::Error, text)
+    });
+    let ranges = || dhcp.ranges.iter();
+    dhcp.unprotected
+        .iter()
+        .map(lacks)
+        .chain(storage)
+        .chain(ranges().filter_map(wrong))
+        .chain(ranges().filter_map(full))
+        .chain(ranges().filter_map(flood))
+        .collect()
 }
 
 /// Whether the firewall has other rules than the configuration, as far as this process can know.

@@ -76,6 +76,8 @@ impl Request {
 pub enum DhcpRequest {
     /// The answer is a [`DhcpState`].
     State,
+    /// The answer is a [`DhcpLeases`].
+    Leases,
 }
 
 /// How the DHCP process is doing. Contains nothing about devices.
@@ -87,6 +89,8 @@ pub struct DhcpState {
     pub uptime: u64,
     /// Protections that the system lacks.
     pub unprotected: Vec<String>,
+    /// Why no lease can be written, and so no device gets an address.
+    pub problem: Option<String>,
     /// The interfaces.
     pub ranges: Vec<RangeState>,
 }
@@ -98,10 +102,42 @@ pub struct RangeState {
     pub interface: String,
     /// Why devices get no answer.
     pub problem: Option<String>,
-    /// How many addresses belong to devices.
+    /// How many addresses are not available any more, without the fixed ones.
     pub leased: u32,
-    /// How many addresses devices can have.
+    /// How many addresses there are for devices without a fixed one.
     pub size: u32,
+    /// More new devices came in the last minute than get an address.
+    pub limited: bool,
+}
+
+/// The addresses that belong to devices.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DhcpLeases {
+    /// How many there are. At most [`MAX_LEASES`] of them are in the list.
+    pub total: usize,
+    /// In the order of the addresses.
+    pub leases: Vec<DhcpLease>,
+}
+
+/// Most entries in one answer.
+pub const MAX_LEASES: usize = 4096;
+
+/// An address that belongs to a device.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DhcpLease {
+    /// The network interface of this machine.
+    pub interface: String,
+    /// The address.
+    pub address: std::net::Ipv4Addr,
+    /// The MAC address of the device. Missing for a fixed address with an identifier while the device is not
+    /// there.
+    pub mac: Option<String>,
+    /// Its name in the configuration, or what it calls itself.
+    pub name: Option<String>,
+    /// The configuration has an entry for it.
+    pub fixed: bool,
+    /// Until when, in seconds since 1970. Missing for a fixed address that the device does not use now.
+    pub until: Option<i64>,
 }
 
 /// The answer to [`Request::Activate`].

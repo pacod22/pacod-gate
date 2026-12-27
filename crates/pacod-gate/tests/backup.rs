@@ -12,6 +12,8 @@ use std::process::{Command, Output, Stdio};
 use common::gate::{Gate, config};
 use common::role::{CONTROL, Role, SERVER, dns};
 use common::{World, answer, text};
+use pacod_gate_control::now;
+use pacod_gate_dhcp::{Book, Client, Lease};
 use pacod_gate_policy::Policy;
 use pacod_gate_wire::Name;
 
@@ -124,8 +126,20 @@ to = "192.0.2.9"
 fn a_restored_system_gives_the_same_decisions_for_10000_names() {
     let world = World::new();
     rich(&world);
+    // As the DHCP process writes them.
+    let mut leases = Book::default();
+    let lease = |last: u8| Lease {
+        address: [192, 0, 2, last].into(),
+        client: Client::Mac([2, 0, 0, 0, 0, last]),
+        mac: [2, 0, 0, 0, 0, last],
+        until: now() + 1000,
+        name: Some("tv".into()),
+    };
+    let lines = leases.add(lease(1), now()) + &leases.add(lease(2), now());
+    fs::create_dir_all(world.place.join("state/dhcp")).expect("a directory");
+    fs::write(world.place.join("state/dhcp/leases"), &lines).expect("written");
     let (file, said) = back_up(&world);
-    assert!(said.contains("version 1, 3 lists, 0 users; read again and complete"), "{said}");
+    assert!(said.contains("version 1, 3 lists, 0 users, 2 leases; read again and complete"), "{said}");
     assert_eq!(fs::metadata(&file).expect("a file").permissions().mode() & 0o777, 0o600);
     let sealed = fs::read(&file).expect("readable");
     for secret in [&b"n1.home.arpa"[..], b"n100.example", b"127.0.0.2", PASSPHRASE.as_bytes()] {
@@ -140,7 +154,8 @@ fn a_restored_system_gives_the_same_decisions_for_10000_names() {
     let state = new.place.join("state");
     let done = restore(&state, &file);
     assert!(done.status.success(), "{}", text(&done));
-    assert!(text(&done).contains("3 lists; users: none\nversion 1 is active"), "{}", text(&done));
+    assert!(text(&done).contains("3 lists; 2 leases; users: none\nversion 1 is active"), "{}", text(&done));
+    assert_eq!(fs::read_to_string(state.join("versions/leases")).expect("for the DHCP process"), lines);
 
     let policies = [&world, &new].map(|world| Policy::open(&world.store().current().join("policy")).expect("sound"));
     let [old, restored] = &policies;

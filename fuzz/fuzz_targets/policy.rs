@@ -11,7 +11,13 @@ use pacod_gate_policy::{
 use pacod_gate_wire::Name;
 
 const NAMES: [&str; 7] = [
-    "a.home.arpa", "home.arpa", "1.1.168.192.in-addr.arpa", "x.old.example", "www.google.com", "ads.example", "b.example",
+    "a.home.arpa",
+    "home.arpa",
+    "1.1.168.192.in-addr.arpa",
+    "x.old.example",
+    "www.google.com",
+    "ads.example",
+    "b.example",
 ];
 
 /// The start of the tables that follow the index, which is a quarter of a megabyte of numbers.
@@ -29,8 +35,20 @@ static SOUND: LazyLock<Vec<u8>> = LazyLock::new(|| {
     compiler.add_interface("eth0", 0).expect("known");
     let network = ([192, 168, 1, 0].into(), 24);
     let server = "192.0.2.1:53".parse().expect("an address");
-    compiler.add_zone(Zone { name: name("home.arpa"), reverse: vec![network], groups: all, public: false, forward: None });
-    compiler.add_zone(Zone { name: name("b.example"), reverse: vec![], groups: all, public: true, forward: Some(server) });
+    compiler.add_zone(Zone {
+        name: name("home.arpa"),
+        reverse: vec![network],
+        groups: all,
+        public: false,
+        forward: None,
+    });
+    compiler.add_zone(Zone {
+        name: name("b.example"),
+        reverse: vec![],
+        groups: all,
+        public: true,
+        forward: Some(server),
+    });
     compiler.add_record(&name("a.home.arpa"), RecordData::parse("A", "192.168.1.1").expect("valid"), 1);
     compiler.add_redirect(&name("old.example"), true, all, Target::Address(Some([192, 0, 2, 1].into()), None));
     compiler.add_safe_search(all, SafeSearch::YoutubeStrict);

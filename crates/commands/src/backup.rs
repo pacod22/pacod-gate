@@ -61,10 +61,11 @@ fn backup(path: &str, passphrase_file: Option<&str>, store: Store) -> Finished {
              logs. Without the passphrase, nobody can read the backup, not even you."
         );
         say(&format!(
-            "{path}: version {}, {} lists, {} users; read again and complete\n",
+            "{path}: version {}, {} lists, {} users, {} leases; read again and complete\n",
             found.origin.version,
             found.lists.len(),
-            found.users.len()
+            found.users.len(),
+            found.leases
         ))
     };
     let result = work();
@@ -144,10 +145,11 @@ fn restore(path: &str, passphrase_file: Option<&str>, store: Store) -> Finished 
         eprintln!("warning: {} is missing; a backup never contains it", printable(&path));
     }
     say(&format!(
-        "from a backup of {}, there version {}: {} lists; users: {users}\n{}",
+        "from a backup of {}, there version {}: {} lists; {} leases; users: {users}\n{}",
         time(backup.origin.time),
         backup.origin.version,
         backup.lists.len(),
+        backup.leases,
         show_applied(&applied)
     ))
 }

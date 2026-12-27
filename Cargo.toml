@@ -12,6 +12,7 @@ repository = "https://github.com/pacod22/pacod-gate"
 publish = false
 
 [workspace.dependencies]
+pacod-gate-commands = { path = "crates/commands" }
 pacod-gate-config = { path = "crates/config" }
 pacod-gate-control = { path = "crates/control" }
 pacod-gate-dhcp = { path = "crates/dhcp" }

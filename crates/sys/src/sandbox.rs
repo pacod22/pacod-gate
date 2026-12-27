@@ -123,6 +123,10 @@ mod system {
             allow(LISTEN);
             allow(CHANGE);
         }
+        if calls == Calls::Dhcp {
+            // A new file with leases takes the place of the old one.
+            allow(RENAME);
+        }
         if calls == Calls::Control {
             allow(PROGRAMS);
         } else {
@@ -257,6 +261,13 @@ mod system {
         libc::SYS_rmdir,
         #[cfg(target_arch = "x86_64")]
         libc::SYS_unlink,
+    ];
+
+    const RENAME: &[i64] = &[
+        libc::SYS_renameat,
+        libc::SYS_renameat2,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_rename,
     ];
 
     /// `socket` is allowed only with certain arguments.

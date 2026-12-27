@@ -1,6 +1,6 @@
 # 0028: Devices that use other DNS servers
 
-27 December 2026. Accepted. **Needs a human review**: `crates/pacod-gate/src/firewall.rs`, `crates/config/src/bypass.rs`.
+27 December 2026. Accepted. **Needs a human review**: `crates/commands/src/firewall.rs`, `crates/config/src/bypass.rs`.
 
 ## Decision
 

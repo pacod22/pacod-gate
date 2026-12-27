@@ -87,6 +87,8 @@ jobs:
           docker run --rm --network none --security-opt apparmor=unconfined \
             --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add NET_BROADCAST --cap-add BPF \
             -e CLIENTS=4 -v "$PWD:/src:ro" dhcp-clients sh /src/packaging/tests/dhcp.sh "/src/dist/pacod-gate-$TARGET"
+      - name: A power cut loses no lease
+        run: docker run --rm -v "$PWD:/src:ro" alpine:3.22 sh /src/packaging/tests/power-cut.sh "/src/dist/pacod-gate-$TARGET"
       - name: Package for Debian and Ubuntu, with systemd on this machine
         run: sudo sh packaging/tests/deb.sh "dist/pacod-gate-$TARGET"
       - name: Package for Alpine, with OpenRC

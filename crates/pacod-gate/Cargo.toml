@@ -12,9 +12,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pacod-gate-commands.workspace = true
 pacod-gate-config.workspace = true
 pacod-gate-control.workspace = true
-pacod-gate-dhcp.workspace = true
 pacod-gate-dns.workspace = true
 pacod-gate-policy.workspace = true
 pacod-gate-qlog.workspace = true
@@ -26,6 +26,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+pacod-gate-dhcp.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true

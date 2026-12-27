@@ -1,5 +1,5 @@
 //! One encrypted file with everything that is needed to go on elsewhere: the active configuration, the
-//! copies of its lists, and the users. Without the lists, another day would give other decisions.
+//! copies of its lists, the users, and the leases of the DHCP server. Without the lists, another day would give other decisions.
 //!
 //! What it never contains: private keys, files with secrets of other services, app passwords, logs, and
 //! the overview of devices.
@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pacod_gate_config::{Config, MAX_CONFIG};
+use pacod_gate_dhcp::Book;
 use pacod_gate_resolver::certificate::{CERTIFICATE, KEY};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use crate::answers::Failure;
 use crate::audit::{Action, Actor, Change};
 use crate::login::{User, are_users, is_passphrase};
 use crate::service::Service;
-use crate::store::{Applied, Error, MAX_LIST, Store, Temporary, create_dir, lock};
+use crate::store::{Applied, Error, MAX_LIST, Store, Temporary, create_dir, lock, sync, write_new};
 use crate::update::{Copy, now};
 
 /// Most bytes of a backup.
@@ -30,6 +31,11 @@ pub const MAX_BACKUP: u64 = 1 << 30;
 pub(crate) const MAX_ORDER: usize = 4096;
 /// How long it waits for another change.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// Most bytes of a file with leases: 65536 devices with long identifiers.
+pub const MAX_LEASE_FILE: u64 = 64 << 20;
+/// The file with the leases of a backup, in the directory of the versions. Only `control` writes it, and the
+/// DHCP process takes from it what it does not know better.
+pub const RESTORED_LEASES: &str = "leases";
 const MAX_LINE: u64 = 1024;
 const MAX_SMALL: u64 = 1 << 20;
 /// Parts of a configuration. More lists are not possible.
@@ -69,6 +75,8 @@ pub struct Summary {
     pub lists: Vec<String>,
     /// Its users.
     pub users: Vec<String>,
+    /// How many devices had an address from the DHCP server, now or in the last 30 days.
+    pub leases: usize,
 }
 
 /// What came of a restore.
@@ -92,7 +100,7 @@ struct Part {
     size: u64,
 }
 
-/// In this order. Leases come with phase 7.
+/// In this order. `Leases` can be missing.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -102,6 +110,8 @@ enum Kind {
     Copy,
     List,
     Users,
+    /// The leases of the DHCP server, as in its file.
+    Leases,
     /// Nothing follows.
     End,
 }
@@ -113,6 +123,7 @@ struct Content {
     /// The copies are files in the directory that was given, named by their place here.
     lists: Vec<(String, Copy)>,
     users: Vec<User>,
+    leases: Book,
 }
 
 impl Content {
@@ -121,6 +132,7 @@ impl Content {
             origin: self.origin.clone(),
             lists: self.lists.iter().map(|(name, _)| name.clone()).collect(),
             users: self.users.iter().map(|user| user.name.clone()).collect(),
+            leases: self.leases.leases().len(),
         }
     }
 }
@@ -139,7 +151,7 @@ fn write_part(out: &mut impl Write, kind: Kind, name: &str, content: impl Read, 
 fn read_parts(input: impl Read, place: Option<&Path>) -> Result<Content, String> {
     let damaged = |error: io::Error| error.to_string();
     let mut input = BufReader::new(input);
-    let (mut origin, mut text, mut users) = (None, None, None);
+    let (mut origin, mut text, mut users, mut leases) = (None, None, None, Book::default());
     let (mut lists, mut copy) = (Vec::<(String, Copy)>::new(), None::<(String, Copy)>);
     let mut before = None;
     for _ in 0..MAX_PARTS {
@@ -157,6 +169,7 @@ fn read_parts(input: impl Read, place: Option<&Path>) -> Result<Content, String>
         let most = match part.kind {
             Kind::Config => MAX_CONFIG as u64,
             Kind::List => MAX_LIST,
+            Kind::Leases => MAX_LEASE_FILE,
             _ => MAX_SMALL,
         };
         if part.size > most {
@@ -188,6 +201,15 @@ fn read_parts(input: impl Read, place: Option<&Path>) -> Result<Content, String>
                 lists.push((name, copy));
             }
             Kind::Users => users = Some(small::<Vec<User>>(content)?),
+            Kind::Leases => {
+                let mut read = Vec::new();
+                content.read_to_end(&mut read).map_err(damaged)?;
+                let (book, wrong) = Book::read(&read);
+                if wrong > 0 || read.len() as u64 != part.size {
+                    return Err("the leases of the backup are damaged".into());
+                }
+                leases = book;
+            }
             Kind::End => {
                 // Only now it is sure that nothing is missing.
                 if input.read(&mut [0]).map_err(damaged)? != 0 {
@@ -195,7 +217,7 @@ fn read_parts(input: impl Read, place: Option<&Path>) -> Result<Content, String>
                 }
                 let missing = "a part of the backup is missing";
                 let (origin, text) = (origin.ok_or(missing)?, text.ok_or(missing)?);
-                return check(Content { origin, text, lists, users: users.ok_or(missing)? });
+                return check(Content { origin, text, lists, users: users.ok_or(missing)?, leases });
             }
         }
     }
@@ -291,6 +313,7 @@ impl Service {
             lists.push((&list.name, copy, file));
         }
         let users = self.logins().map_err(|error| Failure::new(500, error))?.export();
+        let leases = leases(store).map_err(wrong)?;
         drop(locks);
         let about = format!("of version {version}, with {} lists and {} users", lists.len(), users.len());
         store.audit().write(by, Change { action: Action::Backup, about, difference: String::new() })?;
@@ -310,6 +333,9 @@ impl Service {
             }
             let users = serde_json::to_vec(&users)?;
             write_part(&mut writer, Kind::Users, "", &users[..], users.len() as u64)?;
+            if !leases.is_empty() {
+                write_part(&mut writer, Kind::Leases, "", leases.as_bytes(), leases.len() as u64)?;
+            }
             write_part(&mut writer, Kind::End, "", io::empty(), 0)
         };
         write().and_then(|()| writer.end()).map_err(wrong)
@@ -343,11 +369,39 @@ impl Service {
         };
         let missing = missing(&content.text, store);
         let backup = content.summary();
+        keep_leases(store, content.leases).map_err(|error| {
+            Failure::new(500, format!("configuration and lists are restored, but leases and users are not: {error}"))
+        })?;
         logins.replace(by, content.users).map_err(|error| {
             Failure::new(500, format!("configuration and lists are restored, but the users are not: {error}"))
         })?;
         Ok(Restored { backup, applied, missing })
     }
+}
+
+/// All leases: those that the DHCP process has written, and those of a backup that it has not seen yet.
+fn leases(store: &Store) -> io::Result<String> {
+    let read = |path: &Path| {
+        let mut bytes = Vec::new();
+        may_miss(File::open(path).and_then(|file| file.take(MAX_LEASE_FILE).read_to_end(&mut bytes).map(drop)))?;
+        Ok::<_, io::Error>(Book::read(&bytes).0)
+    };
+    let mut book = read(&store.dhcp_directory().join("leases"))?;
+    book.merge(&read(&store.versions_directory().join(RESTORED_LEASES))?);
+    Ok(book.write(now()))
+}
+
+/// Puts the leases of a backup where the DHCP process looks for them.
+fn keep_leases(store: &Store, mut leases: Book) -> Result<(), Error> {
+    let text = leases.write(now());
+    if text.is_empty() {
+        return Ok(());
+    }
+    let (place, versions) = (store.temporary()?, store.versions_directory());
+    let (new, path) = (place.path().join("leases"), versions.join(RESTORED_LEASES));
+    write_new(&new, text.as_bytes())?;
+    fs::rename(&new, &path).map_err(|error| Error::Io(path, error))?;
+    sync(&versions)
 }
 
 /// Copies of lists that have taken the place of others.

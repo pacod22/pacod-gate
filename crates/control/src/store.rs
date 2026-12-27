@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{Action, Actor, Audit, AuditError, Change};
 use crate::diff::difference;
-use crate::link::{Activated, DhcpRequest, DhcpState, Link, LinkError};
+use crate::link::{Activated, DhcpLeases, DhcpRequest, DhcpState, Link, LinkError};
 
 /// How many versions are kept, the active one included.
 pub const KEPT: usize = 5;
@@ -151,9 +151,14 @@ impl Store {
         self.root.join("dns").join("socket")
     }
 
+    /// The directory of the DHCP process.
+    pub fn dhcp_directory(&self) -> PathBuf {
+        self.root.join("dhcp")
+    }
+
     /// The socket of the DHCP process.
     pub fn dhcp_socket(&self) -> PathBuf {
-        self.root.join("dhcp").join("socket")
+        self.dhcp_directory().join("socket")
     }
 
     /// The real place of a file with a secret for somebody else. Files of the gateway itself are refused:
@@ -188,6 +193,11 @@ impl Store {
     /// How the DHCP process is doing.
     pub(crate) fn dhcp(&self) -> Result<DhcpState, LinkError> {
         Link::new(self.dhcp_socket()).ask(&DhcpRequest::State)
+    }
+
+    /// The addresses that belong to devices.
+    pub(crate) fn dhcp_leases(&self) -> Result<DhcpLeases, LinkError> {
+        Link::new(self.dhcp_socket()).ask(&DhcpRequest::Leases)
     }
 
     pub(crate) fn lists(&self) -> PathBuf {
@@ -582,7 +592,7 @@ pub(crate) fn create_dir(path: &Path) -> Result<(), Error> {
     DirBuilder::new().recursive(true).mode(0o750).create(path).map_err(|error| Error::Io(path.into(), error))
 }
 
-fn write_new(path: &Path, content: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_new(path: &Path, content: &[u8]) -> Result<(), Error> {
     use std::os::unix::fs::OpenOptionsExt;
     let write = || {
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o640).open(path)?;
@@ -593,6 +603,6 @@ fn write_new(path: &Path, content: &[u8]) -> Result<(), Error> {
 }
 
 /// Waits until the names in a directory are on the disk.
-fn sync(path: &Path) -> Result<(), Error> {
+pub(crate) fn sync(path: &Path) -> Result<(), Error> {
     File::open(path).and_then(|directory| directory.sync_all()).map_err(|error| Error::Io(path.into(), error))
 }

@@ -3,9 +3,11 @@
 //! Everything here is without sockets, files and clocks, so that it can be tested completely.
 #![forbid(unsafe_code)]
 
+mod book;
 pub mod frame;
 mod message;
 mod server;
 
-pub use message::{Client, Kind, MAX_MESSAGE, Mac, Message, Reply, option};
-pub use server::{Action, Lease, MAX_RANGE, Server, Settings, Target};
+pub use book::Book;
+pub use message::{Client, Kind, MAX_MESSAGE, Mac, Message, Reply, label, option};
+pub use server::{Action, Fixed, Lease, MAX_RANGE, Server, Settings, Target};

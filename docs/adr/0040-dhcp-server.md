@@ -19,6 +19,6 @@
 
 ## Limits
 
-- Leases are only in memory until work package 7.3. After a restart, a device that asks for its old address keeps it if it is free.
-- Before work package 7.2, nothing checks whether a device with a fixed address already uses an address of the range.
+- Until 0042, leases are only in memory. After a restart, a device that asks for its old address keeps it if it is free.
+- Until 0041, nothing checks whether a device with a fixed address already uses an address of the range.
 - Volumes of containers from before this version lack the directory `dhcp`. There was no release, so nothing converts them.

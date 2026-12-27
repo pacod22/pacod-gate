@@ -74,6 +74,8 @@ pub enum Call {
     Findings,
     /// `GET /v1/devices`: the overview of the network.
     Devices,
+    /// `GET /v1/dhcp/leases`: current and fixed addresses of devices.
+    Leases,
     /// `POST /v1/backup`: one encrypted file. The body is a line with the passphrase.
     Backup,
     /// `POST /v1/restore`: the same line, and then the file.
@@ -225,6 +227,7 @@ impl Call {
             }),
             ("GET", "/v1/findings") => Call::Findings,
             ("GET", "/v1/devices") => Call::Devices,
+            ("GET", "/v1/dhcp/leases") => Call::Leases,
             ("POST", "/v1/backup") => Call::Backup,
             ("POST", "/v1/restore") => Call::Restore,
             ("GET", "/v1/users") => Call::Users,
@@ -284,7 +287,9 @@ impl Call {
     pub fn permit(&self, caller: &Caller) -> Result<(), Failure> {
         let (needed, only_recent) = match self {
             Call::Status | Call::Statistics { .. } | Call::Metrics => (Role::Viewer, false),
-            Call::Explain { .. } | Call::Queries(_) | Call::Findings | Call::Devices => (Role::Viewer, false),
+            Call::Explain { .. } | Call::Queries(_) | Call::Findings | Call::Devices | Call::Leases => {
+                (Role::Viewer, false)
+            }
             Call::Pause { .. } | Call::Update { .. } | Call::TestAlert => (Role::Operator, false),
             // It contains addresses of lists and webhooks. Whoever changes it decides where this
             // gateway connects to.
@@ -382,6 +387,7 @@ impl Call {
             }
             Call::Findings => out.path("GET", "/v1/findings"),
             Call::Devices => out.path("GET", "/v1/devices"),
+            Call::Leases => out.path("GET", "/v1/dhcp/leases"),
             Call::Backup => out.path("POST", "/v1/backup"),
             Call::Restore => out.path("POST", "/v1/restore"),
             Call::Users => out.path("GET", "/v1/users"),
