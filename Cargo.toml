@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 pacod-gate-config = { path = "crates/config" }
 pacod-gate-control = { path = "crates/control" }
+pacod-gate-dhcp = { path = "crates/dhcp" }
 pacod-gate-dns = { path = "crates/dns" }
 pacod-gate-lists = { path = "crates/lists" }
 pacod-gate-policy = { path = "crates/policy" }

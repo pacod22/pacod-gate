@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{Action, Actor, Audit, AuditError, Change};
 use crate::diff::difference;
-use crate::link::{Activated, Link, LinkError};
+use crate::link::{Activated, DhcpRequest, DhcpState, Link, LinkError};
 
 /// How many versions are kept, the active one included.
 pub const KEPT: usize = 5;
@@ -151,6 +151,11 @@ impl Store {
         self.root.join("dns").join("socket")
     }
 
+    /// The socket of the DHCP process.
+    pub fn dhcp_socket(&self) -> PathBuf {
+        self.root.join("dhcp").join("socket")
+    }
+
     /// The real place of a file with a secret for somebody else. Files of the gateway itself are refused:
     /// otherwise whoever may change the configuration could have passwords and keys sent to any address.
     pub(crate) fn foreign(&self, path: &mut Option<PathBuf>) -> Result<(), String> {
@@ -178,6 +183,11 @@ impl Store {
     /// The way to the DNS process.
     pub fn link(&self) -> Link {
         Link::new(self.dns_socket())
+    }
+
+    /// How the DHCP process is doing.
+    pub(crate) fn dhcp(&self) -> Result<DhcpState, LinkError> {
+        Link::new(self.dhcp_socket()).ask(&DhcpRequest::State)
     }
 
     pub(crate) fn lists(&self) -> PathBuf {

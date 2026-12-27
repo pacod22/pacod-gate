@@ -8,7 +8,7 @@ url="https://github.com/pacod22/pacod-gate"
 arch="x86_64 aarch64"
 license="Apache-2.0"
 depends="ca-certificates-bundle openrc"
-pkgusers="pacod-gate pacod-gate-dns"
+pkgusers="pacod-gate pacod-gate-dns pacod-gate-dhcp"
 pkggroups="pacod-gate"
 install="$pkgname.pre-install $pkgname.pre-upgrade $pkgname.post-upgrade $pkgname.pre-deinstall"
 options="!strip !check !tracedeps"
@@ -16,7 +16,7 @@ options="!strip !check !tracedeps"
 package() {
 	cd "$startdir"
 	install -Dm755 pacod-gate "$pkgdir"/usr/bin/pacod-gate
-	for role in control dns firewall; do
+	for role in control dns dhcp firewall; do
 		install -Dm755 openrc/pacod-gate-$role "$pkgdir"/etc/init.d/pacod-gate-$role
 	done
 	install -Dm644 openrc/control.confd "$pkgdir"/etc/conf.d/pacod-gate-control

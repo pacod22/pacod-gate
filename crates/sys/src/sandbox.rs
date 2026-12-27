@@ -15,6 +15,8 @@ pub enum Calls {
     Dns,
     /// The control process: also starts programs.
     Control,
+    /// The DHCP process: like `Dns`, but uses only the sockets that it has opened before.
+    Dhcp,
     /// Loads a file from the network: like `Dns`, but cannot wait for connections.
     Fetch,
     /// Reads and writes what is open already, and nothing else.
@@ -117,7 +119,7 @@ mod system {
             allow(FILES);
             allow(NETWORK);
         }
-        if matches!(calls, Calls::Dns | Calls::Control) {
+        if matches!(calls, Calls::Dns | Calls::Control | Calls::Dhcp) {
             allow(LISTEN);
             allow(CHANGE);
         }
@@ -129,7 +131,7 @@ mod system {
             rules.insert(libc::SYS_mmap, vec![rule(data()?)?]);
             rules.insert(libc::SYS_mprotect, vec![rule(data()?)?]);
         }
-        if calls != Calls::Parse {
+        if !matches!(calls, Calls::Parse | Calls::Dhcp) {
             // The DNS process could otherwise reach the API of `control`.
             let mut families = vec![libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
             if calls == Calls::Control {

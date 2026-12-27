@@ -846,6 +846,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pacod-gate-dhcp"
+version = "0.1.0"
+
+[[package]]
 name = "pacod-gate-dns"
 version = "0.1.0"
 dependencies = [
@@ -870,6 +874,7 @@ dependencies = [
  "libfuzzer-sys",
  "pacod-gate-config",
  "pacod-gate-control",
+ "pacod-gate-dhcp",
  "pacod-gate-dns",
  "pacod-gate-lists",
  "pacod-gate-policy",

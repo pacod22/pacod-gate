@@ -1,3 +1,4 @@
 g pacod-gate     - -
 u pacod-gate     -:pacod-gate "pacod-gate control" /var/lib/pacod-gate
 u pacod-gate-dns -:pacod-gate "pacod-gate DNS server" /var/lib/pacod-gate
+u pacod-gate-dhcp -:pacod-gate "pacod-gate DHCP server" /var/lib/pacod-gate

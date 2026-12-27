@@ -20,7 +20,7 @@ use crate::devices::{Devices, Kernel};
 use crate::host::Host;
 use crate::link::{Request, State};
 use crate::send::Delivery;
-use crate::service::{Names, RECEIVER, Service};
+use crate::service::{Names, RECEIVER, Service, addresses};
 use crate::tail::Tail;
 use crate::update::{Input, now, read_json, run};
 
@@ -127,6 +127,8 @@ struct Wanted {
     detection: pacod_gate_config::Detection,
     /// For how many days the overview keeps devices, if there is one.
     days: Option<u32>,
+    /// Devices shall get addresses.
+    dhcp: bool,
 }
 
 impl Service {
@@ -143,7 +145,8 @@ impl Service {
                 let dns = self.store().link().ask::<State>(&Request::State);
                 let version = self.store().active().ok().flatten();
                 let host = Host::look(self.store().root());
-                let conditions = self.conditions(&dns, version, &self.updater().attempts(), &host, true);
+                let mut conditions = self.conditions(&dns, version, &self.updater().attempts(), &host, true);
+                conditions.extend(addresses(wanted.dhcp, self.store().dhcp().ok().as_ref()));
                 let messages = tracker.step(now(), &conditions, dns.is_ok());
                 if !messages.is_empty() {
                     messages.into_iter().for_each(|message| self.tell(&wanted.workers, &message));
@@ -175,6 +178,7 @@ impl Service {
         // Without queries of single clients, there is nothing to find.
         wanted.detection = config.detection.clone();
         wanted.days = config.device_days();
+        wanted.dhcp = !config.dhcp.is_empty();
         wanted.lists = config.list.iter().filter_map(level).collect();
         let (mut kept, ended): (Vec<_>, Vec<_>) = old.workers.into_iter().partition(|worker| {
             let same = |receiver: &pacod_gate_config::CheckedReceiver| *receiver.settings == worker.receiver;

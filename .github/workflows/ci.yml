@@ -81,6 +81,12 @@ jobs:
           docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined
           --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0
           -v "$PWD:/src:ro" debian:13-slim sh /src/packaging/tests/devices.sh "/src/dist/pacod-gate-$TARGET"
+      - name: DHCP server with real clients, without any network outside
+        run: |
+          docker build --tag dhcp-clients - < packaging/tests/dhcp.Dockerfile
+          docker run --rm --network none --security-opt apparmor=unconfined \
+            --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add NET_BROADCAST --cap-add BPF \
+            -e CLIENTS=4 -v "$PWD:/src:ro" dhcp-clients sh /src/packaging/tests/dhcp.sh "/src/dist/pacod-gate-$TARGET"
       - name: Package for Debian and Ubuntu, with systemd on this machine
         run: sudo sh packaging/tests/deb.sh "dist/pacod-gate-$TARGET"
       - name: Package for Alpine, with OpenRC

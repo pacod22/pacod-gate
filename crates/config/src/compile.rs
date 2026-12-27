@@ -114,7 +114,6 @@ impl Config {
         })
     }
 
-    /// Checks the names that are never suspicious.
     /// For how many days the overview of devices keeps them. `None`: there is none, because nobody wants
     /// it, or because the query log must not contain clients.
     pub fn device_days(&self) -> Option<u32> {
@@ -122,6 +121,7 @@ impl Config {
         Some(self.devices.days).filter(|days| shown && *days > 0)
     }
 
+    /// Checks the names that are never suspicious.
     pub(crate) fn detection(&self) -> Result<(), Problem> {
         if self.detection.ignore.len() > 256 {
             return Err(Problem::new("detection.ignore", "at most 256 entries are possible"));

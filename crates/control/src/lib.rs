@@ -45,7 +45,8 @@ pub use devices::{Device, DeviceAddress, Overview};
 pub use fetch::Marks;
 pub use host::Host;
 pub use link::{
-    Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
+    Access, Activated, DhcpRequest, DhcpState, Link, LinkError, MAX_PAUSE, MAX_REQUEST, RangeState, Request, State,
+    Top, UpstreamState, is_running, listen,
 };
 pub use login::{Account, AppPassword, Caller, NewAppPassword, Role};
 #[cfg(fuzzing)]

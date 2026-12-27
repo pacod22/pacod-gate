@@ -7,7 +7,7 @@ use pacod_gate_qlog::Cause;
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
-use crate::link::State;
+use crate::link::{DhcpState, State};
 use crate::update::{Attempts, Copy};
 
 /// The entry of the configuration behind a decision.
@@ -196,6 +196,9 @@ pub struct Status {
     pub control: bool,
     /// The DNS process, if it is running.
     pub dns: Option<State>,
+    /// The DHCP process, if it is running.
+    #[serde(default)]
+    pub dhcp: Option<DhcpState>,
     /// The copies of the lists.
     pub lists: Vec<ListStatus>,
     /// The last attempts to load lists.

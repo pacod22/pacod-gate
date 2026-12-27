@@ -41,13 +41,18 @@ echo "== installation"
 update || { cat /tmp/update; fail "the source is refused"; }
 apt-get install -y -qq pacod-gate > /tmp/install 2>&1 || { cat /tmp/install; fail "installation"; }
 systemctl is-enabled --quiet pacod-gate-control pacod-gate-dns || fail "the services are not enabled"
+if systemctl is-enabled --quiet pacod-gate-dhcp || systemctl is-active --quiet pacod-gate-dhcp; then
+	fail "the DHCP server runs although nobody asked for it"
+fi
 start_provider
 check_installed
+systemctl start pacod-gate-dhcp
+until_ok "dhcp waits for its configuration" sh -c 'journalctl -u pacod-gate-dhcp | grep -q "waiting for \[\[dhcp\]\]"'
 check_api systemctl restart pacod-gate-control
 firewall() { systemctl "$1" pacod-gate-firewall; }
 check_firewall firewall
 systemctl is-enabled --quiet pacod-gate-firewall || fail "the rules are missing after a restart"
-pids() { systemctl show -P MainPID pacod-gate-control pacod-gate-dns | grep . | tr '\n' ' '; }
+pids() { systemctl show -P MainPID pacod-gate-control pacod-gate-dns pacod-gate-dhcp | grep . | tr '\n' ' '; }
 
 echo "== a changed package and a changed index are refused"
 mkdir "$keys/good"
@@ -73,6 +78,8 @@ after=$(pids)
 echo "processes before: $before after: $after"
 for process in $before; do case " $after" in *" $process "*) fail "an old process still runs" ;; esac; done
 check_updated "$before" "$after"
+systemctl is-active --quiet pacod-gate-dhcp || fail "the DHCP server does not run after the update"
+if systemctl is-enabled --quiet pacod-gate-dhcp; then fail "the update has enabled the DHCP server"; fi
 
 echo "== removal keeps the data, purge deletes it"
 apt-get remove -y -qq pacod-gate > /dev/null 2>&1

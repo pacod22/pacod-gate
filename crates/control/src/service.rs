@@ -19,7 +19,7 @@ use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::devices::{Devices, Overview};
 use crate::host::Host;
-use crate::link::{LinkError, Request, State, Top, UpstreamState, is_running};
+use crate::link::{DhcpState, LinkError, RangeState, Request, State, Top, UpstreamState, is_running};
 use crate::login::{Caller, Logins, Role, fingerprint};
 use crate::makers::Makers;
 use crate::store::{Error, Store};
@@ -72,6 +72,7 @@ pub(crate) struct Present {
     /// The active configuration, if there is one.
     pub config: Option<Result<Config, Error>>,
     pub dns: Option<State>,
+    pub dhcp: Option<DhcpState>,
     pub updates: Attempts,
     pub host: Host,
     pub receivers: Vec<ReceiverState>,
@@ -505,10 +506,13 @@ impl Service {
             Some(Err(_)) => add("configuration", Severity::Error, "the configuration cannot be read".into()),
             None => add("no-configuration", Severity::Notice, "there is no configuration yet".into()),
         }
+        let dhcp = self.store.dhcp().ok();
+        let wanted = matches!(&config, Some(Ok(config)) if !config.dhcp.is_empty());
+        conditions.extend(addresses(wanted, dhcp.as_ref()));
         conditions.extend(self.conditions(&dns, active, &updates, &host, false));
         let receivers = self.receivers.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let control = is_running(&self.store.api_socket());
-        Present { version, config, dns: dns.ok(), updates, host, receivers, control, conditions }
+        Present { version, config, dns: dns.ok(), dhcp, updates, host, receivers, control, conditions }
     }
 
     fn status(&self) -> Result<Status, Failure> {
@@ -522,6 +526,7 @@ impl Service {
             host: now.host,
             control: now.control,
             dns: now.dns,
+            dhcp: now.dhcp,
             lists: config.iter().flat_map(|config| &config.list).map(list).collect(),
             updates: now.updates,
             receivers: now.receivers,
@@ -722,6 +727,26 @@ impl Service {
             }
         }
     }
+}
+
+/// What is wrong with the DHCP server. Nothing, if nobody has wanted one.
+pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition> {
+    let condition = |kind, subject: &str, level, text| {
+        let subject = subject.into();
+        Condition { kind, subject, level, text, from_dns: false }
+    };
+    let Some(dhcp) = dhcp else {
+        let text = "the DHCP process is not running, so devices get no addresses".into();
+        let stopped = condition("dhcp-stopped", "", Severity::Error, text);
+        return if wanted { vec![stopped] } else { Vec::new() };
+    };
+    let lacks =
+        |what: &String| condition("dhcp-unprotected", what, Severity::Warning, format!("dhcp runs without {what}"));
+    let wrong = |range: &RangeState| {
+        let text = format!("no addresses on {}: {}", range.interface, range.problem.as_ref()?);
+        Some(condition("dhcp", &range.interface, Severity::Error, text))
+    };
+    dhcp.unprotected.iter().map(lacks).chain(dhcp.ranges.iter().filter_map(wrong)).collect()
 }
 
 /// Whether the firewall has other rules than the configuration, as far as this process can know.

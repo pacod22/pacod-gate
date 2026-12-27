@@ -793,6 +793,7 @@ version = "0.1.0"
 dependencies = [
  "pacod-gate-config",
  "pacod-gate-control",
+ "pacod-gate-dhcp",
  "pacod-gate-dns",
  "pacod-gate-policy",
  "pacod-gate-qlog",

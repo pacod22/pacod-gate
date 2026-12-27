@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 serde_json = "1"
+pacod-gate-dhcp = { path = "../crates/dhcp" }
 pacod-gate-dns = { path = "../crates/dns" }
 pacod-gate-config = { path = "../crates/config" }
 pacod-gate-control = { path = "../crates/control" }
@@ -128,3 +129,10 @@ bench = false
 
 # Apart from the workspace: fuzzing needs a nightly compiler.
 [workspace]
+
+[[bin]]
+name = "dhcp"
+path = "fuzz_targets/dhcp.rs"
+test = false
+doc = false
+bench = false

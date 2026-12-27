@@ -94,6 +94,41 @@ fn dns_reads_no_key_and_writes_no_configuration() {
     });
 }
 
+/// Work package 7.1. The DHCP process belongs to the group that may use the socket of the DNS process,
+/// and must not reach it all the same.
+#[test]
+fn dhcp_opens_no_socket_and_reaches_no_other_process() {
+    let place = Place::new();
+    let (versions, own) = (place.0.join("versions"), place.0.join("log"));
+    let dns = place.0.join("control/socket");
+    let _listener = UnixListener::bind(&dns).expect("a socket");
+    let mine = UnixListener::bind(own.join("socket")).expect("a socket");
+    let interfaces = pacod_gate_sys::packet::Interfaces::open().expect("a socket");
+    let rights = Rights { read: &[&versions], write: &[&own], execute: &[], calls: Calls::Dhcp };
+    std::thread::scope(|scope| {
+        let (ready, go) = std::sync::mpsc::channel();
+        let path = own.join("socket");
+        // Another process that asks for the state. It ends also if the system lacks a protection.
+        scope.spawn(move || go.recv().map(|()| UnixStream::connect(path).expect("allowed")));
+        let (place, versions, own, dns) = (&place, &versions, &own, &dns);
+        with(rights, move || {
+            assert!(refused(UnixStream::connect(dns)), "pausing and older versions");
+            assert!(refused(UdpSocket::bind("127.0.0.1:0")));
+            assert!(refused(TcpStream::connect("127.0.0.1:1")));
+            assert!(refused(pacod_gate_sys::packet::Sender::open()));
+            assert!(refused(fs::read(place.0.join("secrets/key"))));
+            assert!(refused(File::create(versions.join("new"))));
+            assert!(refused(Command::new("/proc/self/exe").spawn()));
+            // What it needs still works.
+            fs::read(versions.join("policy")).expect("allowed");
+            File::create_new(own.join("leases")).and_then(|file| file.sync_data()).expect("allowed");
+            ready.send(()).expect("somebody waits");
+            mine.accept().expect("allowed");
+            assert!(interfaces.find("lo").expect_err("no Ethernet").to_string().contains("not an Ethernet"));
+        });
+    });
+}
+
 #[test]
 fn the_parser_has_neither_files_nor_network() {
     let place = Place::new();

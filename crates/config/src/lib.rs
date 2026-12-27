@@ -4,6 +4,7 @@
 mod bypass;
 mod check;
 mod compile;
+mod dhcp;
 mod edit;
 pub mod import;
 mod protect;
@@ -15,6 +16,7 @@ mod text;
 pub use bypass::{Bypass, FirewallRules, Format, MAX_RULES, NO_RULES};
 pub use check::contains_secret;
 pub use compile::Settings;
+pub use dhcp::{Dhcp, Range};
 pub use edit::{Change, MAX_CHANGES, edit, settings};
 pub use protect::Protected;
 pub use receiver::{Checked as CheckedReceiver, Severity, Transport, webhook};

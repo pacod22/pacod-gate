@@ -185,6 +185,13 @@ pub enum Format {
     Addresses,
 }
 
+/// Whether an interface can have this name.
+pub(crate) fn is_interface(name: &str) -> bool {
+    let good = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'@');
+    // The longest name that Linux allows. A leading - would be an option for a program.
+    (1..=15).contains(&name.len()) && name.bytes().all(good) && !name.starts_with(['-', '.'])
+}
+
 impl Config {
     /// The rules for the firewall, or `None` if there shall be none.
     pub fn firewall(&self) -> Result<Option<FirewallRules>, Problem> {
@@ -241,11 +248,7 @@ impl Config {
 impl FirewallRules {
     /// Checks what another process has written. Nothing in it is trusted.
     pub fn check(&self) -> Result<(), &'static str> {
-        let good = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'@');
-        // The longest name that Linux allows. A leading - would be an option for a program.
-        let is_interface =
-            |name: &String| (1..=15).contains(&name.len()) && name.bytes().all(good) && !name.starts_with(['-', '.']);
-        if self.interfaces.len() > MAX_INTERFACES || !self.interfaces.iter().all(is_interface) {
+        if self.interfaces.len() > MAX_INTERFACES || !self.interfaces.iter().all(|name| is_interface(name)) {
             return Err("interfaces must be at most 64 names such as eth0 or br-lan");
         }
         if self.except.len() + self.servers.len() > MAX_NETWORKS {

@@ -4,10 +4,10 @@
 #
 # Usage: image.sh <image> <image of the next version>
 set -eu
-fail() { echo "FAILED: $1"; docker logs "$name-control"; docker logs "$name-dns"; clean; exit 1; }
+fail() { echo "FAILED: $1"; docker logs "$name-control"; docker logs "$name-dns"; docker logs "$name-dhcp"; clean; exit 1; }
 name=pacod-gate-test-$$
 clean() {
-	docker rm -f "$name-control" "$name-dns" "$name-net" > /dev/null 2>&1 || true
+	docker rm -f "$name-control" "$name-dns" "$name-dhcp" "$name-net" > /dev/null 2>&1 || true
 	docker volume rm "$name" > /dev/null 2>&1 || true
 }
 start() {
@@ -17,6 +17,10 @@ start() {
 	docker run -d --name "$name-dns" --network "container:$name-net" --user 5301:5300 --read-only \
 		--cap-drop ALL --cap-add NET_BIND_SERVICE -v "$name:/var/lib/pacod-gate" \
 		--entrypoint /usr/bin/pacod-gate-dns "$1" dns > /dev/null
+	# Without [[dhcp]] it opens nothing: it must never answer in a network of Docker.
+	docker run -d --name "$name-dhcp" --network "container:$name-net" --user 5302:5300 --read-only \
+		--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_RAW -v "$name:/var/lib/pacod-gate" \
+		--entrypoint /usr/bin/pacod-gate-dhcp "$1" dhcp > /dev/null
 }
 answers() {
 	for _ in $(seq 40); do
@@ -49,8 +53,9 @@ for image in "$1" "$2"; do
 	echo "$status" | grep -q 'dns: running' || fail "dns and control do not find each other: $status"
 	if echo "$status" | grep protect; then fail "a protection is missing"; fi
 	if echo "$status" | grep server.api; then fail "the API is not open"; fi
+	docker logs "$name-dhcp" 2>&1 | grep -q 'waiting for \[\[dhcp\]\]' || fail "the DHCP server does not wait"
 	docker exec "$name-control" /usr/bin/pacod-gate user code admin --role administrator > /dev/null || fail "no code"
-	docker rm -f "$name-control" "$name-dns" > /dev/null
+	docker rm -f "$name-control" "$name-dns" "$name-dhcp" > /dev/null
 done
 clean
 echo "image: everything as expected"

@@ -37,6 +37,28 @@ Containers: `container/compose.yaml`.
 
 Then copy the example (`/usr/share/doc/pacod-gate/examples/` or `/usr/share/pacod-gate/`), change it, and activate it with `pacod-gate apply <file>`.
 
+## DHCP server
+
+It is off after the installation: two DHCP servers in one network disturb each other. Switch off the other one first, for example in the router. The machine needs a fixed address of its own.
+
+1. Add the interface and the addresses for devices, then `pacod-gate apply <file>`:
+
+   ```toml
+   [[dhcp]]
+   interface = "eth0"
+   range = ["192.168.1.100", "192.168.1.200"]
+   router = "192.168.1.1"
+   lease = "24h"
+   ```
+
+2. Start it:
+   - Debian and Ubuntu: `sudo systemctl enable --now pacod-gate-dhcp`
+   - Alpine: `rc-update add pacod-gate-dhcp; rc-service pacod-gate-dhcp start`
+   - Containers: `docker compose --profile dhcp up -d`
+3. `pacod-gate status` shows how many addresses are in use, or why there are none.
+
+Devices get the address of this machine as DNS server.
+
 ## Access from the network
 
 Without `server.api`, only the command line on the machine itself can change anything. To log in from elsewhere:

@@ -39,6 +39,8 @@ pub struct Config {
     pub record: Vec<Record>,
     /// Redirections by domain.
     pub redirect: Vec<Redirect>,
+    /// The DHCP server, one entry for each interface.
+    pub dhcp: Vec<crate::Dhcp>,
     /// Who is told about problems.
     pub receiver: Vec<Receiver>,
     /// Single sign-on.
@@ -434,6 +436,7 @@ impl Config {
         config.receivers()?;
         config.firewall()?;
         config.detection()?;
+        config.dhcp()?;
         Ok(config)
     }
 }

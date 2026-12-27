@@ -3,6 +3,7 @@
 
 mod backup;
 mod cli;
+mod dhcp;
 mod dns;
 mod firewall;
 mod import;
@@ -105,8 +106,9 @@ fn main() -> ExitCode {
         [Some("dns")] => finish("dns", dns::run(store)),
         [Some("control")] => finish("control", control(store, false)),
         [Some("control"), Some("--allow-missing-protection")] => finish("control", control(store, true)),
-        [Some(role @ ("dhcp" | "gateway"))] => {
-            eprintln!("pacod-gate {role}: not implemented yet");
+        [Some("dhcp")] => finish("dhcp", dhcp::run(store)),
+        [Some("gateway")] => {
+            eprintln!("pacod-gate gateway: not implemented yet");
             ExitCode::FAILURE
         }
         // Steps of an update, each in its own process.

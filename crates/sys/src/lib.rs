@@ -8,6 +8,7 @@ pub mod counting;
 pub mod disk;
 pub mod map;
 pub mod neighbour;
+pub mod packet;
 pub mod sandbox;
 pub mod signal;
 pub mod socket;

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Also if the rules were activated without the service.
 /usr/bin/pacod-gate firewall unload 2>/dev/null
-for role in firewall dns control; do
+for role in firewall dhcp dns control; do
 	rc-service --quiet --ifstarted pacod-gate-$role stop
 	rc-update --quiet --all del pacod-gate-$role 2>/dev/null
 done

@@ -33,12 +33,10 @@ fn help_lists_every_role() {
 
 #[test]
 fn a_role_without_implementation_fails_and_says_so() {
-    for role in ["dhcp", "gateway"] {
-        let output = run(&[role]);
-        assert_eq!(output.status.code(), Some(1), "{role}");
-        assert!(stderr(&output).contains(&format!("{role}: not implemented yet")), "{role}");
-        assert!(stdout(&output).is_empty(), "{role}");
-    }
+    let output = run(&["gateway"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("gateway: not implemented yet"));
+    assert!(stdout(&output).is_empty());
 }
 
 #[test]

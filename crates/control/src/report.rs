@@ -89,6 +89,8 @@ fn text(place: &str, value: &str) -> String {
         // The names of lists have the same setting in a group. The time was checked with the rest.
         "lists" if place != "updates.lists" => None,
         "lists" if value != "off" => Some("at a planned time".to_string()),
+        // A number with a unit, checked with the rest.
+        "lease" if place == "dhcp.lease" => Some(value.to_string()),
         "type" | "types" => query_type(value).map(type_name),
         "url" | "forward" => {
             let scheme = value.split_once("://").map(|(scheme, _)| scheme);
@@ -247,12 +249,22 @@ fn processes(out: &mut String, now: &Present) -> std::fmt::Result {
             out.push('\n');
         }
     }
+    writeln!(out, "dhcp is running = {}", now.dhcp.is_some())?;
+    if let Some(dhcp) = &now.dhcp {
+        writeln!(out, "version of dhcp = {}\nuptime of dhcp = {} s", dhcp.version, dhcp.uptime)?;
+        for (number, range) in (1..=MOST).zip(&dhcp.ranges) {
+            let (leased, size, works) = (range.leased, range.size, range.problem.is_none());
+            writeln!(out, "dhcp {number}: works = {works}, {leased} of {size} addresses in use")?;
+        }
+    }
     let failing = now.receivers.iter().filter(|receiver| receiver.problem.is_some()).count();
     writeln!(out, "receivers with a problem = {failing} of {}", now.receivers.len())?;
     out.write_str("\n[messages]\n")?;
     for Condition { kind, level, subject, .. } in &now.conditions {
         let about = match *kind {
-            "restart" | "dns-unprotected" | "control-unprotected" => format!(": {}", known(&SUBJECTS, subject)),
+            "restart" | "dns-unprotected" | "dhcp-unprotected" | "control-unprotected" => {
+                format!(": {}", known(&SUBJECTS, subject))
+            }
             _ => String::new(),
         };
         writeln!(out, "{} {kind}{about}", level.word())?;

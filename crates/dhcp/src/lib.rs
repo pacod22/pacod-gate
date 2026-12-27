@@ -1,4 +1,11 @@
 //! DHCP parser and process.
 //!
-//! Empty until work package 7.1 of PLAN.md.
+//! Everything here is without sockets, files and clocks, so that it can be tested completely.
 #![forbid(unsafe_code)]
+
+pub mod frame;
+mod message;
+mod server;
+
+pub use message::{Client, Kind, MAX_MESSAGE, Mac, Message, Reply, option};
+pub use server::{Action, Lease, MAX_RANGE, Server, Settings, Target};

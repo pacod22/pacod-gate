@@ -70,6 +70,40 @@ impl Request {
     }
 }
 
+/// What the DHCP process can be asked. It cannot be told to do anything: it finds a new version itself.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
+pub enum DhcpRequest {
+    /// The answer is a [`DhcpState`].
+    State,
+}
+
+/// How the DHCP process is doing. Contains nothing about devices.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DhcpState {
+    /// The version of the configuration in use.
+    pub version: u64,
+    /// Seconds since the start.
+    pub uptime: u64,
+    /// Protections that the system lacks.
+    pub unprotected: Vec<String>,
+    /// The interfaces.
+    pub ranges: Vec<RangeState>,
+}
+
+/// The addresses behind one interface.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RangeState {
+    /// The name of the interface.
+    pub interface: String,
+    /// Why devices get no answer.
+    pub problem: Option<String>,
+    /// How many addresses belong to devices.
+    pub leased: u32,
+    /// How many addresses devices can have.
+    pub size: u32,
+}
+
 /// The answer to [`Request::Activate`].
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Activated {
@@ -168,7 +202,7 @@ impl Link {
     }
 
     /// Asks and waits for the answer.
-    pub fn ask<T: DeserializeOwned>(&self, request: &Request) -> Result<T, LinkError> {
+    pub fn ask<T: DeserializeOwned>(&self, request: &impl Serialize) -> Result<T, LinkError> {
         let broken = |error: io::Error| LinkError::Broken(error.to_string());
         let mut stream = connect(&self.path).map_err(broken)?.ok_or(LinkError::NotRunning)?;
         stream.set_read_timeout(Some(WAIT)).and_then(|()| stream.set_write_timeout(Some(WAIT))).map_err(broken)?;

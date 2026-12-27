@@ -595,6 +595,12 @@ fn show_status(status: &Status) -> String {
             text += &format!("  missing in the log: {}\n", dns.skipped);
         }
     }
+    if let Some(dhcp) = &status.dhcp {
+        text += &format!("dhcp: running for {} s\n", dhcp.uptime);
+        for range in &dhcp.ranges {
+            text += &format!("  {}: {} of {} addresses in use\n", range.interface, range.leased, range.size);
+        }
+    }
     for list in &status.lists {
         text += &match &list.copy {
             Some(copy) => format!("list {}: {} names, loaded {}\n", list.name, copy.names, time(copy.loaded)),
