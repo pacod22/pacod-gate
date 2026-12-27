@@ -314,7 +314,7 @@ impl Parameters {
 }
 
 /// `%20` and `+`, as in forms.
-fn decode(text: &str) -> Option<String> {
+pub(crate) fn decode(text: &str) -> Option<String> {
     let mut bytes = text.bytes();
     let mut out = Vec::new();
     while let Some(byte) = bytes.next() {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use pacod_gate_config::{Config, FirewallRules, MAX_RULES, Severity, type_name};
+use pacod_gate_config::{Config, FirewallRules, MAX_RULES, Receiver, Severity, type_name};
 use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
@@ -114,6 +114,40 @@ impl Service {
         entrance.ok_or_else(|| Failure::new(503, what))
     }
 
+    /// Whoever chooses the provider of single sign-on decides who can log in, and whoever chooses where
+    /// a file with a secret goes can read it. So this needs a new login like a change of users.
+    fn permit_secrets(&self, caller: &Caller, call: &Call, body: &[u8]) -> Result<(), Failure> {
+        if !matches!(caller, Caller::User { recent: false, .. }) || !matches!(call, Call::Apply | Call::Rollback) {
+            return Ok(());
+        }
+        let now = match self.store.active()? {
+            Some(_) => Some(self.store.load()?.0),
+            None => None,
+        };
+        let secret = |receiver: &&Receiver| receiver.token_file.is_some() || receiver.url_file.is_some();
+        let changes = |new: &Config| {
+            let known = |receiver| now.as_ref().is_some_and(|now| now.receiver.contains(receiver));
+            new.oidc.as_ref() != now.as_ref().and_then(|now| now.oidc.as_ref())
+                || !new.receiver.iter().filter(secret).all(known)
+        };
+        let refused = match call {
+            // What cannot be read is refused later, and with a reason.
+            Call::Apply => {
+                str::from_utf8(body).ok().and_then(|text| Config::parse(text).ok()).is_some_and(|new| changes(&new))
+            }
+            // Which one it will be is decided later, so none of them may be different.
+            _ => {
+                let mut versions = self.store.versions()?.into_iter();
+                versions.any(|version| self.store.version(version).map_or(true, |(old, _)| changes(&old)))
+            }
+        };
+        if refused {
+            let what = "a change of [oidc], or of a receiver with a secret file, needs a new login, not older than five minutes";
+            return Err(Failure::new(403, what));
+        }
+        Ok(())
+    }
+
     fn invite(&self, name: &str, role: Option<Role>) -> Result<Invited, Failure> {
         let entrance = self.entrance()?;
         let code = entrance.logins.invite(name, role).map_err(|error| Failure::new(422, error))?;
@@ -140,6 +174,7 @@ impl Service {
     /// line, and for `Config` and `Metrics` text. Nothing is sent before an error.
     pub fn call(&self, caller: &Caller, call: Call, body: &[u8], out: Out) -> Result<(), Failure> {
         call.permit(caller)?;
+        self.permit_secrets(caller, &call, body)?;
         let text = || str::from_utf8(body).map_err(|_| Failure::new(400, "the configuration is not UTF-8 text"));
         let link = self.store.link();
         match call {

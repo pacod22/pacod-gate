@@ -75,6 +75,9 @@ impl Config {
             time_servers: self.server.time_servers.iter().map(time_server).collect::<Result<_, _>>()?,
         };
         let announce = self.encrypted()?;
+        if let Some(oidc) = &self.oidc {
+            oidc.check().map_err(|(place, what)| Problem::new(format!("oidc.{place}"), what))?;
+        }
         if self.server.api_names.len() > 16 {
             return Err(Problem::new("server.api_names", "at most 16 names are possible"));
         }
@@ -464,4 +467,27 @@ pub(crate) fn is_label(text: &str) -> bool {
 fn overlap(one: std::net::SocketAddr, other: std::net::SocketAddr) -> bool {
     let all = one.ip().is_unspecified() || other.ip().is_unspecified();
     one.port() == other.port() && one.port() != 0 && one.is_ipv4() == other.is_ipv4() && (all || one.ip() == other.ip())
+}
+
+impl crate::schema::Oidc {
+    fn check(&self) -> Result<(), (&'static str, String)> {
+        let host = crate::webhook(&self.issuer).is_ok();
+        if !host || self.issuer.contains(['?', '#']) {
+            return Err(("issuer", "it must start with https:// and have no ? and no #".into()));
+        }
+        let word = |text: &str| (1..=256).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_graphic());
+        if !word(&self.client_id) {
+            return Err(("client_id", "it must have 1 to 256 characters without spaces".into()));
+        }
+        if !word(&self.second_factor) {
+            let trusted = Self::TRUSTED;
+            return Err(("second_factor", format!("it must be a value of acr or amr, or \"{trusted}\"")));
+        }
+        if self.secret_file.as_ref().is_some_and(|path| !path.is_absolute()) {
+            return Err(("secret_file", "it must be a complete path".into()));
+        }
+        let ca = self.ca.as_ref().map(|pem| pacod_gate_resolver::tls::authorities(pem.as_bytes()));
+        ca.transpose().map_err(|error| ("ca", error.to_string()))?;
+        Ok(())
+    }
 }

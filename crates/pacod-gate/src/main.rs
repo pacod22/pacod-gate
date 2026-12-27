@@ -10,7 +10,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use pacod_gate_control::{Access, Error, Service, Store, fetch_list, listen, now, parse_list, send_messages, serve};
+use pacod_gate_control::{
+    Access, Error, Service, Store, ask_provider, fetch_list, listen, now, parse_list, send_messages, serve,
+};
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use pacod_gate_sys::user;
 
@@ -87,6 +89,7 @@ fn main() -> ExitCode {
         [Some("fetch-list")] => child(fetch_list(io::stdin(), io::stdout())),
         [Some("parse-list")] => child(parse_list(io::stdin(), io::stdout())),
         // Alerts, each time in a process of its own.
+        [Some("ask-provider")] => child(ask_provider(io::stdin())),
         [Some("send-messages")] => child(send_messages(io::stdin())),
         ref words => {
             let words = words.iter().copied().collect::<Option<Vec<&str>>>().unwrap_or_default();

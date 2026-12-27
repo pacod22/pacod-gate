@@ -10,7 +10,7 @@ use super::World;
 /// A role that runs until the end of the test.
 pub struct Role {
     pub child: Child,
-    pub lines: std::sync::mpsc::Receiver<String>,
+    pub lines: std::sync::Mutex<std::sync::mpsc::Receiver<String>>,
 }
 
 impl Role {
@@ -32,14 +32,15 @@ impl Role {
         };
         read(Box::new(stdout), sender.clone());
         read(Box::new(stderr), sender);
-        Role { child, lines }
+        Role { child, lines: lines.into() }
     }
 
     /// The first line that contains this text.
     pub fn wait_for(&self, text: &str) -> String {
         let end = Instant::now() + Duration::from_secs(20);
         let mut seen = Vec::new();
-        while let Ok(line) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        let lines = self.lines.lock().expect("no panic");
+        while let Ok(line) = lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
             if line.contains(text) {
                 return line;
             }

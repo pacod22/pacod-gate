@@ -13,14 +13,16 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use pacod_gate_config::Oidc;
 use serde::{Deserialize, Serialize};
 
 use limit::Limit;
 pub(crate) use limit::network;
 use secret::{Password, Totp, equal, hash_of, hex, random};
 pub use users::Role;
-use users::{User, Users, is_name};
+use users::{Link, User, Users, is_name};
 
+use crate::oidc::{Endpoints, Exchange, Identity, base64};
 use crate::update::now;
 
 /// Seconds until a session ends without being used, and in any case.
@@ -34,6 +36,10 @@ const SESSIONS: usize = 200;
 /// Seconds for which a code counts, and how many there can be.
 const CODE: i64 = 15 * 60;
 const CODES: usize = 20;
+/// Seconds for a login at the provider, and how many there can be: from one network, and in total.
+const FLOW: i64 = 10 * 60;
+const FLOWS_EACH: usize = 5;
+const FLOWS: usize = 200;
 
 /// SHA-256 of a certificate, as browsers show it.
 pub(crate) fn fingerprint(certificate: &[u8]) -> String {
@@ -87,6 +93,8 @@ pub struct Account {
     pub role: Role,
     /// Whether password and second factor are set up.
     pub ready: bool,
+    /// Whether single sign-on works for this user.
+    pub linked: bool,
 }
 
 #[derive(Debug)]
@@ -95,6 +103,39 @@ struct Session {
     generation: u64,
     begun: i64,
     used: i64,
+    /// When this person last proved who they are. Unknown after some logins at a provider.
+    confirmed: Option<i64>,
+    /// Begun with single sign-on.
+    provider: bool,
+}
+
+/// A login that goes on at the provider.
+struct Flow {
+    /// Hash of the cookie that ties it to one browser.
+    browser: [u8; 32],
+    state: [u8; 32],
+    /// The network it was started from.
+    source: IpAddr,
+    until: i64,
+    /// The code from the command line, if the account shall be linked to a user.
+    code: Option<String>,
+    exchange: Exchange,
+}
+
+/// What the browser takes to the provider.
+pub(crate) struct Started {
+    /// The secret for the cookie.
+    pub browser: String,
+    pub state: String,
+    pub nonce: String,
+    /// The hash of the secret with which this gateway proves later that it began the login.
+    pub challenge: String,
+}
+
+/// What comes back from the provider.
+pub(crate) struct Returned {
+    code: Option<String>,
+    pub exchange: Exchange,
 }
 
 struct Code {
@@ -111,6 +152,8 @@ struct Inner {
     sessions: HashMap<[u8; 32], Session>,
     limit: Limit,
     codes: Vec<Code>,
+    flows: Vec<Flow>,
+    provider: Option<Oidc>,
 }
 
 /// Users, sessions and codes.
@@ -129,7 +172,14 @@ impl Logins {
     /// Reads the users in this directory.
     pub(crate) fn open(directory: &Path) -> Result<Logins, String> {
         let users = Users::load(directory)?;
-        let inner = Inner { users, sessions: HashMap::new(), limit: Limit::default(), codes: Vec::new() };
+        let inner = Inner {
+            users,
+            sessions: HashMap::new(),
+            limit: Limit::default(),
+            codes: Vec::new(),
+            flows: Vec::new(),
+            provider: None,
+        };
         Ok(Logins { inner: Mutex::new(inner), start: Instant::now() })
     }
 
@@ -197,7 +247,8 @@ impl Logins {
             let generation = list.iter().find(|user| user.name == name).map_or(1, |user| user.generation + 1);
             list.retain(|user| user.name != name);
             let (password, totp) = (Some(password), Some(totp));
-            list.push(User { name: name.clone(), role, password, totp, generation });
+            // Without the link: whoever needs a new password may have lost the other account too.
+            list.push(User { name: name.clone(), role, password, totp, link: None, generation });
             Ok(())
         };
         inner.users.change(change).map_err(Refused::Because)?;
@@ -249,7 +300,11 @@ impl Logins {
         let session = sessions.get_mut(&hash_of(secret))?;
         session.used = clock;
         let user = users.get(&session.user)?;
-        Some(Caller::User { name: user.name.clone(), role: user.role, recent: clock - session.begun < RECENT })
+        Some(Caller::User {
+            name: user.name.clone(),
+            role: user.role,
+            recent: session.confirmed.is_some_and(|time| clock - time < RECENT),
+        })
     }
 
     /// Whether a session still exists. Does not count as use of it.
@@ -257,6 +312,110 @@ impl Logins {
         let mut inner = self.lock();
         inner.clean(self.clock());
         inner.sessions.contains_key(&hash_of(secret))
+    }
+
+    /// Notes the provider of single sign-on. With another one, or other settings, all sessions that it
+    /// has vouched for end.
+    pub(crate) fn use_provider(&self, provider: Option<&Oidc>) {
+        let mut inner = self.lock();
+        if inner.provider.as_ref() != provider {
+            inner.provider = provider.cloned();
+            inner.flows.clear();
+            inner.sessions.retain(|_, session| !session.provider);
+        }
+    }
+
+    /// Begins a login at the provider.
+    pub(crate) fn start(
+        &self,
+        source: IpAddr,
+        code: Option<String>,
+        redirect: String,
+        endpoints: Endpoints,
+    ) -> Result<Started, Refused> {
+        let because = Refused::Because;
+        if let Some(code) = &code {
+            self.invitation(source, code)?;
+        }
+        let (clock, source) = (self.clock(), network(source));
+        let secret = || Ok::<_, Refused>(hex(&random::<32>().map_err(because)?));
+        let (browser, state, nonce, verifier) = (secret()?, secret()?, secret()?, secret()?);
+        let challenge = base64(&hash_of(&verifier), true);
+        let mut inner = self.lock();
+        inner.flows.retain(|flow| flow.until > clock);
+        if inner.flows.iter().filter(|flow| flow.source == source).count() >= FLOWS_EACH
+            && let Some(oldest) = inner.flows.iter().position(|flow| flow.source == source)
+        {
+            inner.flows.remove(oldest);
+        }
+        if inner.flows.len() >= FLOWS {
+            return Err(because("too many logins at the provider have begun".into()));
+        }
+        let exchange = Exchange { endpoints, code: String::new(), verifier, nonce: nonce.clone(), redirect };
+        let (hashes, until) = ((hash_of(&browser), hash_of(&state)), clock + FLOW);
+        inner.flows.push(Flow { browser: hashes.0, state: hashes.1, source, until, code, exchange });
+        Ok(Started { browser, state, nonce, challenge })
+    }
+
+    /// Finds the login that comes back from the provider with this code. It counts once.
+    pub(crate) fn returned(&self, browser: &str, state: &str, code: String) -> Option<Returned> {
+        let clock = self.clock();
+        let mut inner = self.lock();
+        inner.flows.retain(|flow| flow.until > clock);
+        let hashes = (hash_of(browser), hash_of(state));
+        let at = inner.flows.iter().position(|flow| (flow.browser, flow.state) == hashes)?;
+        let flow = inner.flows.remove(at);
+        Some(Returned { code: flow.code, exchange: Exchange { code, ..flow.exchange } })
+    }
+
+    /// Begins a session for the user to whom an account at the provider belongs. With a code from the
+    /// command line, the account is linked to the user of the code first.
+    pub(crate) fn enter(
+        &self,
+        source: IpAddr,
+        provider: &Oidc,
+        returned: &Returned,
+        identity: Identity,
+    ) -> Result<String, Refused> {
+        let clock = self.clock();
+        let link = Link { issuer: provider.issuer.clone(), subject: identity.subject };
+        let mut inner = self.lock();
+        // The settings may have changed while the provider was asked.
+        if inner.provider.as_ref() != Some(provider) {
+            return Err(Refused::Because("single sign-on has other settings now; begin again".into()));
+        }
+        let owner =
+            inner.users.list.iter().find(|user| user.link.as_ref() == Some(&link)).map(|user| user.name.clone());
+        let name = match (&returned.code, owner) {
+            (None, Some(owner)) => owner,
+            (None, None) => {
+                let what = "this account belongs to no user here; an administrator can make a code for it";
+                return Err(Refused::Because(what.into()));
+            }
+            (Some(code), owner) => {
+                let at = inner.code(source, code, clock)?;
+                let (name, role) = (inner.codes[at].user.clone(), inner.codes[at].role);
+                if owner.is_some_and(|owner| owner != name) {
+                    return Err(Refused::Because("this account already belongs to another user".into()));
+                }
+                let change = |list: &mut Vec<User>| {
+                    if !list.iter().any(|user| user.name == name) {
+                        let name = name.clone();
+                        list.push(User { name, role, password: None, totp: None, link: None, generation: 0 });
+                    }
+                    for user in list.iter_mut().filter(|user| user.name == name) {
+                        user.link = Some(link.clone());
+                        user.generation += 1;
+                    }
+                    Ok(())
+                };
+                inner.users.change(change).map_err(Refused::Because)?;
+                inner.codes.remove(at);
+                name
+            }
+        };
+        let confirmed = identity.confirmed.map(|time| clock - (now() - time).max(0));
+        inner.begin_with(&name, clock, confirmed, true).map_err(Refused::Because)
     }
 
     /// Ends a session.
@@ -269,6 +428,7 @@ impl Logins {
             name: user.name.clone(),
             role: user.role,
             ready: user.password.is_some() && user.totp.is_some(),
+            linked: user.link.is_some(),
         };
         self.lock().users.list.iter().map(account).collect()
     }
@@ -303,10 +463,16 @@ impl Inner {
         })
     }
 
+    /// A session after password and second factor.
     fn begin(&mut self, name: &str, clock: i64) -> Result<String, String> {
+        self.begin_with(name, clock, Some(clock), false)
+    }
+
+    fn begin_with(&mut self, name: &str, clock: i64, confirmed: Option<i64>, provider: bool) -> Result<String, String> {
         self.clean(clock);
         let user = self.users.get(name).ok_or("the user does not exist any more")?;
-        let session = Session { user: name.into(), generation: user.generation, begun: clock, used: clock };
+        let session =
+            Session { user: name.into(), generation: user.generation, begun: clock, used: clock, confirmed, provider };
         // The one that was not used for the longest time makes room.
         let of_user = self.sessions.values().filter(|session| session.user == name).count();
         if of_user >= EACH || self.sessions.len() >= SESSIONS {
@@ -384,7 +550,7 @@ mod tests {
         assert!(logins.is_valid(&session));
         let change = |begun, used| {
             for session in logins.lock().sessions.values_mut() {
-                (session.begun, session.used) = (begun, used);
+                (session.begun, session.used, session.confirmed) = (begun, used, Some(begun));
             }
         };
         change(-LONGEST + 60, 0);

@@ -1,11 +1,12 @@
-//! Any address as a call of the API, any headers and content of somebody without login, and any text as a message to the DNS process.
+//! Any address as a call of the API, any headers and content of somebody without login, any answer of a provider, and any text as a message to the DNS process.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use pacod_gate_control::{Call, Request, fuzz_web};
+use pacod_gate_control::{Call, Request, fuzz_provider, fuzz_web};
 
 fuzz_target!(|text: &str| {
     let _ = Request::parse(text.as_bytes());
+    fuzz_provider(text);
     let mut parts = text.splitn(4, '\n');
     let mut part = || parts.next().unwrap_or_default();
     let (host, origin) = (part(), part());

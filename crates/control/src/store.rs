@@ -127,6 +127,20 @@ impl Store {
         self.root.join("dns").join("socket")
     }
 
+    /// The real place of a file with a secret for somebody else. Files of the gateway itself are refused:
+    /// otherwise whoever may change the configuration could have passwords and keys sent to any address.
+    pub(crate) fn foreign(&self, path: &mut Option<PathBuf>) -> Result<(), String> {
+        let Some(given) = path else { return Ok(()) };
+        let wrong = |given: &Path, what: &str| format!("{}: {what}", given.display());
+        let real = given.canonicalize().map_err(|error| wrong(given, &error.to_string()))?;
+        let own = self.root.canonicalize().map_err(|error| wrong(&self.root, &error.to_string()))?;
+        if real.starts_with(own) {
+            return Err(wrong(given, "this file belongs to pacod-gate itself and is not sent to anybody"));
+        }
+        *given = real;
+        Ok(())
+    }
+
     /// Certificate and key of the API over HTTPS. Only for `control`.
     pub fn api_tls(&self) -> PathBuf {
         self.root.join("control").join("tls")

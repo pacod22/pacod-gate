@@ -16,6 +16,7 @@ pub use compile::Settings;
 pub use protect::Protected;
 pub use receiver::{Checked as CheckedReceiver, Severity, Transport, webhook};
 pub use schedule::Schedule;
+pub use schema::Oidc;
 pub use schema::{
     Config, Detection, Group, List, Log, Receiver, Record, Redirect, Rule, Server, Updates, Upstream, Zone,
 };

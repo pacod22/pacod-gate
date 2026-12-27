@@ -101,3 +101,9 @@ The limit is 6 MB for all roles, read strictly as 6,000,000 bytes. 358,592 bytes
 | App passwords, network overview, backup, messages (6.6 to 6.9) | 50,000 |
 | DHCP (7) | 50,000 |
 | URL gateway (8) and signed bundles (9) | 90,000 |
+
+## Single sign-on (6.2)
+
+27 December 2026, arm64 container on a Mac, not the target device. `control` with `server.api`, idle: 3,728 kB RSS, 184 kB private; after two logins 4,308 kB.
+
+The program has 5,772,480 bytes (before: 5,641,408); the sum of all sections grew by 127,428 bytes, three times the target. The limit is no longer 6 MB, see [0032](../docs/adr/0032-program-size.md).

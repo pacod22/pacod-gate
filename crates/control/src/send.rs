@@ -165,13 +165,13 @@ struct Webhook<'a> {
     messages: &'a [Message],
 }
 
-fn secret(path: &Path) -> Result<String, String> {
+pub(crate) fn secret(path: &Path) -> Result<String, String> {
     let wrong = |what: String| format!("{}: {what}", path.display());
     let mut text = String::new();
     let file = File::open(path).map_err(|error| wrong(error.to_string()))?;
     file.take(MAX_SECRET + 1).read_to_string(&mut text).map_err(|_| wrong("it cannot be read as text".into()))?;
     let text = text.trim();
-    if text.is_empty() || text.len() as u64 > MAX_SECRET {
+    if text.is_empty() || text.len() as u64 > MAX_SECRET || text.contains(char::is_control) {
         return Err(wrong("it must contain one line with at most 4096 characters".into()));
     }
     Ok(text.into())

@@ -41,6 +41,14 @@ impl Role {
     }
 }
 
+/// An account at a provider. A mail address or a name could belong to somebody else tomorrow.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Link {
+    pub issuer: String,
+    pub subject: String,
+}
+
 /// Somebody who can log in.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +58,9 @@ pub(crate) struct User {
     /// Without one, only a code from the local command line lets the user in.
     pub password: Option<Password>,
     pub totp: Option<Totp>,
+    /// The account at the provider of single sign-on that belongs to this user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
     /// Grows with each change of password, role or second factor. Older sessions end with it.
     pub generation: u64,
 }

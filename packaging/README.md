@@ -53,6 +53,20 @@ Without `server.api`, only the command line on the machine itself can change any
 
 A lost password or phone is replaced the same way, with a new code. An own certificate goes into `/var/lib/pacod-gate/control/tls` as `certificate.pem` and `key.pem`, readable for the user `pacod-gate`. A renewed one is used within seconds.
 
+### Single sign-on
+
+```toml
+[oidc]
+issuer = "https://login.example.com"         # exactly as the provider writes it
+client_id = "pacod-gate"
+secret_file = "/etc/pacod-gate/oidc-secret"  # readable for the user pacod-gate
+second_factor = "mfa"                        # the value in amr or acr that confirms it
+```
+
+Enter `https://<name>/v1/oidc/callback` as redirect address at the provider. If the provider asks for a second factor but does not say so in its tokens, use `second_factor = "trust-provider"`: then nobody here checks it.
+
+The provider never creates users. `pacod-gate user code <name> --role <role>` makes a code; whoever enters it and then logs in at the provider links that account to the user. Keep at least one administrator with a password: it works also when the provider does not. Changes of users and of `[oidc]` need a login that is not older than five minutes. If the provider does not send `auth_time`, use the login with password for them. Files with secrets must not be in `/var/lib/pacod-gate`. Whoever is disabled at the provider stays logged in here for up to 12 hours; `pacod-gate user remove <name>` ends that at once.
+
 In a container with the network of the host, use a port from 1024 on, for example 8443: the container of `control` has no right to open lower ones.
 
 ## Port 53 on Ubuntu

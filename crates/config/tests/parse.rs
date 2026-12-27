@@ -115,6 +115,23 @@ fn mistakes_are_found_and_named() {
         ),
         ("[server]\napi_names = [\"Gate.example\"]".into(), "server.api_names: a name has small letters"),
         ("[server]\napi_names = [\"gate.example:443\"]".into(), "server.api_names: a name has small letters"),
+        (
+            "[oidc]\nissuer = \"http://a.example\"\nclient_id = \"a\"\nsecond_factor = \"mfa\"".into(),
+            "oidc.issuer: it must start",
+        ),
+        (
+            "[oidc]\nissuer = \"https://a.example/?b\"\nclient_id = \"a\"\nsecond_factor = \"mfa\"".into(),
+            "oidc.issuer: it must start",
+        ),
+        (
+            "[oidc]\nissuer = \"https://a.example\"\nclient_id = \"\"\nsecond_factor = \"mfa\"".into(),
+            "oidc.client_id: it must have",
+        ),
+        (
+            "[oidc]\nissuer = \"https://a.example\"\nclient_id = \"a\"\nsecond_factor = \"\"".into(),
+            "oidc.second_factor: it must be",
+        ),
+        ("[oidc]\nissuer = \"https://a.example\"\nclient_id = \"a\"".into(), "missing field `second_factor`"),
         ("[server]\napi_names = [\"\"]".into(), "server.api_names: a name has small letters"),
         ("[encrypted]\nannounce = false\nquic = [\"[::1]:53\"]".into(), "encrypted.quic: an address with this port"),
         (

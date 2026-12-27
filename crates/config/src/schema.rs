@@ -39,6 +39,8 @@ pub struct Config {
     pub redirect: Vec<Redirect>,
     /// Who is told about problems.
     pub receiver: Vec<Receiver>,
+    /// Single sign-on.
+    pub oidc: Option<Oidc>,
 }
 
 /// `[server]`
@@ -339,6 +341,31 @@ pub struct Redirect {
     pub to: String,
     /// Names of groups. Without it: all.
     pub groups: Option<Vec<String>>,
+}
+
+/// `[oidc]`: single sign-on. Local users can log in without it at any time.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Oidc {
+    /// The address of the provider, exactly as the provider writes it.
+    pub issuer: String,
+    /// The name of this gateway at the provider.
+    pub client_id: String,
+    /// A file with the secret of this gateway at the provider, if it has one.
+    pub secret_file: Option<std::path::PathBuf>,
+    /// The value in `acr` or `amr` with which the provider confirms a second factor, or
+    /// [`Oidc::TRUSTED`]. Without default, because nobody shall lose the second factor unnoticed.
+    pub second_factor: String,
+    /// The certificate authorities of the provider, as PEM text. They replace those of the system.
+    pub ca: Option<String>,
+    /// The provider is in the own network. Otherwise such an address is refused.
+    #[serde(default)]
+    pub private: bool,
+}
+
+impl Oidc {
+    /// The provider asks for a second factor, but does not say so.
+    pub const TRUSTED: &'static str = "trust-provider";
 }
 
 /// `[[receiver]]`: a syslog server or a webhook.

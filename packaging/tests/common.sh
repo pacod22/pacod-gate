@@ -1,5 +1,12 @@
 # Shared by the tests of the packages. Needs openssl and, as "ask <name>", a way to ask 127.0.0.1.
-fail() { echo "FAILED: $1"; exit 1; }
+fail() {
+	echo "FAILED: $1"
+	# What a failure that does not happen again leaves behind.
+	date; ps -e -o pid,user,etime,args | grep '[p]acod-gate' || true
+	pacod-gate status || true
+	ls -ln /var/lib/pacod-gate /var/lib/pacod-gate/dns || true
+	exit 1
+}
 # Waits up to 20 seconds.
 until_ok() {
 	what=$1; shift

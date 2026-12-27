@@ -1,6 +1,7 @@
 //! A DNS server, a web server with lists, and the program.
 #![allow(dead_code, reason = "not every test program uses everything")]
 
+pub mod gate;
 pub mod role;
 
 use std::collections::HashMap;

@@ -11,6 +11,7 @@ mod io;
 mod link;
 mod login;
 mod net;
+mod oidc;
 mod send;
 mod service;
 mod store;
@@ -32,6 +33,9 @@ pub use link::{
     Access, Activated, Link, LinkError, MAX_PAUSE, MAX_REQUEST, Request, State, Top, UpstreamState, is_running, listen,
 };
 pub use login::{Account, Caller, Role};
+pub use oidc::ask_provider;
+#[cfg(fuzzing)]
+pub use oidc::fuzz_provider;
 pub use send::send_messages;
 pub use service::{APPROVED, Service};
 pub use store::{Applied, Checked, Error, KEPT, RolledBack, Store};

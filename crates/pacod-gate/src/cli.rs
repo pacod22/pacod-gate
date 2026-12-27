@@ -269,7 +269,12 @@ fn show(service: &Service, call: &Call) -> Finished {
         Call::Users => {
             let users: Vec<Account> = ask(service, call, Vec::new())?;
             let line = |user: &Account| {
-                let ready = if user.ready { "" } else { ", without password" };
+                let ready = match (user.ready, user.linked) {
+                    (true, false) => "",
+                    (true, true) => ", also single sign-on",
+                    (false, true) => ", only single sign-on",
+                    (false, false) => ", without password",
+                };
                 format!("{}: {}{ready}\n", printable(&user.name), user.role.word())
             };
             let text: String = users.iter().map(line).collect();

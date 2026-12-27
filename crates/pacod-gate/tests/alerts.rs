@@ -284,3 +284,41 @@ fn the_query_log_goes_to_syslog_without_a_gap() {
     }
     assert!(!all.contains("before.example"), "it was there before the receiver");
 }
+
+/// Whoever may change the configuration must not get at passwords and keys of the gateway itself.
+#[test]
+fn no_file_of_the_gateway_leaves_it_as_a_token() {
+    let world = World::new();
+    world.page("/hook", answer("200 OK", "", ""));
+    let ca = fs::read_to_string(world.place.join("ca.pem")).expect("text");
+    let own = world.place.join("state/control");
+    fs::create_dir_all(own.join("tls")).expect("a directory");
+    fs::write(own.join("users.json"), "[{\"name\":\"admin\",\"totp\":\"7e57\"}]").expect("written");
+    fs::write(own.join("tls/key.pem"), "7e57\n7e57\n").expect("written");
+    let link = world.place.join("link");
+    std::os::unix::fs::symlink(own.join("users.json"), &link).expect("a link");
+    let lines = world.file("lines", "7e57\n7e57\n");
+    let good = world.file("token", "a-token\n");
+    let run = |setting: &str, path: &str| {
+        let more = format!("url = \"{}\"\nca = \"\"\"\n{ca}\"\"\"\n{setting} = \"{path}\"", world.url("/hook"));
+        let more = if setting == "url_file" { more.split_once('\n').expect("lines").1.to_string() } else { more };
+        let entry = format!("[[receiver]]\nname = \"hook\"\nprivate = true\n{more}\n");
+        let applied = world.apply(&[], &entry);
+        assert!(applied.status.success(), "{}", text(&applied));
+        let sent = world.run(&["test-alert"]);
+        (sent.status.success(), text(&sent))
+    };
+    let (users, key) = (own.join("users.json"), own.join("tls/key.pem"));
+    let around = world.place.join("state/control/../control/users.json");
+    for path in [&users, &key, &link, &around] {
+        for setting in ["token_file", "url_file"] {
+            let (sent, said) = run(setting, path.to_str().expect("UTF-8"));
+            assert!(!sent && said.contains("belongs to pacod-gate itself"), "{setting} {path:?}: {said}");
+        }
+    }
+    let (sent, said) = run("token_file", &lines);
+    assert!(!sent && said.contains("one line"), "{said}");
+    assert!(world.requests.lock().expect("no panic").is_empty());
+    assert!(run("token_file", &good).0);
+    assert!(world.requests.lock().expect("no panic")[0].contains("Bearer a-token"));
+}

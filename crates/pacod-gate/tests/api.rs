@@ -393,7 +393,7 @@ fn protection_is_complete_or_needs_consent() {
     let world = World::new();
     assert!(world.apply(&[], SERVER).status.success());
     let control = Role::start(&world, &["control"]);
-    let line = control.lines.recv_timeout(Duration::from_secs(20)).expect("a line");
+    let line = control.lines.lock().expect("no panic").recv_timeout(Duration::from_secs(20)).expect("a line");
     let (dns, _) = dns(&world);
     let status = text(&world.run(&["status"]));
     if line.contains("started") {

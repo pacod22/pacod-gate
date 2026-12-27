@@ -11,28 +11,30 @@ use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener as StdListener};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
+use pacod_gate_config::{Oidc, Upstream};
 use pacod_gate_resolver::certificate::{CERTIFICATE, Certificate, KEY};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::answers::Failure;
 use crate::api::{Answer, Timer, carry_out, collect, failed, respond};
-use crate::call::Call;
+use crate::call::{Call, decode};
 use crate::io::Io;
 use crate::login::{Caller, Logins, Refused, Role, network};
+use crate::oidc::{Endpoints, authorization, discover, identify};
 use crate::service::Service;
 
 /// Connections of all clients, and of one address. The socket for the command line has places of its
@@ -47,9 +49,22 @@ const LIVE: usize = 8;
 const LOGINS: usize = 4;
 /// How long a client may take nothing of its answer.
 const STUCK: Duration = Duration::from_secs(30);
+/// Questions to the provider at the same time. A provider that does not answer keeps only these places.
+const ASKING: usize = 4;
+/// How long the addresses of the provider are remembered, and a failure to get them.
+const KNOWN: Duration = Duration::from_secs(3600);
+const BROKEN: Duration = Duration::from_secs(10);
+/// Longest address with which a browser comes back from the provider.
+const MAX_RETURN: usize = 8192;
+/// Where that is. The only call that other pages may lead to.
+const RETURN: &str = "/v1/oidc/callback";
+/// Ties a login at the provider to one browser. It must arrive when the provider sends the browser back.
+const FLOW_COOKIE: &str = "__Host-pacod-gate-login";
 /// How often the configuration is looked at, and how long to wait after a problem.
 const LOOK: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_secs(5);
+/// How long calls may still run when the settings have changed.
+const FINISH: Duration = Duration::from_secs(5);
 /// How long a client may take for the start of a connection, and for each request.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Longest body with a password.
@@ -65,6 +80,34 @@ pub(crate) struct Entrance {
     addresses: Vec<SocketAddr>,
     pub certificate: Arc<Certificate>,
     pub logins: Arc<Logins>,
+    provider: Option<Provider>,
+}
+
+/// Single sign-on.
+#[derive(Debug)]
+struct Provider {
+    settings: Oidc,
+    resolvers: Vec<Upstream>,
+    /// What the provider last said about itself, and when.
+    known: Mutex<Option<(Instant, Result<Endpoints, String>)>>,
+}
+
+impl Provider {
+    /// The addresses of the provider. May take long.
+    fn endpoints(&self, service: &Service) -> Result<Endpoints, String> {
+        let known = || self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((time, result)) = &*known()
+            && time.elapsed() < if result.is_ok() { KNOWN } else { BROKEN }
+        {
+            return result.clone();
+        }
+        let result = discover(service, &self.settings, &self.resolvers);
+        if let Err(problem) = &result {
+            eprintln!("pacod-gate control: single sign-on: {problem}");
+        }
+        *known() = Some((Instant::now(), result.clone()));
+        result
+    }
 }
 
 impl Entrance {
@@ -110,6 +153,21 @@ struct Setup {
     totp: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Start {
+    /// From the command line: links the account at the provider to a user.
+    code: Option<String>,
+    /// The provider shall ask for the password again.
+    fresh: bool,
+}
+
+#[derive(Serialize)]
+struct Go {
+    /// Where the page must lead the browser.
+    url: String,
+}
+
 #[derive(Serialize)]
 struct Me<'a> {
     user: &'a str,
@@ -122,6 +180,10 @@ struct Shared {
     calls: Arc<Semaphore>,
     live: Arc<Semaphore>,
     entering: Arc<Semaphore>,
+    asking: Arc<Semaphore>,
+    /// Becomes true when this listener ends: calls are finished, but no new ones accepted.
+    ending: watch::Sender<bool>,
+    connections: Arc<Semaphore>,
     /// Connections by address.
     from: Mutex<HashMap<IpAddr, usize>>,
 }
@@ -160,6 +222,9 @@ impl Drop for Place {
 struct Wanted {
     addresses: Vec<SocketAddr>,
     names: Vec<String>,
+    provider: Option<Oidc>,
+    /// Only for the provider.
+    resolvers: Vec<Upstream>,
 }
 
 /// Follows the configuration in use.
@@ -178,7 +243,9 @@ impl Follower {
         }
         let Ok((config, _)) = service.store().load() else { return false };
         self.version = version;
-        let wanted = Wanted { addresses: config.server.api, names: config.server.api_names };
+        let resolvers = if config.oidc.is_some() { config.upstream } else { Vec::new() };
+        let (addresses, names) = (config.server.api, config.server.api_names);
+        let wanted = Wanted { addresses, names, provider: config.oidc, resolvers };
         std::mem::replace(&mut self.wanted, wanted) != self.wanted
     }
 }
@@ -232,7 +299,13 @@ impl Service {
         };
         let open: Vec<_> = wanted.addresses.iter().map(listen).collect::<Result<_, _>>()?;
         let (addresses, listeners) = open.into_iter().unzip();
-        Ok((Arc::new(Entrance { names: wanted.names.clone(), addresses, certificate, logins }), listeners))
+        logins.use_provider(wanted.provider.as_ref());
+        let provider = wanted.provider.clone().map(|settings| Provider {
+            settings,
+            resolvers: wanted.resolvers.clone(),
+            known: Mutex::default(),
+        });
+        Ok((Arc::new(Entrance { names: wanted.names.clone(), addresses, certificate, logins, provider }), listeners))
     }
 }
 
@@ -326,7 +399,7 @@ fn serve(
 ) -> io::Result<()> {
     let tls = entrance.certificate.server(b"http/1.1").map_err(io::Error::other)?;
     let tls = TlsAcceptor::from(Arc::new(tls));
-    let threads = CALLS + LOGINS + 2;
+    let threads = CALLS + LOGINS + ASKING + 2;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(threads).build()?;
     let places = |count| Arc::new(Semaphore::new(count));
     let shared = Arc::new(Shared {
@@ -335,10 +408,13 @@ fn serve(
         calls: places(CALLS),
         live: places(LIVE),
         entering: places(LOGINS),
+        asking: places(ASKING),
+        ending: watch::Sender::new(false),
+        connections: places(CONNECTIONS),
         from: Mutex::default(),
     });
     let result = runtime.block_on(async {
-        let accept = accept(listeners, tls, shared);
+        let accept = accept(listeners, tls, shared.clone());
         let watch = async {
             let mut looks = 0u32;
             loop {
@@ -353,10 +429,14 @@ fn serve(
                 }
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = accept => result.map(|never| match never {}),
             result = watch => result,
-        }
+        };
+        // The call that has changed the settings still needs its answer.
+        shared.ending.send_replace(true);
+        let _ = timeout(FINISH, shared.connections.acquire_many(CONNECTIONS as u32)).await;
+        result
     });
     // Calls that still run notice that nobody reads their answer.
     runtime.shutdown_background();
@@ -369,9 +449,8 @@ async fn accept(listeners: Vec<StdListener>, tls: TlsAcceptor, shared: Arc<Share
         listener.set_nonblocking(true)?;
         open.push(TcpListener::from_std(listener)?);
     }
-    let places = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
-        let place = places.clone().acquire_owned().await.map_err(io::Error::other)?;
+        let place = shared.connections.clone().acquire_owned().await.map_err(io::Error::other)?;
         let accepted = poll_fn(|context| {
             let mut ready = open.iter().map(|listener| listener.poll_accept(context));
             ready.find(Poll::is_ready).unwrap_or(Poll::Pending)
@@ -384,7 +463,7 @@ async fn accept(listeners: Vec<StdListener>, tls: TlsAcceptor, shared: Arc<Share
         let source = source.ip().to_canonical();
         let (Some(own), Ok(local)) = (Place::new(&shared, source), stream.local_addr()) else { continue };
         let stream = Patient { stream, longest: STUCK, waiting: None };
-        let (shared, tls) = (shared.clone(), tls.clone());
+        let (shared, tls, mut ending) = (shared.clone(), tls.clone(), shared.ending.subscribe());
         tokio::spawn(async move {
             let _places = (place, own);
             let Ok(Ok(stream)) = timeout(PATIENCE, tls.accept(stream)).await else { return };
@@ -393,12 +472,18 @@ async fn accept(listeners: Vec<StdListener>, tls: TlsAcceptor, shared: Arc<Share
                 async move { Ok::<_, Infallible>(answer(&shared, source, local, request).await) }
             });
             // Errors concern only this client, and it notices them itself.
-            let _ = hyper::server::conn::http1::Builder::new()
+            let connection = hyper::server::conn::http1::Builder::new()
                 .timer(Timer)
                 .header_read_timeout(PATIENCE)
                 .max_buf_size(16 << 10)
-                .serve_connection(Io::new(stream), answer)
-                .await;
+                .serve_connection(Io::new(stream), answer);
+            let mut connection = pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = ending.wait_for(|ending| *ending) => {}
+            }
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
         });
     }
 }
@@ -438,7 +523,7 @@ async fn start(
 ) -> Result<Response<Answer>, Failure> {
     check_address(&shared.entrance.names, local, &request)?;
     let logins = &shared.entrance.logins;
-    let cookie = cookie(request.headers());
+    let session = cookie(request.headers(), COOKIE);
     let path = request.uri().path().to_string();
     match (request.method().as_str(), &*path) {
         ("POST", "/v1/session") => {
@@ -455,9 +540,11 @@ async fn start(
             let secret = slow(shared, move |logins| logins.accept(source, &setup.code, &password, &totp));
             return enter(logins, &secret.await?);
         }
+        ("POST", "/v1/oidc/start") => return start_provider(shared, source, request).await,
+        ("GET", RETURN) => return Ok(finish_provider(shared, source, &request).await),
         _ => {}
     }
-    let secret = cookie.ok_or_else(|| Failure::new(401, "a login is needed"))?;
+    let secret = session.ok_or_else(|| Failure::new(401, "a login is needed"))?;
     let caller = logins.session(&secret).ok_or_else(|| Failure::new(401, "a login is needed"))?;
     match (request.method().as_str(), &*path) {
         ("GET", "/v1/session") => {
@@ -470,7 +557,9 @@ async fn start(
             set_cookie(&mut response, "", 0)?;
             return Ok(response);
         }
-        (_, "/v1/session" | "/v1/setup") => return Err(Failure::new(405, "this address has another method")),
+        (_, "/v1/session" | "/v1/setup" | "/v1/oidc/start" | RETURN) => {
+            return Err(Failure::new(405, "this address has another method"));
+        }
         _ => {}
     }
     let address = request.uri().path_and_query().map_or("/", |address| address.as_str());
@@ -487,9 +576,11 @@ async fn start(
         None
     };
     let users = logins.clone();
+    let ending = shared.ending.subscribe();
     let goes_on = move || {
-        let _held = (&place, &live);
-        users.is_valid(&secret)
+        let _held = &place;
+        // Nobody waits for the end of a live view.
+        users.is_valid(&secret) && !(live.is_some() && *ending.borrow())
     };
     carry_out(shared.service.clone(), caller, call, request.into_body(), goes_on).await
 }
@@ -526,6 +617,8 @@ fn check_address<B>(names: &[String], local: SocketAddr, request: &Request<B>) -
     if request.method() == hyper::Method::GET {
         // Browsers say where a request comes from. Programs do not send this header.
         return match one(HeaderName::from_static("sec-fetch-site")) {
+            // The provider sends the browser back. State and cookie protect this one.
+            Some("cross-site" | "same-site") if request.uri().path() == RETURN => Ok(()),
             Some("cross-site" | "same-site") if request.uri().path().starts_with("/v1/") => {
                 Err(Failure::new(403, "this request comes from another page"))
             }
@@ -538,11 +631,147 @@ fn check_address<B>(names: &[String], local: SocketAddr, request: &Request<B>) -
     }
 }
 
-fn cookie(headers: &HeaderMap) -> Option<String> {
+/// Begins a login at the provider, and says where the browser must go. The page does that itself: a
+/// form would send no origin.
+async fn start_provider(
+    shared: &Shared,
+    source: IpAddr,
+    request: Request<Incoming>,
+) -> Result<Response<Answer>, Failure> {
+    if shared.entrance.provider.is_none() {
+        return Err(Failure::new(404, "there is no single sign-on here"));
+    }
+    // Checked before, and exactly one.
+    let host = request.headers().get(header::HOST).and_then(|host| host.to_str().ok()).unwrap_or_default();
+    let redirect = format!("https://{}{RETURN}", host.to_ascii_lowercase());
+    let Start { code, fresh } = body(request).await?;
+    let service = shared.service.clone();
+    let found = ask_provider(shared, asking(shared)?, move |provider| provider.endpoints(&service)).await?;
+    let problem = "the provider of single sign-on cannot be reached; the log of control says why";
+    let endpoints = found.map_err(|_| Failure::new(502, problem))?;
+    let endpoint = endpoints.authorization.clone();
+    let started = shared.entrance.logins.start(source, code, redirect.clone(), endpoints).map_err(refuse)?;
+    let client = shared.entrance.provider.as_ref().map_or("", |provider| &provider.settings.client_id);
+    let mut parameters = vec![
+        ("response_type", "code"),
+        ("scope", "openid"),
+        ("client_id", client),
+        ("redirect_uri", &redirect),
+        ("state", &started.state),
+        ("nonce", &started.nonce),
+        ("code_challenge", &started.challenge),
+        ("code_challenge_method", "S256"),
+    ];
+    if fresh {
+        parameters.extend([("prompt", "login"), ("max_age", "0")]);
+    }
+    let mut response = json(&Go { url: authorization(&endpoint, &parameters) });
+    add_cookie(&mut response, FLOW_COOKIE, &started.browser, 600, "Lax")?;
+    Ok(response)
+}
+
+/// The browser comes back from the provider. The answer is a page and no redirect: after a redirect,
+/// the browser would still count the next request as one from the provider and hold the cookie back.
+async fn finish_provider(shared: &Shared, source: IpAddr, request: &Request<Incoming>) -> Response<Answer> {
+    let (mut response, secret) = match finish(shared, source, request).await {
+        Ok(secret) => (page(200, "You are logged in.", true), Some(secret)),
+        Err(failure) => (page(failure.status, &failure.error, false), None),
+    };
+    // Values of our own making, which always fit into a header.
+    let _ = add_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax");
+    if let Some(secret) = secret {
+        let _ = set_cookie(&mut response, &secret, 12 * 3600);
+    }
+    response
+}
+
+async fn finish(shared: &Shared, source: IpAddr, request: &Request<Incoming>) -> Result<String, Failure> {
+    let refused = || Failure::new(403, "This login was not begun in this browser, or it took too long. Begin again.");
+    let provider = shared.entrance.provider.as_ref().ok_or_else(refused)?;
+    let query = request.uri().query().unwrap_or_default();
+    let (code, state) = returned(query, &provider.settings.issuer).ok_or_else(refused)?;
+    let browser = cookie(request.headers(), FLOW_COOKIE).ok_or_else(refused)?;
+    let place = asking(shared)?;
+    let logins = shared.entrance.logins.clone();
+    // From here on, this answer of the provider is used up.
+    let returned = logins.returned(&browser, &state, code.unwrap_or_default()).ok_or_else(refused)?;
+    if returned.exchange.code.is_empty() {
+        return Err(Failure::new(403, "The provider has refused the login."));
+    }
+    let service = shared.service.clone();
+    let exchange = returned.exchange.clone();
+    let identity = move |provider: &Provider| identify(&service, &provider.settings, &provider.resolvers, exchange);
+    let identity = ask_provider(shared, place, identity).await?.map_err(|problem| {
+        eprintln!("pacod-gate control: single sign-on: {problem}");
+        Failure::new(403, "The provider has not confirmed the login. The log of control says why.")
+    })?;
+    logins.enter(source, &provider.settings, &returned, identity).map_err(refuse)
+}
+
+/// Code and state from the address with which the browser comes back. A provider that refuses sends no
+/// code. Unknown parameters are allowed, but none twice.
+fn returned(query: &str, issuer: &str) -> Option<(Option<String>, String)> {
+    if query.len() > MAX_RETURN {
+        return None;
+    }
+    let (mut code, mut state, mut from) = (None, None, None);
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let place = match name {
+            "code" => &mut code,
+            "state" => &mut state,
+            "iss" => &mut from,
+            _ => continue,
+        };
+        if place.replace(decode(value)?).is_some() {
+            return None;
+        }
+    }
+    // RFC 9207: some providers say who they are.
+    if from.is_some_and(|from| from != issuer) {
+        return None;
+    }
+    Some((code, state?))
+}
+
+fn asking(shared: &Shared) -> Result<OwnedSemaphorePermit, Failure> {
+    let place = shared.asking.clone().try_acquire_owned();
+    place.map_err(|_| Failure::new(503, "too many logins at the provider at the same time"))
+}
+
+/// Asks the provider on another thread. These places are not those for passwords, so that people can
+/// always log in without the provider.
+async fn ask_provider<T: Send + 'static>(
+    shared: &Shared,
+    place: OwnedSemaphorePermit,
+    work: impl FnOnce(&Provider) -> Result<T, String> + Send + 'static,
+) -> Result<Result<T, String>, Failure> {
+    let entrance = shared.entrance.clone();
+    let running = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        entrance.provider.as_ref().map(work)
+    });
+    match running.await {
+        Ok(Some(result)) => Ok(result),
+        _ => Err(Failure::new(500, "this call has failed because of an error in the program")),
+    }
+}
+
+/// A page for people. With `go_on`, it leads to the start page.
+fn page(status: u16, text: &str, go_on: bool) -> Response<Answer> {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+    let next = if go_on { "<meta http-equiv=\"refresh\" content=\"0;url=/\">" } else { "" };
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">{next}<title>pacod-gate</title><p>{text}</p><p><a href=\"/\">Go on</a></p></html>"
+    );
+    respond(status, "text/html; charset=utf-8", Answer::new(page.into_bytes()))
+}
+
+fn cookie(headers: &HeaderMap, wanted: &str) -> Option<String> {
     let values = headers.get_all(header::COOKIE).iter().filter_map(|value| value.to_str().ok());
     let mut found = values
         .flat_map(|value| value.split(';'))
-        .filter_map(|part| part.trim().strip_prefix(COOKIE)?.strip_prefix('=').map(String::from));
+        .filter_map(|part| part.trim().strip_prefix(wanted)?.strip_prefix('=').map(String::from));
     // Two of them can only be an attack.
     found.next().filter(|_| found.next().is_none())
 }
@@ -594,10 +823,20 @@ fn enter(logins: &Logins, secret: &str) -> Result<Response<Answer>, Failure> {
 }
 
 fn set_cookie(response: &mut Response<Answer>, secret: &str, seconds: u32) -> Result<(), Failure> {
-    let cookie = format!("{COOKIE}={secret}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite=Strict");
+    add_cookie(response, COOKIE, secret, seconds, "Strict")
+}
+
+fn add_cookie(
+    response: &mut Response<Answer>,
+    name: &str,
+    secret: &str,
+    seconds: u32,
+    same_site: &str,
+) -> Result<(), Failure> {
+    let cookie = format!("{name}={secret}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite={same_site}");
     let mut cookie = HeaderValue::from_str(&cookie).map_err(|error| Failure::new(500, error))?;
     cookie.set_sensitive(true);
-    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response.headers_mut().append(header::SET_COOKIE, cookie);
     Ok(())
 }
 
@@ -609,10 +848,11 @@ fn json(value: &impl Serialize) -> Response<Answer> {
 /// answered.
 #[cfg(fuzzing)]
 pub fn fuzz_web(host: &str, origin: &str, cookies: &str, content: &str) -> bool {
+    let _ = (serde_json::from_str::<Start>(content), returned(content, "https://a"));
     let _ = (serde_json::from_str::<Login>(content), serde_json::from_str::<Setup>(content));
     let request = Request::post("/v1/session").header(header::HOST, host).header(header::ORIGIN, origin);
     let Ok(request) = request.header(header::COOKIE, cookies).body(()) else { return false };
-    if let Some(secret) = cookie(request.headers()) {
+    if let Some(secret) = cookie(request.headers(), COOKIE) {
         assert!(cookies.contains(&secret));
     }
     check_address(&["gate.test".into()], ([192, 0, 2, 1], 443).into(), &request).is_ok()
@@ -657,12 +897,23 @@ mod tests {
     fn one_ipv6_network_has_the_places_of_one_address() {
         let place = std::env::temp_dir().join(format!("pacod-gate-places-{}", std::process::id()));
         std::fs::create_dir_all(place.join("control")).expect("a directory");
-        let wanted = Wanted { addresses: vec![([127, 0, 0, 1], 0).into()], names: Vec::new() };
+        let wanted = Wanted { addresses: vec![([127, 0, 0, 1], 0).into()], names: Vec::new(), ..Wanted::default() };
         let service = Arc::new(Service::new(crate::Store::new(&place), "/none".into()));
         let (entrance, _listeners) = service.open(&wanted, &mut None).expect("open");
         let count = || Arc::new(Semaphore::new(1));
-        let (calls, live, entering) = (count(), count(), count());
-        let shared = Arc::new(Shared { entrance, service, calls, live, entering, from: Mutex::default() });
+        let (calls, live, entering, asking, connections) = (count(), count(), count(), count(), count());
+        let ending = watch::Sender::new(false);
+        let shared = Arc::new(Shared {
+            entrance,
+            service,
+            calls,
+            live,
+            entering,
+            asking,
+            connections,
+            ending,
+            from: Mutex::default(),
+        });
         let address = |network: u16, device: u16| IpAddr::from([0x2001, 0xdb8, 0, network, 0, 0, 0, device]);
         let held: Vec<_> = (0..EACH).map(|device| Place::new(&shared, address(1, device as u16))).collect();
         assert!(held.iter().all(Option::is_some));

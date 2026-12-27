@@ -250,7 +250,10 @@ impl Service {
 
     /// Sends messages with the help of a process of its own.
     fn send(&self, delivery: &Delivery) -> Result<(), String> {
-        let order = serde_json::to_vec(delivery).map_err(|error| error.to_string())?;
+        let mut delivery = delivery.clone();
+        self.store().foreign(&mut delivery.receiver.token_file)?;
+        self.store().foreign(&mut delivery.receiver.url_file)?;
+        let order = serde_json::to_vec(&delivery).map_err(|error| error.to_string())?;
         run::<()>(self.program(), "send-messages", Input::Text(order), Stdio::null())
     }
 }
