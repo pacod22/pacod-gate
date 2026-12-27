@@ -62,7 +62,7 @@ Hosts and addresses for steering come from the configuration, never from the gat
 - **Exceptions.** `gateway.no_inspection` names hosts at which the gateway never looks. `dns` does not steer them, `ca sign` leaves them out, and the gateway ends a connection for them before it shows a certificate. The `fallback` of each rule then counts for the whole host.
 - **Suggestions.** If a device breaks TLS off because of the certificate, the gateway counts it for this host, in memory only. From 3 connections on, `status` and the page suggest an exception. Nothing is changed by itself: the same error appears where only the certificate is missing on the device, and an exception made by itself would be a way around every rule. Some apps close the connection without a reason; those cannot be seen. An app that identifies itself with its own certificate also needs an exception by hand.
 - **Installation.** `http://<address of the gateway>/` shows the fingerprint and offers the certificate, only to devices of a group with URL inspection. This page is not encrypted, because the device does not trust the gateway yet; therefore the fingerprint must be compared with the one that `status` or the administration page shows.
-- **Fresh login.** The API demands a login of the last five minutes, and refuses app passwords, for a changed `[gateway]`, for a group with URL inspection that is new or whose devices change, and for a new or changed `reroute` rule.
+- **Fresh login.** The API demands a login of the last five minutes, and refuses app passwords, for a changed `[gateway]`, for any change of groups or their devices while a group has URL inspection, and for a new or changed `reroute` rule.
 
 ## Revoked certificates
 

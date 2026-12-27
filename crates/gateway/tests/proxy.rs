@@ -510,6 +510,36 @@ fn every_action() {
     });
 }
 
+/// The same address, once for each action and group. Without a rule, the domain is blocked.
+#[test]
+fn every_action_counts_only_for_its_groups() {
+    run(async || {
+        let world = world(RULES).await;
+        world.names.blocked.borrow_mut().insert("www.example.com".into(), "list x".into());
+        let two = format!("https://two.example:{}", world.two.address.port());
+        for (action, more, expected) in [
+            // Nobody listens on port 443 here, so "no connection" shows that the request would have passed.
+            ("allow", String::new(), 502),
+            ("block", String::new(), 403),
+            ("redirect", "to = \"https://new.example/\"\n".into(), 302),
+            ("reroute", format!("to = \"{two}\"\nprivate = true\n"), 200),
+        ] {
+            let text = format!(
+                "[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[group]]\nname = \"managed\"\n[[group]]\nname = \"others\"\n\
+                 [[url_rule]]\nhost = \"www.example.com\"\npath = \"/a\"\ngroups = [\"managed\"]\naction = \"{action}\"\n{more}"
+            );
+            let config = Config::parse(&text).expect("a configuration");
+            world.gateway.set_plan(Plan::new(&config, Vec::new()).expect("a plan"));
+            for (group, status, reason) in [("managed", expected, "url_rule 1"), ("others", 403, "list x")] {
+                world.names.group.replace(Some(group.into()));
+                let (found, _, text) = world.get("/a").await;
+                assert_eq!(found, status, "{action} for {group}: {text}");
+                assert!(found != 403 || text.contains(reason), "{action} for {group}: {text}");
+            }
+        }
+    });
+}
+
 #[test]
 fn tricks_with_addresses_fail_here_too() {
     run(async || {

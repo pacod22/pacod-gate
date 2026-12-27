@@ -554,6 +554,13 @@ fn every_call_with_app_passwords() {
     assert!(other.contains("safe_search"));
     assert_eq!(with_app(&gate, &apply, admin, "", &other).status, 200);
     assert_eq!(with_app(&gate, &apply, admin, "", &other.replace("/27", "/26")).status, 403);
+    // A device that leaves another group falls into the network of the inspected one.
+    let apart = format!("{other}[[group]]\nname = \"private\"\nclients = [\"192.0.2.70\", \"192.0.2.71\"]\n");
+    gate.command(&["apply", &gate.world.file("next.toml", &apart)]);
+    assert_eq!(with_app(&gate, &apply, admin, "", &apart).status, 200);
+    for less in [apart.replace("\"192.0.2.70\", ", ""), other.clone()] {
+        assert_eq!(with_app(&gate, &apply, admin, "", &less).status, 403);
+    }
     for text in [&hook, &config] {
         gate.command(&["apply", &gate.world.file("next.toml", text)]);
     }

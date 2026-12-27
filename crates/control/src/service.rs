@@ -192,15 +192,19 @@ impl Service {
         let changes = |new: &Config| {
             let known = |receiver| now.as_ref().is_some_and(|now| now.receiver.contains(receiver));
             // Whoever gets devices inspected can read what they send, and with a reroute somebody else can.
-            let inspected = |group: &&Group| group.url_inspection;
+            let inspects = new.group.iter().any(|group| group.url_inspection);
             let reroutes = |rule: &&UrlRule| rule.action == "reroute";
             let same = |a: &Group, b: &Group| {
                 (&a.name, &a.clients, a.url_inspection) == (&b.name, &b.clients, b.url_inspection)
             };
-            let before = |new| now.as_ref().is_some_and(|now| now.group.iter().any(|old| same(old, new)));
+            // Of all groups: a device that leaves another one can fall into the network of an inspected one.
+            let as_before = || {
+                let old = now.as_ref().map_or(&[][..], |now| &now.group);
+                old.len() == new.group.len() && old.iter().zip(&new.group).all(|(old, new)| same(old, new))
+            };
             let led = |rule| now.as_ref().is_some_and(|now| now.url_rule.contains(rule));
             new.oidc.as_ref() != now.as_ref().and_then(|now| now.oidc.as_ref())
-                || !new.group.iter().filter(inspected).all(before)
+                || inspects && !as_before()
                 || !new.url_rule.iter().filter(reroutes).all(led)
                 || new
                     .gateway
