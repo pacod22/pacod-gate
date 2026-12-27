@@ -23,4 +23,6 @@ start_pre() {
 	checkpath -d -m 0750 -o pacod-gate:pacod-gate /var/lib/pacod-gate /var/lib/pacod-gate/versions
 	checkpath -d -m 0750 -o pacod-gate-dns:pacod-gate /var/lib/pacod-gate/log /var/lib/pacod-gate/dns
 	checkpath -d -m 0700 -o pacod-gate-dns:pacod-gate /var/lib/pacod-gate/tls
+	# Names of devices come from here. It must exist before the start, or it stays out of reach.
+	checkpath -d -m 0750 -o pacod-gate-dhcp:pacod-gate /var/lib/pacod-gate/dhcp
 }

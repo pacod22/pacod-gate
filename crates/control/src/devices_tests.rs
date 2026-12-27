@@ -4,6 +4,7 @@ use pacod_gate_config::Config;
 use pacod_gate_qlog::{Cause, Status};
 
 use super::*;
+use crate::link::DhcpLease;
 
 const NOW: i64 = 1_800_000_000;
 const A: Mac = [0x28, 0x6f, 0xb9, 0, 0, 1];
@@ -76,7 +77,7 @@ fn config(text: &str) -> Config {
 
 fn show(devices: &Devices, text: &str, now: i64) -> Overview {
     let (_place, store) = place();
-    devices.show(&store, &config(text), &mut Makers::default(), now)
+    devices.show(&store, &config(text), &[], &mut Makers::default(), now)
 }
 
 /// For each device: its MAC address, its addresses, first and last contact.
@@ -242,4 +243,25 @@ fn what_the_log_hides_is_not_shown() {
     assert_eq!(shown.days, Some(30));
     assert_eq!(shown.devices[0].names, ["tv.home.arpa"]);
     assert!(shown.devices[0].private && shown.devices[0].manufacturer.is_none());
+}
+
+#[test]
+fn names_from_leases_come_after_own_records() {
+    let mut devices = Devices::default();
+    ask(&mut devices, &mut Table::new(&[("2001:db8::1", A), ("192.0.2.2", B)]), "2001:db8::1", NOW);
+    let lease = |last: u8, mac: Option<&str>, name: &str| DhcpLease {
+        interface: "eth0".into(),
+        address: [192, 0, 2, last].into(),
+        mac: mac.map(String::from),
+        name: Some(name.into()),
+        fixed: false,
+        until: None,
+    };
+    let (_place, store) = place();
+    let own = config("[[record]]\nname = \"own.home.arpa\"\ntype = \"AAAA\"\ndata = \"2001:db8::1\"");
+    let mac = A.map(|byte| format!("{byte:02x}")).join(":");
+    let leases = [lease(9, Some(&mac), "tv"), lease(2, None, "radio")];
+    // The device asks over IPv6, and is known by its MAC address.
+    let shown = devices.show(&store, &own, &leases, &mut Makers::default(), NOW);
+    assert_eq!(shown.devices[0].names, ["own.home.arpa", "tv"]);
 }

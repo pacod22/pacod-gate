@@ -15,6 +15,7 @@ use pacod_gate_qlog::Record;
 use pacod_gate_sys::neighbour::{Mac, Neighbours};
 use serde::{Deserialize, Serialize};
 
+use crate::link::DhcpLease;
 use crate::makers::{Makers, is_local};
 use crate::store::Store;
 
@@ -58,7 +59,7 @@ pub struct Device {
     pub private: bool,
     /// Who has made it, if the files of the IEEE are there.
     pub manufacturer: Option<String>,
-    /// Its names in the own records.
+    /// Its names in the own records, and the one that it gave to the DHCP server.
     pub names: Vec<String>,
     /// Its addresses, the latest first.
     pub addresses: Vec<DeviceAddress>,
@@ -332,7 +333,14 @@ impl Devices {
     }
 
     /// What the API shows.
-    pub(crate) fn show(&self, store: &Store, config: &Config, makers: &mut Makers, now: i64) -> Overview {
+    pub(crate) fn show(
+        &self,
+        store: &Store,
+        config: &Config,
+        leases: &[DhcpLease],
+        makers: &mut Makers,
+        now: i64,
+    ) -> Overview {
         // Without a wait for the next look: whoever forbids the overview does not want to see it.
         let Some(days) = config.device_days() else { return Overview::default() };
         let end = now - i64::from(days) * DAY;
@@ -344,11 +352,22 @@ impl Devices {
                 names.entry(address).or_default().push(&record.name);
             }
         }
+        // What devices call themselves comes after the own records.
+        let mut own_names: HashMap<&str, &str> = HashMap::new();
+        for DhcpLease { address, mac, name, .. } in leases {
+            let Some(name) = name else { continue };
+            names.entry(IpAddr::V4(*address)).or_default().push(name);
+            if let Some(mac) = mac {
+                own_names.insert(mac, name);
+            }
+        }
         let show = |entry: &Entry| {
+            let mac = entry.mac.map(|mac| mac.map(|byte| format!("{byte:02x}")).join(":"));
             let mut addresses: Vec<_> = entry.addresses.iter().filter(|(_, contact)| contact.last >= end).collect();
             addresses.sort_by_key(|(_, contact)| std::cmp::Reverse(contact.last));
             let mut own: Vec<String> = Vec::new();
-            for name in addresses.iter().filter_map(|(address, _)| names.get(address)).flatten() {
+            let by_mac = mac.as_deref().and_then(|mac| own_names.get(mac));
+            for name in addresses.iter().filter_map(|(address, _)| names.get(address)).flatten().chain(by_mac) {
                 if own.len() < MAX_NAMES && !own.iter().any(|known| known == name) {
                     own.push((*name).into());
                 }
@@ -359,7 +378,7 @@ impl Devices {
                 last: *last,
             };
             Device {
-                mac: entry.mac.map(|mac| mac.map(|byte| format!("{byte:02x}")).join(":")),
+                mac,
                 private: entry.mac.is_some_and(is_local),
                 manufacturer: entry.mac.and_then(|mac| makers.get(&mac).cloned().flatten()),
                 names: own,

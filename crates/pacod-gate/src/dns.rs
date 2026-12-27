@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use pacod_gate_config::{Config, type_name};
 use pacod_gate_control::{
     Access, Activated, Explained, ExplainedStep, MAX_PAUSE, MAX_REQUEST, Reason, Request, State, Store, Top,
-    UpstreamState, listen,
+    UpstreamState, listen, now,
 };
-use pacod_gate_dns::{Certificate, Encrypted, Guard, Handle, Network, Server, Settings, Specials, Step};
+use pacod_gate_dns::{Certificate, DeviceNames, Encrypted, Guard, Handle, Network, Server, Settings, Specials, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
 use pacod_gate_resolver::tls::{self, Roots};
@@ -30,12 +30,17 @@ use tokio::time::timeout;
 
 use pacod_gate_commands::Finished;
 
+use crate::names::{Leases, Wanted};
+
 /// Connections at the same time.
 const CONNECTIONS: usize = 16;
 /// How long the other side may take to send its message or to take the answer.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// How often the state of the upstream servers is looked at, for the journal.
 const LOOK: Duration = Duration::from_secs(5);
+
+/// How often the file with leases is looked at, for the names of devices.
+const LEASES: Duration = Duration::from_secs(2);
 
 /// A version of the configuration, ready for use.
 struct Prepared {
@@ -97,11 +102,12 @@ pub fn run(store: Store) -> Finished {
     let socket = listen(&store.dns_socket(), Access::Group)?;
     let directory = store.log();
     fs::create_dir_all(&directory)?;
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").ok();
     let end = End::prepare()?;
     // Before the first thread, because threads take the protection over from the one that starts
     // them. DNS without protection is better than no DNS, so what is missing only shows in `status`.
     let unprotected = sandbox::enter(&Rights {
-        read: &[&store.versions_directory(), &store.tls()],
+        read: &[&store.versions_directory(), &store.tls(), &store.dhcp_directory()],
         write: &[&directory, store.dns_socket().parent().ok_or("the socket has no directory")?],
         execute: &[],
         calls: Calls::Dns,
@@ -112,6 +118,10 @@ pub fn run(store: Store) -> Finished {
     let limit = u64::from(config.log.max_mb) << 20;
     let log = Arc::new(Log::start(qlog::Settings { directory, level, days: config.log.days, limit })?);
     settings.log = Some(log.clone());
+    let mut leases = Leases::new(store.dhcp_directory().join("leases"));
+    let wanted = Wanted::new(&config, host.as_deref())?;
+    leases.look(now());
+    settings.names = wanted.as_ref().map(|wanted| leases.names(wanted, now()));
     // Without a usable certificate, DNS works all the same, and encrypted DNS as soon as there is one.
     let certificate = config.encrypted.is_used().then(|| Certificate::open(&store.tls()));
     if let Some(problem) = certificate.as_ref().and_then(|certificate| certificate.problem()) {
@@ -140,6 +150,10 @@ pub fn run(store: Store) -> Finished {
         unprotected,
         roots,
         certificate: certificate.clone(),
+        host,
+        names: RefCell::new(settings.names.clone()),
+        leases: RefCell::new(leases),
+        wanted: RefCell::new(wanted),
     };
     let log = role.log.clone();
     let (sender, failed) = oneshot::channel();
@@ -151,11 +165,14 @@ pub fn run(store: Store) -> Finished {
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = LocalSet::new().block_on(&runtime, async move {
+        let role = Rc::new(role);
+        let naming = role.clone();
         tokio::select! {
             _ = stop => Ok(()),
+            () = naming.name_devices() => Ok(()),
             result = failed => Ok(result.map_err(|_| "a thread has stopped")??),
             result = watch(role.handle.clone(), certificate) => result,
-            result = serve(socket, Rc::new(role)) => result,
+            result = serve(socket, role) => result,
         }
     });
     // The last seconds would be missing otherwise.
@@ -218,6 +235,12 @@ struct Role {
     roots: Option<Roots>,
     /// For encrypted DNS.
     certificate: Option<Arc<Certificate>>,
+    /// The name of this machine.
+    host: Option<String>,
+    /// Which names of devices are wanted, where they come from, and those in use.
+    wanted: RefCell<Option<Wanted>>,
+    leases: RefCell<Leases>,
+    names: RefCell<Option<Arc<DeviceNames>>>,
 }
 
 async fn serve(socket: StdListener, role: Rc<Role>) -> Finished {
@@ -279,17 +302,38 @@ impl Role {
     /// Everything is read and checked before anything changes.
     fn activate(&self, version: u64) -> Result<Activated, Box<dyn std::error::Error>> {
         let Prepared { config, mut settings, level } = prepare(&self.store, version, self.roots.clone())?;
+        let wanted = Wanted::new(&config, self.host.as_deref())?;
+        settings.names = wanted.as_ref().map(|wanted| self.leases.borrow_mut().names(wanted, now()));
         let old = self.groups.replace(groups(&config));
         settings.paused = self.paused_numbers();
         if let Err(error) = self.handle.activate(&settings) {
             self.groups.replace(old);
             return Err(error.into());
         }
+        self.names.replace(settings.names.clone());
+        self.wanted.replace(wanted);
         self.log.configure(level, config.log.days, u64::from(config.log.max_mb) << 20);
         self.now.replace(Fixed::new(&config));
         look(self.certificate.as_deref());
         eprintln!("pacod-gate dns: uses version {version}");
         Ok(Activated { restart: self.restart() })
+    }
+
+    /// Keeps the names of devices up to date.
+    async fn name_devices(&self) {
+        loop {
+            tokio::time::sleep(LEASES).await;
+            let (wanted, mut leases, now) = (self.wanted.borrow(), self.leases.borrow_mut(), now());
+            let Some(wanted) = &*wanted else { continue };
+            if !leases.look(now) {
+                continue;
+            }
+            let names = Some(leases.names(wanted, now));
+            if names != *self.names.borrow() {
+                self.handle.name_devices(names.clone());
+                self.names.replace(names);
+            }
+        }
     }
 
     fn restart(&self) -> Vec<String> {
@@ -457,6 +501,7 @@ fn step(step: &Step, config: &Config, group: &str) -> ExplainedStep {
     let (result, why) = match &step.route {
         Route::Missing(number) => ("missing", zone(*number)),
         Route::Local { zone: number, .. } => ("local", zone(*number)),
+        Route::Device { zone, .. } => ("device", qlog::Cause::Zone(*zone)),
         Route::Forward { zone, .. } => ("forwarded", qlog::Cause::Zone(*zone)),
         Route::Redirect { number, .. } => ("redirected", qlog::Cause::Redirect(*number)),
         Route::Decided(decision) => {

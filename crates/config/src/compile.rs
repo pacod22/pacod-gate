@@ -10,7 +10,7 @@ use pacod_gate_resolver::upstream::MIXED;
 use pacod_gate_wire::Name;
 
 use crate::text::{addresses, block_answer, mac, name, pattern, query_type, server};
-use crate::{Config, Network, Problem};
+use crate::{Config, Fixed, Network, Problem};
 
 /// What the DNS process needs besides the policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +199,8 @@ impl Config {
         }
         for group in &self.group {
             let place = || format!("group {}", group.name);
-            if group.clients.iter().any(|client| client.starts_with("host:")) {
+            let clients: Vec<String> = self.clients(&group.name).collect();
+            if clients.iter().any(|client| client.starts_with("host:")) {
                 let sees =
                     |zone: &&crate::Zone| zone.groups.as_ref().is_some_and(|groups| groups.contains(&group.name));
                 if let Some(zone) = self.zone.iter().find(sees) {
@@ -211,8 +212,8 @@ impl Config {
                 }
             }
             if group.default.as_deref() == Some("block")
-                && !group.clients.is_empty()
-                && group.clients.iter().all(|client| client.starts_with("mac:") || client.starts_with("host:"))
+                && !clients.is_empty()
+                && clients.iter().all(|client| client.starts_with("mac:") || client.starts_with("host:"))
             {
                 let what = "it is strict, but a device can leave it with another MAC address or name; use a network or interface";
                 warnings.push(Problem::new(place(), what));
@@ -295,8 +296,8 @@ impl Config {
                 Some(compiler) => compiler.add_group(content).map_err(|error| wrong(&error.to_string()))?,
             };
             let Some(compiler) = &mut compiler else { continue };
-            for client in &group.clients {
-                add_client(compiler, client, number).map_err(|what| wrong(&format!("client {client:?}: {what}")))?;
+            for client in self.clients(&group.name) {
+                add_client(compiler, &client, number).map_err(|what| wrong(&format!("client {client:?}: {what}")))?;
             }
         }
         compiler.ok_or_else(|| Problem::new("group", "there is no group"))
@@ -382,12 +383,31 @@ impl Config {
         names
     }
 
+    /// The zone with the names of devices, and its number.
+    pub fn device_zone(&self) -> Option<(u32, &str)> {
+        (0..).zip(&self.zone).find(|(_, zone)| zone.dhcp).map(|(number, zone)| (number, &*zone.name))
+    }
+
+    /// What puts devices into a group: its own list, and the fixed addresses with its name.
+    fn clients<'a>(&'a self, group: &'a str) -> impl Iterator<Item = String> + 'a {
+        let own = self.group.iter().filter(move |one| one.name == group).flat_map(|one| one.clients.iter().cloned());
+        let fixed = self.dhcp.iter().flat_map(|range| &range.fixed);
+        own.chain(fixed.filter(move |fixed| fixed.group.as_deref() == Some(group)).map(Fixed::client))
+    }
+
     fn local(&self, compiler: &mut Compiler) -> Result<(), Problem> {
+        let mut devices = false;
         for zone in &self.zone {
             let wrong = |what: &str| Problem::new(format!("zone {}", zone.name), what);
             let own = name(&zone.name).map_err(wrong)?;
             if own.labels().last() == Some(b"local") {
                 return Err(wrong("devices use names below local among themselves; use home.arpa or internal"));
+            }
+            if zone.dhcp && zone.forward.is_some() {
+                return Err(wrong("another server knows this zone, so it cannot have the names of devices"));
+            }
+            if zone.dhcp && std::mem::replace(&mut devices, true) {
+                return Err(wrong("another zone already has dhcp = true"));
             }
             let reverse = zone.reverse.iter().map(|text| {
                 let network: Network = text.parse().map_err(wrong)?;

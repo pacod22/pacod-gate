@@ -28,6 +28,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::answer::{self, Transport};
 use crate::clients::{Clients, Identity};
+use crate::devices::{DeviceNames, LIFETIME};
 use crate::guard::{Guard, Objection, Special};
 use crate::judge::{Finding, Judge, Step};
 use crate::limit::RateLimit;
@@ -95,6 +96,8 @@ pub struct Settings {
     pub version: u64,
     /// What is blocked. Without a policy, nothing is.
     pub policy: Option<Arc<Policy>>,
+    /// Names of devices with a lease. They must fit to the policy.
+    pub names: Option<Arc<DeviceNames>>,
     /// Groups for which nothing is blocked until this moment.
     pub paused: Vec<(u8, Instant)>,
     /// Which addresses public servers may answer with.
@@ -119,6 +122,7 @@ impl Default for Settings {
             workers: cores.min(2),
             version: 0,
             policy: None,
+            names: None,
             paused: Vec::new(),
             guard: Guard::default(),
             encrypted: Encrypted::default(),
@@ -130,13 +134,14 @@ impl Default for Settings {
 /// What can change while the server runs. It is replaced as a whole, so that no query is answered
 /// with parts of two configurations.
 #[derive(Clone)]
-struct Active {
+pub(crate) struct Active {
     version: u64,
-    policy: Option<Arc<Policy>>,
+    pub(crate) policy: Option<Arc<Policy>>,
     clients: Vec<Network>,
     rate: u32,
     paused: Vec<(u8, Instant)>,
-    guard: Arc<Guard>,
+    pub(crate) guard: Arc<Guard>,
+    pub(crate) names: Option<Arc<DeviceNames>>,
     /// The data of the SVCB records that lead to the encrypted servers.
     announced: Vec<Vec<u8>>,
 }
@@ -150,12 +155,19 @@ impl Active {
             rate: settings.rate,
             paused: settings.paused.clone(),
             guard: Arc::new(settings.guard.clone()),
+            names: settings.names.clone(),
             announced: settings.encrypted.announce.map(|name| announced(&name, encrypted)).unwrap_or_default(),
         })
     }
 
     fn is_client(&self, address: IpAddr) -> bool {
         self.clients.iter().any(|network| network.contains(address))
+    }
+
+    /// The client as the policy sees it. Its name is looked up only if it can matter.
+    fn client(&self, from: &Identity) -> pacod_gate_policy::Client<'_> {
+        let uses_hosts = self.policy.as_ref().is_some_and(|policy| policy.uses_hosts());
+        from.client(self.names.as_deref().filter(|_| uses_hosts))
     }
 
     fn is_paused(&self, group: u8) -> bool {
@@ -235,6 +247,11 @@ impl Handle {
         self.active.send_modify(|active| *active = Arc::new(Active { paused, ..Active::clone(active) }));
     }
 
+    /// Uses other names of devices. They must belong to the version in use.
+    pub fn name_devices(&self, names: Option<Arc<DeviceNames>>) {
+        self.active.send_modify(|active| *active = Arc::new(Active { names, ..Active::clone(active) }));
+    }
+
     /// The version in use.
     pub fn version(&self) -> u64 {
         self.active.borrow().version
@@ -254,12 +271,12 @@ impl Handle {
         let interface = worker.known.borrow_mut().lookup().interface(client).unwrap_or(0);
         let from = worker.identify(client, interface);
         let active = worker.active();
-        let recognised = active.policy.as_ref().map(|policy| policy.recognise(&from.client()));
+        let recognised = active.policy.as_ref().map(|policy| policy.recognise(&active.client(&from)));
         let (group, by) = recognised.unwrap_or((pacod_gate_policy::DEFAULT_GROUP, Recognised::Default));
         let mut explanation = Explanation {
             version: active.version,
             permitted: active.is_client(client),
-            mac: from.client().mac,
+            mac: from.mac(),
             group,
             by,
             paused: active.is_paused(group),
@@ -527,6 +544,7 @@ impl Note {
         let zone = |zone: Option<u32>| zone.map_or(qlog::Cause::None, qlog::Cause::Zone);
         let (status, cause) = match route {
             Route::Missing(number) | Route::Local { zone: number, .. } => (Status::Local, zone(*number)),
+            Route::Device { zone, .. } => (Status::Local, qlog::Cause::Zone(*zone)),
             Route::Forward { zone, .. } => (Status::Forwarded, qlog::Cause::Zone(*zone)),
             Route::Redirect { number, .. } => (Status::Redirected, qlog::Cause::Redirect(*number)),
             Route::Decided(decision) => {
@@ -780,7 +798,7 @@ impl Worker {
         let Ok(mut builder) = Builder::new(&mut joined[..], query.header.id, 0x8000, question) else {
             return failed(out);
         };
-        if let Some(special) = judge.guard.specials.find(&name) {
+        if let Some(special) = judge.active.guard.specials.find(&name) {
             let active = self.active();
             let announced = self.certificate.as_ref().is_some_and(|certificate| certificate.is_loaded())
                 && special == Special::Resolver
@@ -833,7 +851,7 @@ impl Worker {
                 }
                 Route::Decided(_) => Some(0),
                 Route::Forward { server, .. } => self.forwarder.source(*server),
-                Route::Local { .. } | Route::Redirect { .. } => None,
+                Route::Local { .. } | Route::Device { .. } | Route::Redirect { .. } => None,
             };
             if qtype == qtype::ANY {
                 return reply(answer::any(request, query, out));
@@ -846,6 +864,22 @@ impl Worker {
                         Err(_) => return failed(out),
                     }
                     continue;
+                }
+                Route::Device { target, .. } => {
+                    // Another type has no data: the name exists.
+                    let result = match (&target, qtype) {
+                        (Target::Address(Some(address), _), qtype::A) => {
+                            builder.record(1, &name, qtype, 1, LIFETIME, |builder| builder.bytes(&address.octets()))
+                        }
+                        (Target::Name(target), qtype::PTR) => {
+                            builder.record(1, &name, qtype, 1, LIFETIME, |builder| builder.name(target))
+                        }
+                        _ => Ok(()),
+                    };
+                    if result.is_err() {
+                        return failed(out);
+                    }
+                    break;
                 }
                 // An exception from a redirection of everything below: a CNAME to itself would be a circle.
                 Route::Redirect { target: Target::Name(target), .. } if target == name => {
@@ -951,7 +985,7 @@ impl Worker {
         owner: &Name,
         qtype: u16,
     ) -> Result<Option<Name>, Error> {
-        let Some(policy) = &judge.policy else { return Ok(None) };
+        let Some(policy) = &judge.active.policy else { return Ok(None) };
         for record in policy.records(node, judge.group) {
             if record.rtype == qtype || record.rtype == qtype::CNAME {
                 builder.record(1, owner, record.rtype, 1, record.ttl, |builder| builder.bytes(record.data))?;
@@ -1000,10 +1034,10 @@ impl Worker {
     /// The policy for a client, and its version.
     fn judge(&self, from: &Identity) -> (Judge<'_>, u64) {
         let active = self.active();
-        let policy = active.policy.clone();
-        let group = policy.as_ref().map_or(0, |policy| policy.group(&from.client()));
+        let group = active.policy.as_ref().map_or(0, |policy| policy.group(&active.client(from)));
         let steps = self.explained.as_ref().map(|explained| &explained.steps);
-        (Judge { guard: active.guard.clone(), policy, group, paused: active.is_paused(group), steps }, active.version)
+        let (paused, version) = (active.is_paused(group), active.version);
+        (Judge { active, group, paused, steps }, version)
     }
 
     /// The settings in use. Without a change this is only a comparison of numbers.
@@ -1121,6 +1155,10 @@ mod tests {
         compiler.add_redirect(&Name::from_text("old.example").expect("valid"), true, everybody, cached);
         let record = pacod_gate_policy::RecordData::parse("CNAME", "www.example.com").expect("valid");
         compiler.add_record(&Name::from_text("alias.example").expect("valid"), record, 60);
+        let name = Name::from_text("internal").expect("valid");
+        let reverse = vec![([192, 0, 2, 0].into(), 24)];
+        compiler.add_zone(pacod_gate_policy::Zone { name, reverse, groups: everybody, public: false, forward: None });
+        compiler.add_host(&Name::from_text("other").expect("valid"), 0).expect("a group");
         let rule = Rule { groups: everybody, action: Action::Block, answer: None };
         compiler.add_regex(r"^ads?[0-9]*\.", Types::all(), false, rule);
         compiler.write(&path).expect("written");
@@ -1149,11 +1187,24 @@ mod tests {
         let directory = std::env::temp_dir().join("pacod-gate-log-that-does-not-exist");
         let log = Log::start(qlog::Settings { directory, level: qlog::Level::Full, days: 1, limit: 1 << 20 });
         let log = log.expect("started");
-        let settings = Settings { rate: 0, policy: Some(policy()), ..Settings::default() };
+        let mut names = DeviceNames::new(0);
+        names.add(Name::from_text("tv.internal").expect("valid"), [192, 0, 2, 9].into(), None);
+        let names = Some(Arc::new(names));
+        let settings = Settings { rate: 0, policy: Some(policy()), names, ..Settings::default() };
         let (changes, receiver) = watch::channel(Active::new(&settings, &Encrypted::default()));
         let worker = Worker::new(forwarder, receiver, Neighbours::open().expect("a connection"), Some(Arc::new(log)));
         let request = query("www.example.com");
-        let blocked = ["www.bad.example", "ad7.example", "a.old.example", "alias.example", "x.home.arpa"].map(query);
+        let blocked = [
+            "www.bad.example",
+            "ad7.example",
+            "a.old.example",
+            "alias.example",
+            "x.home.arpa",
+            "tv.internal",
+            "9.2.0.192.in-addr.arpa",
+            "x.internal",
+        ]
+        .map(query);
         let mut out = [0; SEND];
         let from = &worker.identify([127, 0, 0, 1].into(), 1);
         let Next::Ask(first) = worker.handle(&request, from, Transport::Udp, &mut out) else { panic!("not stored") };

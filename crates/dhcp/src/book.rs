@@ -24,12 +24,16 @@ struct Known {
     written: i64,
     /// For the order.
     number: u64,
+    /// The device has its name in DNS. Only one can have it, and nobody can take it away.
+    is_named: bool,
 }
 
 /// All that is known about leases, also about those that are over.
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     known: HashMap<Ipv4Addr, Known>,
+    /// Which address has a name.
+    names: HashMap<String, Ipv4Addr>,
     next: u64,
 }
 
@@ -43,7 +47,7 @@ impl Book {
             let line = &rest[..end];
             rest = &rest[end + 1..];
             match parse(line) {
-                Some((lease, written)) => book.insert(lease, written),
+                Some((lease, written, may_have)) => drop(book.insert(lease, written, may_have)),
                 // A write that has failed is followed by an empty line.
                 None => damaged += usize::from(!line.is_empty()),
             }
@@ -51,24 +55,51 @@ impl Book {
         (book, damaged)
     }
 
-    fn insert(&mut self, lease: Lease, written: i64) {
+    /// Returns whether the device has its name.
+    fn insert(&mut self, lease: Lease, written: i64, may_have: bool) -> bool {
+        self.forget(lease.address);
+        let mut is_named = false;
+        if let Some(name) = lease.name.as_ref().filter(|_| may_have && lease.until > written) {
+            let holder = self.names.get(name).and_then(|holder| self.known.get_mut(holder));
+            // The name moves with the device to another address.
+            is_named =
+                holder.as_ref().is_none_or(|other| other.lease.until <= written || other.lease.client == lease.client);
+            if is_named {
+                if let Some(other) = holder {
+                    other.is_named = false;
+                }
+                self.names.insert(name.clone(), lease.address);
+            }
+        }
         self.next += 1;
-        self.known.insert(lease.address, Known { lease, written, number: self.next });
+        self.known.insert(lease.address, Known { lease, written, number: self.next, is_named });
+        is_named
+    }
+
+    /// Removes what is known about an address, and with it the name.
+    fn forget(&mut self, address: Ipv4Addr) {
+        if let Some(Known { lease: Lease { name: Some(name), .. }, is_named: true, .. }) = self.known.remove(&address) {
+            self.names.remove(&name);
+        }
+    }
+
+    /// The leases of the devices that have their name in DNS, as far as they are not over.
+    pub fn named(&self, now: i64) -> impl Iterator<Item = &Lease> {
+        self.known.values().filter(move |known| known.is_named && known.lease.until > now).map(|known| &known.lease)
     }
 
     /// Remembers a lease and returns the line for the file.
     pub fn add(&mut self, lease: Lease, now: i64) -> String {
-        let line = line(&lease, now);
-        self.insert(lease, now);
-        line
+        let is_named = self.insert(lease.clone(), now, true);
+        line(&lease, now, is_named)
     }
 
     /// Takes over what another book knows better, for example one from a backup.
     pub fn merge(&mut self, other: &Book) {
-        for Known { lease, written, .. } in other.sorted() {
+        for Known { lease, written, is_named, .. } in other.sorted() {
             let is_newer = |known: &Known| known.written >= *written;
             if !self.known.get(&lease.address).is_some_and(is_newer) {
-                self.insert(lease.clone(), *written);
+                self.insert(lease.clone(), *written, *is_named);
             }
         }
     }
@@ -81,8 +112,10 @@ impl Book {
 
     /// The whole content for a new file, without what nobody needs any more.
     pub fn write(&mut self, now: i64) -> String {
-        self.known.retain(|_, known| known.lease.until > now - REMEMBER);
-        self.sorted().iter().map(|known| line(&known.lease, known.written)).collect()
+        let is_old = |known: &&Known| known.lease.until <= now - REMEMBER;
+        let old: Vec<_> = self.known.values().filter(is_old).map(|known| known.lease.address).collect();
+        old.into_iter().for_each(|address| self.forget(address));
+        self.sorted().iter().map(|known| line(&known.lease, known.written, known.is_named)).collect()
     }
 
     /// All leases, the latest last. Also those that are over: the same device gets the same address again.
@@ -104,17 +137,20 @@ impl Book {
     }
 }
 
-fn line(lease: &Lease, written: i64) -> String {
+/// A name that belongs to another device has a `-` before it, which no name can have itself.
+fn line(lease: &Lease, written: i64, is_named: bool) -> String {
     let id = match &lease.client {
         Client::Mac(_) => "-".to_string(),
         Client::Id(id) => hex(id),
     };
     let name = lease.name.as_deref().unwrap_or("-");
-    let text = format!("{} {} {id} {written} {} {name}", lease.address, hex(&lease.mac), lease.until);
+    let mark = if is_named || lease.name.is_none() { "" } else { "-" };
+    let text = format!("{} {} {id} {written} {} {mark}{name}", lease.address, hex(&lease.mac), lease.until);
     format!("{:08x} {text}\n", checksum(text.as_bytes()))
 }
 
-fn parse(line: &[u8]) -> Option<(Lease, i64)> {
+/// The lease, when it was written, and whether the name counts.
+fn parse(line: &[u8]) -> Option<(Lease, i64, bool)> {
     let line = std::str::from_utf8(line).ok().filter(|line| line.len() <= MAX_LINE)?;
     let (sum, text) = line.split_once(' ')?;
     if u32::from_str_radix(sum, 16).ok()? != checksum(text.as_bytes()) {
@@ -132,9 +168,11 @@ fn parse(line: &[u8]) -> Option<(Lease, i64)> {
     if !(0..=LONGEST).contains(&until.checked_sub(written)?) {
         return None;
     }
-    let name = words.next()?;
+    let word = words.next()?;
+    let name = word.strip_prefix('-').filter(|rest| !rest.is_empty()).unwrap_or(word);
+    let is_named = name == word;
     let name = if name == "-" { None } else { Some(crate::label(name.as_bytes()).filter(|label| label == name)?) };
-    words.next().is_none().then_some((Lease { address, client, mac, until, name }, written))
+    words.next().is_none().then_some((Lease { address, client, mac, until, name }, written, is_named))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -195,6 +233,52 @@ mod tests {
     }
 
     #[test]
+    fn nobody_takes_a_name_away() {
+        let with = |last: u8, name: &str, until| Lease { name: Some(name.into()), ..lease(last, until) };
+        let names = |book: &Book, now| {
+            let mut all: Vec<_> =
+                book.named(now).map(|lease| (lease.name.clone(), lease.address.octets()[3])).collect();
+            all.sort();
+            all.into_iter().map(|(name, last)| format!("{} {last}", name.unwrap_or_default())).collect::<Vec<_>>()
+        };
+        let mut book = Book::default();
+        let mut file = book.add(with(1, "tv", NOW + 100), NOW);
+        // Another device wants the name, and the first one renews its lease. Now the line of the other one is
+        // the older one, and still it does not get the name when somebody reads the file.
+        file += &book.add(with(2, "tv", NOW + 300), NOW + 1);
+        file += &book.add(with(1, "tv", NOW + 200), NOW + 2);
+        assert_eq!(names(&book, NOW + 2), ["tv 1"]);
+        for text in [file, book.write(NOW + 2)] {
+            let (read, damaged) = Book::read(text.as_bytes());
+            assert_eq!((names(&read, NOW + 2), damaged), (vec!["tv 1".into()], 0));
+            // Both are there under the name that they gave.
+            assert!(read.leases().iter().all(|lease| lease.name.as_deref() == Some("tv")));
+            // After the end of the lease the name is free, but it is not given to anybody unasked.
+            assert_eq!(names(&read, NOW + 200), [""; 0]);
+        }
+        book.add(with(2, "tv", NOW + 500), NOW + 200);
+        assert_eq!(names(&book, NOW + 200), ["tv 2"]);
+        // Too late for the first one.
+        book.add(with(1, "tv", NOW + 500), NOW + 201);
+        assert_eq!(names(&book, NOW + 201), ["tv 2"]);
+        // The name goes with the device: to another address, to another name, and away.
+        let moved = Lease { address: [192, 0, 2, 9].into(), ..with(2, "tv", NOW + 600) };
+        book.add(moved.clone(), NOW + 202);
+        assert_eq!(names(&book, NOW + 202), ["tv 9"]);
+        book.add(Lease { name: Some("radio".into()), ..moved.clone() }, NOW + 203);
+        assert_eq!(names(&book, NOW + 203), ["radio 9"]);
+        book.add(Lease { until: NOW + 204, ..moved }, NOW + 204);
+        assert_eq!(names(&book, NOW + 204), [""; 0]);
+        book.add(with(1, "radio", NOW + 500), NOW + 205);
+        assert_eq!(names(&book, NOW + 205), ["radio 1"]);
+        // Leases of a backup take nothing from anybody.
+        let mut backup = Book::default();
+        backup.add(with(3, "radio", NOW + 900), NOW + 206);
+        book.merge(&backup);
+        assert_eq!(names(&book, NOW + 206), ["radio 1"]);
+    }
+
+    #[test]
     fn a_power_failure_costs_only_what_was_not_confirmed() {
         let mut book = Book::default();
         let confirmed: String = (1..=3).map(|last| book.add(lease(last, NOW + 100), NOW)).collect();
@@ -216,7 +300,7 @@ mod tests {
 
     #[test]
     fn wrong_lines_do_not_count() {
-        let good = line(&lease(3, NOW + 100), NOW);
+        let good = line(&lease(3, NOW + 100), NOW, true);
         for place in 0..good.len() - 1 {
             let mut bad = good.clone().into_bytes();
             bad[place] ^= 1;

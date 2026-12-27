@@ -326,6 +326,9 @@ pub struct Zone {
     pub hidden: Option<String>,
     /// The server that knows it.
     pub forward: Option<String>,
+    /// Devices with an address from the DHCP server have their names here. Only in one zone.
+    #[serde(default)]
+    pub dhcp: bool,
 }
 
 /// `[[record]]`

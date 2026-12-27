@@ -357,7 +357,11 @@ impl Compiler {
             file.extend(prefix.to_le_bytes());
             file.extend(self.marked(*group));
         }
-        for (mac, group) in &self.macs {
+        // The first entry for a device counts.
+        let mut macs = self.macs.clone();
+        macs.sort_by_key(|(mac, _)| *mac);
+        macs.dedup_by_key(|(mac, _)| *mac);
+        for (mac, group) in &macs {
             file.extend(mac);
             file.extend(u16::from(*group).to_le_bytes());
         }
@@ -386,7 +390,7 @@ impl Compiler {
             self.groups.len(),
             self.networks.len(),
             self.regexes.len(),
-            self.macs.len(),
+            macs.len(),
             self.hosts.len(),
             self.interfaces.len(),
             host_addresses,

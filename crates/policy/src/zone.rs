@@ -36,7 +36,6 @@ pub enum Target {
 
 /// What happens to a query, in the order of PLAN.md.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(clippy::large_enum_variant, reason = "a box would allocate for every query")]
 pub enum Route {
     /// The name does not exist: a zone, by its number, hides it or does not have it; or, without a
     /// number, it is one of the names that never leave the network.
@@ -49,6 +48,14 @@ pub enum Route {
         zone: Option<u32>,
         /// For [`Policy::records`](crate::Policy::records).
         node: u32,
+    },
+    /// The name, or the address in a reverse name, belongs to a device with a lease. A policy knows nothing
+    /// about them: the server says this where the policy finds nothing.
+    Device {
+        /// The zone in which the policy has found nothing.
+        zone: u32,
+        /// The address, or the name for a reverse name.
+        target: Target,
     },
     /// Another server knows the name.
     Forward {

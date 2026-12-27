@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use libfuzzer_sys::fuzz_target;
-use pacod_gate_dhcp::{Action, Book, Client, Fixed, Kind, Message, Server, Settings, Target, frame, label, option};
+use pacod_gate_dhcp::{Action, Book, Client, Fixed, Kind, Lease, Message, Server, Settings, Target, frame, label, option};
 
 fuzz_target!(|bytes: &[u8]| {
     // The whole input as one message.
@@ -16,6 +16,30 @@ fuzz_target!(|bytes: &[u8]| {
     let (mut book, _) = Book::read(bytes);
     let short = book.write(0);
     assert_eq!(Book::read(short.as_bytes()).1, 0);
+    // Four devices want two names. Nobody loses one to another device, also not when the file is read again.
+    let mut book = Book::default();
+    let (mut file, mut time) = (String::new(), 1_800_000_000);
+    let mut owners: HashMap<String, (Client, i64)> = HashMap::new();
+    // The file is read again and again, so not too many.
+    for step in bytes.chunks_exact(3).take(64) {
+        time += i64::from(step[0]);
+        let mac = [2, 0, 0, 0, 0, step[1] % 4];
+        let name = [None, Some("tv"), Some("radio")][usize::from(step[1] >> 2) % 3].map(String::from);
+        let until = time + i64::from(step[2]) * 4;
+        // No two devices have an address at the same time, as the server guarantees.
+        let address = [192, 0, 2, mac[5] * 2 + step[1] % 2].into();
+        file += &book.add(Lease { address, client: Client::Mac(mac), mac, until, name }, time);
+        for book in [&book, &Book::read(file.as_bytes()).0].into_iter().take(1 + usize::from(step[0] % 8 == 0)) {
+            let mut names = HashMap::new();
+            for lease in book.named(time) {
+                let name = lease.name.clone().expect("a name");
+                let owner = owners.get(&name);
+                assert!(owner.is_none_or(|(client, until)| *client == lease.client || *until <= time));
+                assert!(names.insert(name, (lease.client.clone(), lease.until)).is_none());
+            }
+            owners = names;
+        }
+    }
     // Devices 0 and 1 have a fixed address, one of them in the range.
     let fixed = |device: u8, last: u8| {
         let client = Client::Mac([2, 0, 0, 0, 0, device]);

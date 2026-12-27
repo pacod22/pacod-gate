@@ -19,7 +19,7 @@
 ## Deviations from PLAN.md
 
 - PLAN.md says "ARP probe before an address is offered for the first time". Here it is asked each time that nobody has a valid claim to the address, which finds more.
-- PLAN.md gives a fixed entry a client group. This belongs to work package 7.5.
+- PLAN.md gives a fixed entry a client group: see ADR 0044.
 - PLAN.md names `perfdhcp` for the load test. For DHCPv4 it can act as a relay, which this server refuses. `packaging/tests/dhcp-load.py` is an own client.
 
 ## Measured

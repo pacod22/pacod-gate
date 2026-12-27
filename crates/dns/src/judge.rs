@@ -1,18 +1,19 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use pacod_gate_policy::{Action, BlockAnswer, Cause, Decision, Matches, Policy, Route, stays_local};
+use pacod_gate_policy::{Action, BlockAnswer, Cause, Decision, Matches, Route, stays_local};
 use pacod_gate_wire::{Header, Name, Question, Records, qtype};
 
-use crate::guard::{Guard, Objection};
+use crate::guard::Objection;
+use crate::server::Active;
 
 const ALLOWED: Route =
     Route::Decided(Decision { action: Action::Allow, cause: Cause::Default, answer: BlockAnswer::Null });
 
 /// The policy for one client.
 pub(crate) struct Judge<'a> {
-    pub(crate) guard: Arc<Guard>,
-    pub(crate) policy: Option<Arc<Policy>>,
+    /// Policy, names and all that belongs to them.
+    pub(crate) active: Arc<Active>,
     pub(crate) group: u8,
     /// Nothing is blocked for this group at the moment.
     pub(crate) paused: bool,
@@ -50,9 +51,14 @@ pub(crate) enum Finding {
 
 impl Judge<'_> {
     pub(crate) fn route(&self, name: &Name, qtype: u16, redirect: bool) -> Route {
-        let route = self.policy_route(name, qtype, redirect);
+        let mut route = self.policy_route(name, qtype, redirect);
+        // Public names must not pay for the names of devices, not even with a copy of the route.
+        if self.active.names.is_some() && matches!(route, Route::Missing(Some(_)) | Route::Local { zone: Some(_), .. })
+        {
+            self.device(name, &mut route);
+        }
         if let Some(steps) = self.steps {
-            let matches = match (&route, &self.policy) {
+            let matches = match (&route, &self.active.policy) {
                 (Route::Decided(_), Some(policy)) => policy.matches(self.group, name, qtype),
                 _ => Matches::default(),
             };
@@ -66,16 +72,37 @@ impl Judge<'_> {
     }
 
     fn policy_route(&self, name: &Name, qtype: u16, redirect: bool) -> Route {
-        match &self.policy {
+        match &self.active.policy {
             Some(policy) => policy.route(self.group, name, qtype, redirect),
             None if stays_local(name, qtype) => Route::Missing(None),
             None => ALLOWED,
         }
     }
 
+    /// A device with this name or address, if the policy finds nothing in a zone. Own records win, for all
+    /// types. A hidden zone looks like a missing name, so both zones must be visible: the one of the question
+    /// and the one of the names.
+    #[cold]
+    fn device(&self, name: &Name, route: &mut Route) {
+        let (Some(names), Some(policy)) = (&self.active.names, &self.active.policy) else { return };
+        let zone = match *route {
+            Route::Missing(Some(zone)) => zone,
+            // It exists only because of names below it.
+            Route::Local { zone: Some(zone), node } if policy.records(node, self.group).next().is_none() => zone,
+            _ => return,
+        };
+        let sees = |zone| policy.sees(zone, self.group);
+        if sees(zone)
+            && sees(names.zone())
+            && let Some(target) = names.find(name, zone)
+        {
+            *route = Route::Device { zone, target };
+        }
+    }
+
     /// The answer of the group to blocked queries.
     pub(crate) fn block_answer(&self) -> BlockAnswer {
-        self.policy.as_ref().map(|policy| policy.block_answer(self.group)).unwrap_or_default()
+        self.active.policy.as_ref().map(|policy| policy.block_answer(self.group)).unwrap_or_default()
     }
 
     /// Examines the answer to a question for `name` that had this route.
@@ -91,7 +118,13 @@ impl Judge<'_> {
             match (route, found) {
                 // Even a zone that the client may see: a public name that leads to a device in the own
                 // network is how web pages attack it.
-                (Route::Decided(_), Route::Missing(_) | Route::Local { zone: Some(_), .. } | Route::Forward { .. }) => {
+                (
+                    Route::Decided(_),
+                    Route::Missing(_)
+                    | Route::Local { zone: Some(_), .. }
+                    | Route::Device { .. }
+                    | Route::Forward { .. },
+                ) => {
                     return Finding::Missing(target);
                 }
                 // Whoever allows a name by an own rule or an allowing list means the page behind it. And
@@ -110,7 +143,10 @@ impl Judge<'_> {
                 // The server of a zone is trusted, but it does not know who may see what.
                 (Route::Forward { .. }, Route::Missing(_)) => return Finding::Missing(target),
                 (Route::Forward { server, .. }, Route::Forward { server: other, .. }) if *server == other => {}
-                (Route::Forward { .. }, Route::Local { zone: Some(_), .. } | Route::Forward { .. }) => {
+                (
+                    Route::Forward { .. },
+                    Route::Local { zone: Some(_), .. } | Route::Device { .. } | Route::Forward { .. },
+                ) => {
                     return Finding::Continue(target);
                 }
                 _ => {}
@@ -121,7 +157,7 @@ impl Judge<'_> {
             // Private addresses stay out also during a pause, and for allowed names: this is no filter
             // but protects the devices in this network.
             let networks = !self.paused && asked.cause == Cause::Default;
-            if let Some(objection) = self.guard.object(name, message, networks) {
+            if let Some(objection) = self.active.guard.object(name, message, networks) {
                 return Finding::Address(objection);
             }
         }

@@ -11,5 +11,5 @@ mod server;
 pub mod stateless;
 
 pub use book::Book;
-pub use message::{Client, Kind, MAX_MESSAGE, Mac, Message, Reply, label, option};
+pub use message::{Client, Kind, MAX_MESSAGE, Mac, Message, Reply, is_refused, label, option};
 pub use server::{Action, Fixed, Lease, MAX_RANGE, Server, Settings, Target};

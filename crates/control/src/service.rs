@@ -309,13 +309,15 @@ impl Service {
 
     fn overview(&self) -> Result<Overview, Failure> {
         let config = self.store.load()?.0;
+        // Without the DHCP process, names are missing, and nothing else.
+        let leases = if config.dhcp.is_empty() { None } else { self.store.dhcp_leases().ok() }.unwrap_or_default();
         let mut makers = self.makers.lock().unwrap_or_else(PoisonError::into_inner);
         let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         let now = crate::update::now();
         Ok(match &*devices {
-            Some(devices) => devices.show(&self.store, &config, &mut makers, now),
+            Some(devices) => devices.show(&self.store, &config, &leases.leases, &mut makers, now),
             // The command line, while `control` is not running.
-            None => Devices::load(&self.store).show(&self.store, &config, &mut makers, now),
+            None => Devices::load(&self.store).show(&self.store, &config, &leases.leases, &mut makers, now),
         })
     }
 

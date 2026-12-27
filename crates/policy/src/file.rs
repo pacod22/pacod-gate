@@ -15,7 +15,7 @@
 //! | then | rules, 64 bytes each: groups (32), next rule for the same name (4), action (4), answer (24) |
 //! | then | groups, 48 bytes each: allowing lists (8), blocking lists (8), default (8), answer (24) |
 //! | then | networks, 24 bytes each: address (16), length of the prefix (4), group (4); longest prefix first |
-//! | then | MAC addresses, 8 bytes each: address (6), group (2) |
+//! | then | MAC addresses, 8 bytes each: address (6), group (2); in order, each only once |
 //! | then | host names, 16 bytes each: hash (8), group (8) |
 //! | then | interfaces, 24 bytes each: name, filled with zeros (16), group (4), zero (4) |
 //! | then | addresses of host names, 24 bytes each: address (16), group (8) |
@@ -49,7 +49,7 @@ use crate::regex::Expressions;
 use crate::zone::{Route, Target, redirects, stays_local};
 
 pub(crate) const MAGIC: &[u8; 8] = b"PACODPOL";
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 pub(crate) const CHECKSUM: usize = 40;
 pub(crate) const BUCKETS: usize = 1 << 16;
 pub(crate) const STARTS: usize = 128;
@@ -320,6 +320,16 @@ impl Policy {
             .unwrap_or((crate::DEFAULT_GROUP, Recognised::Default))
     }
 
+    /// Whether a device can be recognised by its host name.
+    pub fn uses_hosts(&self) -> bool {
+        self.hosts.count > 0
+    }
+
+    /// Whether a group sees the zone with this number.
+    pub fn sees(&self, zone: u32, group: u8) -> bool {
+        self.zones.get(&self.map, zone as usize, ZONE).is_some_and(|zone| member(zone, group))
+    }
+
     /// Whether a group blocks everything that nothing allows.
     pub fn is_strict(&self, group: u8) -> bool {
         self.groups.get(&self.map, group.into(), GROUP).and_then(|group| u64_at(group, 16)) != Some(0)
@@ -347,10 +357,18 @@ impl Policy {
     }
 
     fn mac(&self, mac: Mac) -> Option<u8> {
-        (0..self.macs.count).find_map(|index| {
-            let entry = self.macs.get(&self.map, index, MAC)?;
-            entry.starts_with(&mac).then(|| entry[6])
-        })
+        // They are in order: every query comes here, and there can be thousands of them.
+        let (mut low, mut high) = (0, self.macs.count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let entry = self.macs.get(&self.map, middle, MAC)?;
+            match entry[..mac.len()].cmp(&mac) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Equal => return Some(entry[6]),
+                std::cmp::Ordering::Greater => high = middle,
+            }
+        }
+        None
     }
 
     fn host(&self, name: &Name) -> Option<u8> {
@@ -358,9 +376,16 @@ impl Policy {
             return None;
         }
         let wanted = hash(self.key, name.as_bytes());
+        // The same name without the domain is enough, as for own records.
+        let mut short = [0; 65];
+        let first = name.labels().next().unwrap_or_default();
+        short[0] = first.len() as u8;
+        short[1..=first.len()].copy_from_slice(first);
+        let short = hash(self.key, &short[..first.len() + 2]);
         (0..self.hosts.count).find_map(|index| {
             let entry = self.hosts.get(&self.map, index, HOST)?;
-            (u64_at(entry, 0)? == wanted).then(|| entry[8])
+            let own = u64_at(entry, 0)?;
+            (own == wanted || own == short).then(|| entry[8])
         })
     }
 

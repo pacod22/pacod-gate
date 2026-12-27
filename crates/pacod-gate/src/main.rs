@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod dns;
+mod names;
 
 use std::process::ExitCode;
 

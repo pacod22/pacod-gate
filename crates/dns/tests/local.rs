@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{Fake, exchange, records, request, upstream};
-use pacod_gate_dns::{Network, Server, Settings};
+use pacod_gate_dns::{DeviceNames, Network, Server, Settings};
 use pacod_gate_policy::{
     Action, BlockAnswer, Compiler, Group, Policy, RecordData, Rule, SafeSearch, Target, Types, Zone,
 };
@@ -340,6 +340,122 @@ fn a_hidden_zone_looks_like_a_missing_one() {
     let see = |text: &str, qtype| shown.route(1, &name(text), qtype, true);
     for text in ["db.deep.lab.home.arpa", "lab.home.arpa", "9.1.168.192.in-addr.arpa"] {
         assert!(matches!(see(text, 1), pacod_gate_policy::Route::Local { .. }), "{text} is there for others");
+    }
+}
+
+fn devices(zone: u32, all: &[(&str, [u8; 4])]) -> Option<Arc<DeviceNames>> {
+    let mut names = DeviceNames::new(zone);
+    for (text, address) in all {
+        assert!(names.add(name(text), (*address).into(), None), "{text}");
+    }
+    Some(Arc::new(names))
+}
+
+/// Work package 7.5: names of devices in their zone, behind all own records.
+#[test]
+fn devices_have_names_but_take_none_away() {
+    let (public, office) = (addresses(1), addresses(2));
+    let policy = policy(OPEN, |compiler| {
+        compiler.add_zone(zone("first.example", 1));
+        compiler
+            .add_zone(Zone { reverse: vec![("192.168.1.0".parse().expect("an address"), 24)], ..zone("home.arpa", 1) });
+        compiler.add_zone(zone("sub.home.arpa", 1));
+        compiler.add_zone(Zone { forward: Some(office.address), ..zone("office.example", 1) });
+        record(compiler, "nas.home.arpa", "A", "192.168.1.5");
+        record(compiler, "text.home.arpa", "TXT", "only this");
+        record(compiler, "_http._tcp.radio.home.arpa", "SRV", "0 0 80 radio.home.arpa");
+        record(compiler, "alias.home.arpa", "CNAME", "tv.home.arpa");
+        record(compiler, "7.1.168.192.in-addr.arpa", "PTR", "own.home.arpa");
+    });
+    let settings = settings(&public, Some(policy));
+    let server = Server::start(&settings).expect("the server starts");
+    assert_eq!(content(&ask(&server, "tv.home.arpa", 1)).0, 3, "nobody has a name yet");
+    let names = devices(
+        1,
+        &[
+            ("tv.home.arpa", [192, 168, 1, 100]),
+            ("radio.home.arpa", [192, 168, 1, 101]),
+            // All of them exist already.
+            ("nas.home.arpa", [192, 168, 1, 102]),
+            ("text.home.arpa", [192, 168, 1, 103]),
+            ("other.home.arpa", [192, 168, 1, 7]),
+            ("sub.home.arpa", [192, 168, 1, 104]),
+            ("far.home.arpa", [10, 0, 0, 1]),
+        ],
+    );
+    server.handle().name_devices(names.clone());
+    let one = |rtype: u16, data: &str| (0, vec![(rtype, data.to_string())]);
+    assert_eq!(content(&ask(&server, "tv.home.arpa", 1)), one(1, "192.168.1.100"));
+    assert_eq!(content(&ask(&server, "TV.Home.Arpa", 1)), one(1, "192.168.1.100"));
+    for qtype in TYPES.into_iter().filter(|qtype| ![1, 255].contains(qtype)) {
+        assert_eq!(content(&ask(&server, "tv.home.arpa", qtype)), (0, vec![]), "it exists: {qtype}");
+    }
+    assert_eq!(content(&ask(&server, "100.1.168.192.in-addr.arpa", 12)), one(12, "tv.home.arpa"));
+    assert_eq!(content(&ask(&server, "radio.home.arpa", 1)), one(1, "192.168.1.101"), "with a name below it");
+    let (code, found) = content(&ask(&server, "alias.home.arpa", 1));
+    assert_eq!((code, &found[1]), (0, &(1, "192.168.1.100".into())), "an own CNAME can lead to a device");
+    // Own records win, also for other types.
+    assert_eq!(content(&ask(&server, "nas.home.arpa", 1)), one(1, "192.168.1.5"));
+    assert_eq!(content(&ask(&server, "text.home.arpa", 1)), (0, vec![]));
+    assert_eq!(content(&ask(&server, "7.1.168.192.in-addr.arpa", 12)), one(12, "own.home.arpa"));
+    assert_eq!(content(&ask(&server, "sub.home.arpa", 1)), (0, vec![]), "another zone has this name");
+    for text in ["x.tv.home.arpa", "tv.sub.home.arpa"] {
+        assert_eq!(content(&ask(&server, text, 1)).0, 3, "{text}");
+    }
+    assert_eq!(content(&ask(&server, "1.0.0.10.in-addr.arpa", 12)).0, 3, "a network without `reverse`");
+    // A public name cannot lead to a device, but the server of an own zone can.
+    let expected = (3, vec![(5, "tv.home.arpa".to_string())]);
+    assert_eq!(content(&ask(&server, "to-tv--home--arpa.evil.example", 1)), expected);
+    let (code, found) = content(&ask(&server, "to-tv--home--arpa.office.example", 1));
+    assert_eq!((code, &found[1].1[..]), (0, "192.168.1.100"));
+    // The names come with the settings, and go with them.
+    server.handle().activate(&Settings { names, ..settings.clone() }).expect("right");
+    assert_eq!(content(&ask(&server, "tv.home.arpa", 1)), one(1, "192.168.1.100"));
+    server.handle().pause(Vec::new());
+    assert_eq!(content(&ask(&server, "tv.home.arpa", 1)), one(1, "192.168.1.100"));
+    server.handle().activate(&settings).expect("right");
+    assert_eq!(content(&ask(&server, "tv.home.arpa", 1)).0, 3);
+}
+
+/// Work package 7.5: names of devices are as visible as their zone.
+#[test]
+fn hidden_devices_look_like_missing_ones() {
+    let public = addresses(1);
+    let policy = policy(OPEN, |compiler| {
+        compiler.add_group(OPEN).expect("room");
+        // Everybody sees the reverse names, but not the zone with the devices.
+        let reverse = vec![("192.168.1.0".parse().expect("an address"), 24)];
+        compiler.add_zone(Zone { reverse, ..zone("home.arpa", 0b11) });
+        compiler.add_zone(zone("lab.home.arpa", 0b10));
+        record(compiler, "alias.home.arpa", "CNAME", "tv.lab.home.arpa");
+    });
+    let settings = settings(&public, Some(policy));
+    let missing = Server::start(&settings).expect("the server starts");
+    let names = devices(1, &[("tv.lab.home.arpa", [192, 168, 1, 100])]);
+    let hidden = Server::start(&Settings { names, ..settings }).expect("the server starts");
+    for text in ["tv.lab.home.arpa", "100.1.168.192.in-addr.arpa", "alias.home.arpa", "to-tv--lab--home--arpa.arpa"] {
+        for qtype in TYPES {
+            assert_eq!(ask(&hidden, text, qtype), ask(&missing, text, qtype), "{text} {qtype}");
+        }
+    }
+}
+
+/// Work package 7.5: a group by host name finds devices by their lease.
+#[test]
+fn a_group_by_the_name_of_a_device() {
+    let public = addresses(1);
+    for host in ["laptop", "laptop.home.arpa"] {
+        let policy = policy(OPEN, |compiler| {
+            let named = compiler.add_group(Group { default: Action::Block, ..OPEN }).expect("room");
+            compiler.add_host(&name(host), named).expect("room");
+            compiler.add_zone(zone("home.arpa", 0b11));
+        });
+        let server = start(&public, Some(policy));
+        assert_eq!(content(&ask(&server, "a.example", 1)), (0, vec![(1, "198.51.100.1".into())]));
+        server.handle().name_devices(devices(0, &[("laptop.home.arpa", [127, 0, 0, 1])]));
+        assert_eq!(content(&ask(&server, "a.example", 1)), (0, vec![(1, "0.0.0.0".into())]), "{host}");
+        server.handle().name_devices(devices(0, &[("laptop2.home.arpa", [127, 0, 0, 1])]));
+        assert_eq!(content(&ask(&server, "a.example", 1)), (0, vec![(1, "198.51.100.1".into())]));
     }
 }
 

@@ -74,7 +74,19 @@ option = [{ number = 66, text = "boot.home.arpa" }]   # others by number: text, 
 mac = "02:00:00:00:00:02"      # or id = "ff00...", the identifier that the device sends
 address = "192.168.1.20"
 name = "printer"
+group = "iot"                  # optional: its group for filtering
 ```
+
+With `dhcp = true`, a zone contains the names of the devices, and is their search domain:
+
+```toml
+[[zone]]
+name = "home.arpa"
+reverse = ["192.168.1.0/24"]   # also from the address to the name
+dhcp = true
+```
+
+Own records and fixed addresses come first. Otherwise the first device with a name keeps it as long as its lease lasts.
 
 `pacod-gate leases` shows which device has which address.
 

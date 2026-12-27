@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use pacod_gate_policy::Client;
 use pacod_gate_sys::neighbour::{InterfaceName, Mac, Neighbours};
 
+use crate::devices::DeviceNames;
 use crate::network::client;
 
 const SETS: usize = 512;
@@ -33,8 +34,15 @@ impl Identity {
         }
     }
 
-    pub(crate) fn client(&self) -> Client<'static> {
-        Client { address: self.address, interface: self.interface, mac: self.mac, host: None }
+    /// The MAC address, if the system knows it.
+    pub(crate) fn mac(&self) -> Option<Mac> {
+        self.mac
+    }
+
+    /// The client as the policy sees it. Its name comes from the DHCP server.
+    pub(crate) fn client<'a>(&self, names: Option<&'a DeviceNames>) -> Client<'a> {
+        let host = names.and_then(|names| names.of(self.address, self.mac));
+        Client { address: self.address, interface: self.interface, mac: self.mac, host }
     }
 }
 

@@ -176,9 +176,9 @@ impl Message {
 }
 
 /// What a device calls itself as one part of a DNS name: small letters, digits and `-`, without the
-/// domain. `None` if nothing is left.
+/// domain. `None` if nothing is left, and for names of services, which start with an underscore.
 pub fn label(name: &[u8]) -> Option<String> {
-    let first = name.split(|byte| *byte == b'.').next()?;
+    let first = name.split(|byte| *byte == b'.').next().filter(|first| !first.starts_with(b"_"))?;
     let fits = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
     let text: String =
         first.iter().filter(|byte| fits(byte)).map(|byte| char::from(byte.to_ascii_lowercase())).collect();
@@ -186,6 +186,12 @@ pub fn label(name: &[u8]) -> Option<String> {
     // Only ASCII, so every place is the border of a letter.
     let text = text[..text.len().min(63)].trim_end_matches('-');
     (!text.is_empty()).then(|| text.into())
+}
+
+/// Whether a device must not have this name: programs ask for these to find their settings, or mean
+/// themselves. `name` is a [`label`].
+pub fn is_refused(name: &str) -> bool {
+    matches!(name, "wpad" | "isatap" | "autoconf" | "autodiscover" | "localhost")
 }
 
 /// `Some(None)` for a missing address, `None` for a wrong one.

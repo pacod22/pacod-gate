@@ -48,7 +48,7 @@ pub struct Dhcp {
     pub ipv6: bool,
     /// DNS servers for the devices. Without them: this machine.
     pub dns: Option<Vec<IpAddr>>,
-    /// The domain in which devices search for short names.
+    /// The domain in which devices search for short names. Without it: the zone with `dhcp = true`.
     pub domain: Option<String>,
     /// Time servers.
     #[serde(default)]
@@ -87,6 +87,15 @@ pub struct Fixed {
     pub address: Ipv4Addr,
     /// Its name.
     pub name: Option<String>,
+    /// The group of the device. It counts by the MAC address, or with `id` by the address given here.
+    pub group: Option<String>,
+}
+
+impl Fixed {
+    /// The device as in `clients` of a group.
+    pub(crate) fn client(&self) -> String {
+        self.mac.as_ref().map_or_else(|| self.address.to_string(), |mac| format!("mac:{mac}"))
+    }
 }
 
 fn day() -> String {
@@ -210,7 +219,8 @@ impl Config {
             if entry.ipv6 && entry.dns.is_none() {
                 self.answers_link_local().map_err(wrong)?;
             }
-            let domain = entry.domain.as_deref().map(|domain| match name(domain) {
+            let zone = self.zone.iter().find(|zone| zone.dhcp).map(|zone| &*zone.name);
+            let domain = entry.domain.as_deref().or(zone).map(|domain| match name(domain) {
                 Ok(name) if name.to_string() != "." => Ok(name.to_string().to_ascii_lowercase()),
                 _ => Err(wrong("domain must be a name such as home.arpa")),
             });
@@ -248,7 +258,7 @@ impl Config {
                 dns6: entry.dns.is_some().then_some(dns6),
                 domain: domain.transpose()?,
                 options,
-                fixed: entry.fixed(number)?,
+                fixed: entry.fixed(number, &self.group_names())?,
             });
         }
         Ok(found)
@@ -279,7 +289,7 @@ impl Config {
 }
 
 impl Dhcp {
-    fn fixed(&self, number: usize) -> Result<Vec<FixedAddress>, Problem> {
+    fn fixed(&self, number: usize, groups: &[&str]) -> Result<Vec<FixedAddress>, Problem> {
         if self.fixed.len() > MAX_FIXED {
             return Err(Problem::new(format!("dhcp {number}"), "at most 4096 fixed addresses are possible"));
         }
@@ -302,6 +312,9 @@ impl Dhcp {
                 _ => Err("name must have only letters, digits and -, without the domain"),
             });
             let name = name.transpose()?;
+            if entry.group.as_ref().is_some_and(|group| !groups.contains(&&**group)) {
+                return Err("there is no such group");
+            }
             if !devices.insert(device.clone()) {
                 return Err("another entry has the same device");
             }
@@ -406,6 +419,41 @@ mod tests {
     }
 
     #[test]
+    fn zone_and_group_of_devices() {
+        let read = |zones: &str, fixed: &str| {
+            let upstream = "[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[group]]\nname = \"tv\"\ndefault = \"block\"";
+            let dhcp = "[[dhcp]]\ninterface = \"eth0\"\nrange = [\"192.0.2.10\", \"192.0.2.20\"]";
+            Config::parse(&format!("{upstream}\n{zones}\n{dhcp}\n[[dhcp.fixed]]\n{fixed}"))
+        };
+        let zone = |name: &str, more: &str| format!("[[zone]]\nname = \"{name}\"\n{more}\n");
+        let mac = "mac = \"02:00:00:00:00:01\"\naddress = \"192.0.2.5\"\ngroup = \"tv\"";
+        let zones = [zone("a.internal", ""), zone("home.arpa", "dhcp = true")].concat();
+        let config = read(&zones, mac).expect("right");
+        assert_eq!(config.device_zone(), Some((1, "home.arpa")));
+        assert_eq!(config.dhcp().expect("right")[0].domain.as_deref(), Some("home.arpa"));
+        // As with an entry in the group itself.
+        let path = std::env::temp_dir().join(format!("pacod-gate-fixed-{}", std::process::id()));
+        let group = |config: &Config, mac: Option<[u8; 6]>, address: [u8; 4]| {
+            config.compiler().expect("right").write(&path).expect("written");
+            let policy = pacod_gate_policy::Policy::open(&path).expect("sound");
+            std::fs::remove_file(&path).expect("removed");
+            policy.group(&pacod_gate_policy::Client { address: address.into(), interface: None, mac, host: None })
+        };
+        assert_eq!(group(&config, Some([2, 0, 0, 0, 0, 1]), [192, 0, 2, 99]), 1);
+        assert_eq!(group(&config, Some([2, 0, 0, 0, 0, 2]), [192, 0, 2, 5]), 0);
+        assert!(config.warnings().iter().any(|warning| warning.to_string().contains("another MAC address")));
+        let config = read("", "id = \"0102\"\naddress = \"192.0.2.5\"\ngroup = \"tv\"").expect("right");
+        assert_eq!((group(&config, None, [192, 0, 2, 5]), group(&config, None, [192, 0, 2, 6])), (1, 0));
+        for (zones, what) in [
+            ([zone("a.internal", "dhcp = true"), zone("home.arpa", "dhcp = true")].concat(), "another zone already"),
+            (zone("home.arpa", "dhcp = true\nforward = \"192.0.2.1\""), "another server knows"),
+        ] {
+            let problem = read(&zones, mac).expect_err(what).to_string();
+            assert!(problem.contains(what), "{what}: {problem}");
+        }
+    }
+
+    #[test]
     fn ipv6() {
         let read = |server: &str, more: &str| {
             let upstream = "[[upstream]]\nurl = \"udp://192.0.2.53\"";
@@ -497,6 +545,7 @@ mod tests {
                 "same fixed address",
             ),
             ([&good[..], &fixed("mac = \"02:00:00:00:00:02\"\naddress = \"192.0.2.5\"")].concat(), "same address"),
+            (fixed("mac = \"02:00:00:00:00:01\"\naddress = \"192.0.2.5\"\ngroup = \"x\""), "no such group"),
             ([&good[..], &fixed("id = \"0102\"\naddress = \"192.0.2.6\"\nname = \"TV\"")].concat(), "same name"),
         ] {
             let problem = read(&text).expect_err(what).to_string();

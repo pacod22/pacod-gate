@@ -3,6 +3,7 @@
 
 mod answer;
 mod clients;
+mod devices;
 mod doh;
 mod doq;
 mod guard;
@@ -12,6 +13,7 @@ mod network;
 mod server;
 mod stream;
 
+pub use devices::DeviceNames;
 pub use doh::from_address;
 pub use guard::{Guard, Objection, Special, Specials};
 pub use judge::Step;
