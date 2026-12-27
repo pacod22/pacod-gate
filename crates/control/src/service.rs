@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pacod_gate_config::{Config, FirewallRules, MAX_RULES, Receiver, Severity, type_name};
 use pacod_gate_qlog::{Reader, Record, files};
@@ -14,7 +14,8 @@ use serde::Serialize;
 
 use crate::alert::Condition;
 use crate::answers::{Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status};
-use crate::call::{Call, Search};
+use crate::audit::{Action, Actor, AuditError, Audited, Change, Mark};
+use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::link::{LinkError, Request, State, Top, UpstreamState};
 use crate::login::{Caller, Role, fingerprint};
@@ -33,6 +34,8 @@ const RECENT: u64 = 60;
 pub const APPROVED: &str = "/etc/pacod-gate/firewall.json";
 /// Most findings of one search.
 const FINDINGS: usize = 10_000;
+/// How long the result of a check of the audit log counts, if its files do not change.
+const CHECKED: Duration = Duration::from_secs(600);
 /// The kind of a problem with a receiver of alerts.
 pub(crate) const RECEIVER: &str = "receiver";
 
@@ -51,6 +54,21 @@ pub struct Service {
     closed: Mutex<Option<String>>,
     /// How the receivers of alerts are doing.
     pub(crate) receivers: Mutex<Vec<ReceiverState>>,
+    /// What was wrong with the audit log, and for which state of its files.
+    audited: Mutex<Option<Checked>>,
+}
+
+#[derive(Debug)]
+struct Checked {
+    state: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    at: Instant,
+    problems: Vec<String>,
+}
+
+impl From<AuditError> for Failure {
+    fn from(error: AuditError) -> Failure {
+        Failure::new(500, error)
+    }
 }
 
 impl From<Error> for Failure {
@@ -59,7 +77,7 @@ impl From<Error> for Failure {
             Error::Config(_) => 422,
             Error::Busy | Error::NoVersion => 409,
             Error::List(..) | Error::Dns(_) => 502,
-            Error::Io(..) => 500,
+            Error::Io(..) | Error::Audit(_) => 500,
         };
         Failure::new(status, error)
     }
@@ -86,6 +104,7 @@ impl Service {
             entrance: Mutex::default(),
             closed: Mutex::default(),
             receivers: Mutex::default(),
+            audited: Mutex::default(),
         }
     }
 
@@ -148,11 +167,77 @@ impl Service {
         Ok(())
     }
 
-    fn invite(&self, name: &str, role: Option<Role>) -> Result<Invited, Failure> {
+    fn invite(&self, by: &Actor, name: &str, role: Option<Role>) -> Result<Invited, Failure> {
         let entrance = self.entrance()?;
-        let code = entrance.logins.invite(name, role).map_err(|error| Failure::new(422, error))?;
+        let code = entrance.logins.invite(by, name, role).map_err(|error| Failure::new(422, error))?;
         let certificate = entrance.certificate.content().unwrap_or_default();
         Ok(Invited { code, addresses: entrance.places(), fingerprint: fingerprint(&certificate) })
+    }
+
+    fn pause(&self, by: &Actor, group: Option<String>, minutes: u32) -> Result<Vec<String>, Failure> {
+        let which = match &group {
+            Some(group) => format!("group {group}"),
+            None if minutes == 0 => "all groups".into(),
+            None => "all groups that are not strict".into(),
+        };
+        let about = match minutes {
+            0 => format!("blocking goes on for {which}"),
+            _ => format!("nothing is blocked for {minutes} minutes for {which}"),
+        };
+        let change = Change { action: Action::Pause, about, difference: String::new() };
+        let ask = || Ok::<_, Failure>(self.store.link().ask::<Vec<String>>(&Request::Pause { group, minutes })?);
+        self.store.audit().change(by, change, ask)
+    }
+
+    fn note_firewall(&self, by: &Actor, what: Firewall) -> Result<(), Failure> {
+        let version = self.store.active()?.unwrap_or(0);
+        let (action, about) = match what {
+            Firewall::Activate => {
+                (Action::Firewall, format!("this machine gets the rules of version {version} in its firewall"))
+            }
+            Firewall::Remove => (Action::Firewall, "the rules are removed from the firewall of this machine".into()),
+            Firewall::Failed => (Action::Failed, "the last change of the firewall did not happen".into()),
+        };
+        self.store.audit().write(by, Change { action, about, difference: String::new() })?;
+        Ok(())
+    }
+
+    /// First the state of the log, then the entries, one in each line.
+    fn show_audit(&self, before: Option<u64>, limit: usize, known: Option<&Mark>, out: Out) -> Result<(), Failure> {
+        let wrong = |error| Failure::new(500, format!("the audit log cannot be read: {error}"));
+        let audit = self.store.audit();
+        let state: Audited = audit.check(known).map_err(wrong)?;
+        let entries = audit.entries(before, limit).map_err(wrong)?;
+        let mut line = |value: Result<Vec<u8>, serde_json::Error>| {
+            let mut text = value.map_err(|error| Failure::new(500, error))?;
+            text.push(b'\n');
+            Ok::<_, Failure>(out(text))
+        };
+        let mut goes_on = line(serde_json::to_vec(&state))?;
+        for entry in entries {
+            goes_on = goes_on && line(serde_json::to_vec(&entry))?;
+        }
+        Ok(())
+    }
+
+    /// What is wrong with the audit log. Everything is read again only when its files have changed, and
+    /// now and then.
+    fn audit_problems(&self) -> Vec<String> {
+        let audit = self.store.audit();
+        let state = audit.state();
+        let mut audited = self.audited.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(checked) = &*audited
+            && checked.state == state
+            && checked.at.elapsed() < CHECKED
+        {
+            return checked.problems.clone();
+        }
+        let problems = match audit.check(None) {
+            Ok(checked) => checked.problems,
+            Err(error) => vec![format!("it cannot be read: {error}")],
+        };
+        *audited = Some(Checked { state, at: Instant::now(), problems: problems.clone() });
+        problems
     }
 
     /// This program.
@@ -177,26 +262,37 @@ impl Service {
         self.permit_secrets(caller, &call, body)?;
         let text = || str::from_utf8(body).map_err(|_| Failure::new(400, "the configuration is not UTF-8 text"));
         let link = self.store.link();
+        let by = &Actor::from(caller);
         match call {
             Call::Config => {
                 out(self.store.text()?.into_bytes());
                 Ok(())
             }
             Call::Check => json(&self.store.check(text()?)?, out),
-            Call::Apply => json(&self.updater().apply(text()?)?, out),
-            Call::Rollback => json(&self.store.rollback()?, out),
-            Call::Update { confirm } => json(&self.updater().update(confirm)?, out),
+            Call::Apply => json(&self.updater().apply(text()?, by)?, out),
+            Call::Rollback => json(&self.store.rollback(by)?, out),
+            Call::Update { confirm } => json(&self.updater().update(confirm, by)?, out),
             Call::Explain { name, qtype, client } => json(&link.explain(name.to_string(), qtype, client)?, out),
-            Call::Pause { group, minutes } => json(&link.ask::<Vec<String>>(&Request::Pause { group, minutes })?, out),
+            Call::Pause { group, minutes } => json(&self.pause(by, group, minutes)?, out),
             Call::Queries(search) => self.queries(&search, out),
             Call::Findings => json(&self.findings()?, out),
             Call::Status => json(&self.status()?, out),
             Call::Users => json(&self.entrance()?.logins.accounts(), out),
-            Call::Invite { name, role } => json(&self.invite(&name, role)?, out),
+            Call::Invite { name, role } => json(&self.invite(by, &name, role)?, out),
             Call::RemoveUser { name } => {
-                self.entrance()?.logins.remove(&name).map_err(|error| Failure::new(404, error))?;
+                let entrance = self.entrance()?;
+                if !entrance.logins.accounts().iter().any(|user| user.name == name) {
+                    return Err(Failure::new(404, format!("there is no user {name}")));
+                }
+                entrance.logins.remove(by, &name).map_err(|error| Failure::new(500, error))?;
                 json(&(), out)
             }
+            Call::Audit { before, limit, known } => {
+                let known = known.map(|(number, hash)| Mark { number, hash });
+                self.show_audit(before, limit, known.as_ref(), out)
+            }
+            Call::AcceptAudit => json(&self.store.audit().accept(by)?, out),
+            Call::NoteFirewall(what) => json(&self.note_firewall(by, what)?, out),
             Call::TestAlert => json(&self.test_alert()?, out),
             Call::Statistics { count } => json(&link.ask::<Top>(&Request::Top { count })?, out),
             Call::Metrics => {
@@ -264,6 +360,10 @@ impl Service {
         }
         if let Some(problem) = &*self.closed.lock().unwrap_or_else(PoisonError::into_inner) {
             add("api", "", Error, false, format!("server.api: {problem}"));
+        }
+        if let [first, rest @ ..] = &*self.audit_problems() {
+            let more = if rest.is_empty() { String::new() } else { format!(", and {} more problems", rest.len()) };
+            add("audit", "", Error, false, format!("the audit log was changed or is damaged: {first}{more}"));
         }
         if updates.failures > 0 {
             let text = format!("the last {} attempts to load all lists have failed", updates.failures);

@@ -14,6 +14,7 @@ use pacod_gate_qlog::{Cause, Record, Status};
 
 use crate::alert::{Event, Message, Tracker};
 use crate::answers::{Failure, ReceiverState, Tested, printable};
+use crate::audit::{Action, Shown, summary};
 use crate::detect::{Detector, Kind};
 use crate::link::{Request, State};
 use crate::send::Delivery;
@@ -35,9 +36,14 @@ const LONGEST_RETRY: Duration = Duration::from_secs(300);
 const AGAIN: Duration = Duration::from_secs(3600);
 /// Pairs of clients and lists that are remembered. After that, clients are not told apart.
 const HITS: usize = 1000;
+/// Longest time in which a receiver that is not used any more gets the rest of the audit log.
+const FAREWELL: Duration = Duration::from_secs(120);
 /// Names under which places in the query log are written down. The first one belongs to alerts.
 const LISTS: &str = "log-of-lists";
 const FORWARDED: &str = "log-for-";
+const AUDITED: &str = "audit-for-";
+/// Entries of the audit log with which a new receiver begins.
+const LATEST: u64 = 10;
 const KNOWN: &str = "alerts";
 
 #[derive(Debug, Default)]
@@ -168,7 +174,9 @@ impl Service {
         for worker in &ended {
             if !names.contains(&&*worker.receiver.name) {
                 // Added again later, it begins anew.
-                let _ = std::fs::remove_file(Tail::note(self.store(), &format!("{FORWARDED}{}", worker.receiver.name)));
+                for kind in [FORWARDED, AUDITED] {
+                    let _ = std::fs::remove_file(Tail::note(self.store(), &format!("{kind}{}", worker.receiver.name)));
+                }
             }
         }
         for receiver in &receivers {
@@ -274,10 +282,13 @@ impl Work {
         let mut tail: Option<Tail> = None;
         // Read from the log, but not delivered.
         let mut queries: Vec<Message> = Vec::new();
+        let mut copy = self.receiver.audit.then(|| Copy::open(service, name));
+        let mut entries: Vec<Message> = Vec::new();
         let mut failures = 0;
         let mut more = false;
         loop {
-            let until = self.receiver.queries.then(|| Instant::now() + if more { Duration::ZERO } else { LOOK });
+            let regular = self.receiver.queries || self.receiver.audit;
+            let until = regular.then(|| Instant::now() + if more { Duration::ZERO } else { LOOK });
             if !self.mailbox.wait(until, |queue| !queue.messages.is_empty()) {
                 break;
             }
@@ -287,6 +298,10 @@ impl Work {
                     Err(error) => eprintln!("pacod-gate control: receiver {name}: query log: {error}"),
                 }
                 more = queries.len() >= QUERIES;
+            }
+            if let Some(copy) = copy.as_mut().filter(|_| entries.is_empty()) {
+                entries = copy.read(service);
+                more |= entries.len() >= ALERTS;
             }
             let (alerts, lost) = {
                 let queue = self.mailbox.lock();
@@ -298,7 +313,7 @@ impl Work {
                 let text = format!("{lost} older alerts were dropped, because this receiver could not be reached");
                 messages.insert(0, event("alerts-lost", Severity::Warning, String::new(), text));
             }
-            messages.extend(queries.iter().cloned());
+            messages.extend(entries.iter().chain(&queries).cloned());
             if messages.is_empty() {
                 continue;
             }
@@ -310,6 +325,10 @@ impl Work {
                     }
                     failures = 0;
                     queries.clear();
+                    if let Some(copy) = copy.as_mut().filter(|_| !entries.is_empty()) {
+                        copy.save(service);
+                    }
+                    entries.clear();
                     let waiting = {
                         let mut queue = self.mailbox.lock();
                         queue.lost -= lost;
@@ -336,6 +355,28 @@ impl Work {
                 }
             }
         }
+        // Another configuration without this receiver, or with other settings for it. The entry about
+        // that goes to the old place too: otherwise an intruder could first end the copies unnoticed.
+        if let Some(mut copy) = copy {
+            let end = Instant::now() + FAREWELL;
+            while Instant::now() < end {
+                // Read again, also after a failure: there may be more by now.
+                let messages = copy.read(service);
+                if messages.is_empty() {
+                    return;
+                }
+                let (receiver, resolvers) = (self.receiver.clone(), self.resolvers.clone());
+                if let Err(problem) = service.send(&Delivery { receiver, resolvers, host: self.host.clone(), messages })
+                {
+                    let problem = printable(&problem);
+                    eprintln!(
+                        "pacod-gate control: receiver {name} did not get the last entries of the audit log: {problem}"
+                    );
+                    return;
+                }
+                copy.sent = copy.read;
+            }
+        }
     }
 
     /// The next lines of the query log.
@@ -359,6 +400,65 @@ impl Work {
         found.extend(records.iter().map(|record| query(record, names)));
         Ok(found)
     }
+}
+
+/// How much of the audit log a receiver has. The log itself is the memory, so a receiver that cannot be
+/// reached loses nothing until old entries are removed.
+struct Copy {
+    note: std::path::PathBuf,
+    /// The last entry that it has, and the last one that was read.
+    sent: u64,
+    read: u64,
+}
+
+impl Copy {
+    /// A new receiver begins with the latest entries: one of them is about itself.
+    fn open(service: &Service, name: &str) -> Copy {
+        let note = Tail::note(service.store(), &format!("{AUDITED}{name}"));
+        let last = || service.store().audit().head().map_or(0, |head| head.number.saturating_sub(LATEST));
+        let sent = read_json(&note).unwrap_or_else(last);
+        Copy { note, sent, read: sent }
+    }
+
+    fn read(&mut self, service: &Service) -> Vec<Message> {
+        let audit = service.store().audit();
+        // Without a head there is no log, or a damaged one, which is an alert of its own.
+        let Some(last) = audit.head().map(|head| head.number).filter(|last| *last != self.sent) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        if last < self.sent {
+            let text = format!("the audit log ends with entry {last}, but this receiver already has {}", self.sent);
+            found.push(Message { event: Event::Audit, ..event("audit", Severity::Error, String::new(), text) });
+            self.sent = 0;
+        }
+        match audit.after(self.sent, ALERTS) {
+            Ok((mut entries, gap)) => {
+                // One that `head` does not name yet may still be taken back.
+                entries.retain(|shown| shown.entry.number <= last);
+                if gap {
+                    let text = format!("entries of the audit log after {} were removed or are missing", self.sent);
+                    let level = Severity::Warning;
+                    found.push(Message { event: Event::Audit, ..event("audit", level, String::new(), text) });
+                }
+                self.read = entries.last().map_or(self.sent, |last| last.entry.number);
+                found.extend(entries.iter().map(entry));
+            }
+            Err(error) => eprintln!("pacod-gate control: audit log: {error}"),
+        }
+        found
+    }
+
+    fn save(&mut self, service: &Service) {
+        self.sent = self.read;
+        // If this fails, some entries come twice after a restart.
+        let _ = service.store().write_json(&self.note, &self.sent);
+    }
+}
+
+fn entry(shown: &Shown) -> Message {
+    let level = if shown.entry.action == Action::Damaged { Severity::Error } else { Severity::Notice };
+    Message { time: shown.entry.time, event: Event::Audit, ..event("audit", level, String::new(), summary(shown)) }
 }
 
 /// Clients that asked for names on lists with an alert, and suspicious ones.

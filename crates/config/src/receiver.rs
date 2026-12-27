@@ -173,6 +173,10 @@ impl Config {
                     _ => {}
                 }
             }
+            if settings.audit && matches!(transport, Transport::Udp | Transport::Tcp) && !settings.private {
+                // Everybody on the way could read it, and change it.
+                return Err(wrong("the audit log leaves the own network only with tls:// or https://"));
+            }
             found.push(Checked { settings, level });
         }
         Ok(found)

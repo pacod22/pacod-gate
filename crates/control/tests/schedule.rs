@@ -3,8 +3,9 @@
 
 use std::fs;
 
-use pacod_gate_control::{Store, Updater};
+use pacod_gate_control::{Actor, Store, Updater};
 
+const BY: Actor = Actor::Schedule;
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 /// Sunday, 27 December 2026, 12:00 UTC.
@@ -22,7 +23,7 @@ fn updates_are_planned_made_up_for_and_repeated() {
             "[updates]\nlists = \"{when}\"\n[[upstream]]\nurl = \"udp://192.0.2.1\"\n[[list]]\nname = \"a\"\nurl = \"https://a.example\"\naction = \"block\"\n"
         )
     };
-    store.apply(&config("daily 03:00")).expect("applied");
+    store.apply(&config("daily 03:00"), &BY).expect("applied");
     let updater = Updater::new(&store, "unused");
     let after = |last: i64, failures: u32, now: i64, random: u64| {
         let text = format!("{{\"last\":{last},\"failures\":{failures}}}");
@@ -44,7 +45,7 @@ fn updates_are_planned_made_up_for_and_repeated() {
     assert_eq!(after(NOON, 40, NOON, 0), Some(6 * HOUR));
     assert_eq!(after(NOON - HOUR, 1, NOON, 0), Some(0));
 
-    store.apply(&config("off")).expect("applied");
+    store.apply(&config("off"), &BY).expect("applied");
     assert_eq!(after(0, 0, NOON, 0), None);
     fs::remove_dir_all(&place).expect("removed");
 }

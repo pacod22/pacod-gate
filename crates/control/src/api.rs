@@ -46,12 +46,15 @@ pub fn serve(listener: StdListener, service: Arc<Service>) -> io::Result<Infalli
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
+            // Who opened the connection, as the system says. Nobody can choose this.
+            let Ok(peer) = stream.peer_cred() else { continue };
+            let caller = Caller::Local { uid: peer.uid() };
             let service = service.clone();
             tokio::spawn(async move {
                 let _place = place;
                 let answer = service_fn(move |request| {
-                    let service = service.clone();
-                    async move { Ok::<_, Infallible>(answer(service, request).await) }
+                    let (service, caller) = (service.clone(), caller.clone());
+                    async move { Ok::<_, Infallible>(answer(service, caller, request).await) }
                 });
                 // Errors concern only this client, and it notices them itself.
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -65,8 +68,8 @@ pub fn serve(listener: StdListener, service: Arc<Service>) -> io::Result<Infalli
     })
 }
 
-async fn answer(service: Arc<Service>, request: Request<Incoming>) -> Response<Answer> {
-    match start(service, request).await {
+async fn answer(service: Arc<Service>, caller: Caller, request: Request<Incoming>) -> Response<Answer> {
+    match start(service, caller, request).await {
         Ok(response) => response,
         Err(failure) => failed(&failure),
     }
@@ -76,10 +79,10 @@ pub(crate) fn failed(failure: &Failure) -> Response<Answer> {
     respond(failure.status, "application/json", Answer::new(serde_json::to_vec(failure).unwrap_or_default()))
 }
 
-async fn start(service: Arc<Service>, request: Request<Incoming>) -> Result<Response<Answer>, Failure> {
+async fn start(service: Arc<Service>, caller: Caller, request: Request<Incoming>) -> Result<Response<Answer>, Failure> {
     let address = request.uri().path_and_query().map_or("/", |address| address.as_str());
     let call = Call::parse(request.method().as_str(), address)?;
-    carry_out(service, Caller::Local, call, request.into_body(), || true).await
+    carry_out(service, caller, call, request.into_body(), || true).await
 }
 
 /// Reads the body and carries the call out. The answer ends as soon as `goes_on` says no;
@@ -94,7 +97,7 @@ pub(crate) async fn carry_out(
     let kind = match call {
         Call::Config => "application/toml",
         Call::Metrics => "text/plain; version=0.0.4",
-        Call::Queries(_) => "application/x-ndjson",
+        Call::Queries(_) | Call::Audit { .. } => "application/x-ndjson",
         _ => "application/json",
     };
     let body = timeout(RECEIVE, collect(body, call.longest_body()));

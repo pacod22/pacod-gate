@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::secret::{Password, Totp};
+use crate::audit::{Action, Actor, Audit, Change};
 
 /// Longest file, in bytes.
 const MAX_FILE: u64 = 1 << 20;
@@ -76,13 +77,14 @@ impl std::fmt::Debug for User {
 #[derive(Debug)]
 pub(crate) struct Users {
     path: PathBuf,
+    pub audit: Audit,
     pub list: Vec<User>,
 }
 
 impl Users {
     /// Reads the file. A damaged one is an error and not the same as no users: otherwise anybody could
     /// become the first administrator.
-    pub(crate) fn load(directory: &Path) -> Result<Users, String> {
+    pub(crate) fn load(directory: &Path, audit: Audit) -> Result<Users, String> {
         let path = directory.join("users.json");
         let wrong = |what: String| format!("{}: {what}", path.display());
         let list = match File::open(&path) {
@@ -95,21 +97,47 @@ impl Users {
                 serde_json::from_slice(&text).map_err(|_| wrong("it is damaged".into()))?
             }
         };
-        Ok(Users { path, list })
+        Ok(Users { path, audit, list })
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&User> {
         self.list.iter().find(|user| user.name == name)
     }
 
-    /// Changes the users and writes the file. If anything fails, nothing has changed.
-    pub(crate) fn change<T>(&mut self, change: impl FnOnce(&mut Vec<User>) -> Result<T, String>) -> Result<T, String> {
+    /// Changes what nobody needs to know: the last code that was used. If anything fails, nothing has
+    /// changed.
+    pub(crate) fn note<T>(&mut self, change: impl FnOnce(&mut Vec<User>) -> Result<T, String>) -> Result<T, String> {
+        self.edit(None, change)
+    }
+
+    /// Changes the users, and writes down who did it and what it was. `about` contains nothing secret.
+    pub(crate) fn change(
+        &mut self,
+        by: &Actor,
+        about: String,
+        change: impl FnOnce(&mut Vec<User>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.edit(Some((by, about)), change)
+    }
+
+    fn edit<T>(
+        &mut self,
+        told: Option<(&Actor, String)>,
+        change: impl FnOnce(&mut Vec<User>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut list = self.list.clone();
         let result = change(&mut list)?;
         if list.len() > MAX_USERS {
             return Err(format!("at most {MAX_USERS} users are possible"));
         }
-        self.write(&list).map_err(|error| format!("{}: {error}", self.path.display()))?;
+        let write = || self.write(&list).map_err(|error| format!("{}: {error}", self.path.display()));
+        match told {
+            Some((by, about)) => {
+                let change = Change { action: Action::User, about, difference: String::new() };
+                self.audit.change(by, change, write)?;
+            }
+            None => write()?,
+        }
         self.list = list;
         Ok(result)
     }

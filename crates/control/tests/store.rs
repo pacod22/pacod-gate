@@ -5,9 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pacod_gate_control::{Access, Error, KEPT, Store};
+use pacod_gate_control::{Access, Actor, Error, KEPT, Store};
 use pacod_gate_policy::Policy;
 use pacod_gate_wire::Name;
+
+const BY: Actor = Actor::Local { uid: 0 };
 
 struct Place(PathBuf);
 
@@ -53,28 +55,28 @@ fn blocks(store: &Store, name: &str) -> bool {
 fn versions_come_and_go() {
     let place = Place::new();
     let store = place.store();
-    assert!(matches!(store.rollback(), Err(Error::NoVersion)));
-    assert_eq!(store.apply(&config("one.example")).expect("applied").version, 1);
-    assert!(matches!(store.rollback(), Err(Error::NoVersion)));
-    assert_eq!(store.apply(&config("two.example")).expect("applied").version, 2);
+    assert!(matches!(store.rollback(&BY), Err(Error::NoVersion)));
+    assert_eq!(store.apply(&config("one.example"), &BY).expect("applied").version, 1);
+    assert!(matches!(store.rollback(&BY), Err(Error::NoVersion)));
+    assert_eq!(store.apply(&config("two.example"), &BY).expect("applied").version, 2);
     assert!(blocks(&store, "two.example") && !blocks(&store, "one.example"));
-    assert_eq!(store.rollback().expect("possible").version, 1);
+    assert_eq!(store.rollback(&BY).expect("possible").version, 1);
     assert!(blocks(&store, "one.example"));
     assert_eq!(store.load().expect("sound").0.rule[0].matches, "one.example");
     // After a rollback, a new version gets a new number.
-    assert_eq!(store.apply(&config("three.example")).expect("applied").version, 3);
+    assert_eq!(store.apply(&config("three.example"), &BY).expect("applied").version, 3);
     for number in 4..12 {
-        store.apply(&config(&format!("n{number}.example"))).expect("applied");
+        store.apply(&config(&format!("n{number}.example")), &BY).expect("applied");
     }
     assert_eq!(place.versions().len(), KEPT);
-    assert_eq!(store.rollback().expect("possible").version, 10);
+    assert_eq!(store.rollback(&BY).expect("possible").version, 10);
 }
 
 #[test]
 fn a_faulty_file_never_becomes_active() {
     let place = Place::new();
     let store = place.store();
-    store.apply(&config("good.example")).expect("applied");
+    store.apply(&config("good.example"), &BY).expect("applied");
     let contradiction = config("a.example") + "[[rule]]\nmatch = \"a.example\"\naction = \"allow\"\n";
     let missing = config("a.example") + "[[list]]\nname = \"x\"\nurl = \"https://x.example\"\naction = \"block\"\n";
     for (text, expected) in [
@@ -85,7 +87,7 @@ fn a_faulty_file_never_becomes_active() {
         (&(config("a.example") + "password = \"x\""), "line 6"),
         (&missing, "list x: it is not loaded yet"),
     ] {
-        let error = store.apply(text).expect_err("refused").to_string();
+        let error = store.apply(text, &BY).expect_err("refused").to_string();
         assert!(error.contains(expected), "{error}");
         assert_eq!(store.active().expect("readable"), Some(1));
     }
@@ -103,7 +105,7 @@ fn lists_go_into_the_policy() {
     fs::write(store.list("ads"), "||ads.example^\n").expect("written");
     let text = config("x.example")
         + "[[list]]\nname = \"ads\"\nurl = \"https://x.example\"\naction = \"block\"\n[[group]]\nname = \"default\"\nlists = [\"ads\"]\n";
-    assert_eq!(store.apply(&text).expect("applied").checked.names, 2);
+    assert_eq!(store.apply(&text, &BY).expect("applied").checked.names, 2);
     assert!(blocks(&store, "a.ads.example"));
 }
 
@@ -112,31 +114,31 @@ fn lists_go_into_the_policy() {
 fn an_interrupted_change_does_no_harm() {
     let place = Place::new();
     let store = place.store();
-    store.apply(&config("one.example")).expect("applied");
-    store.apply(&config("two.example")).expect("applied");
+    store.apply(&config("one.example"), &BY).expect("applied");
+    store.apply(&config("two.example"), &BY).expect("applied");
     // Stopped while a version was written, and before the link was replaced.
     fs::create_dir(place.0.join("versions/.new-0123")).expect("created");
     fs::write(place.0.join("versions/.new-0123/policy"), "half").expect("written");
     std::os::unix::fs::symlink("versions/00000009", place.0.join("current.new")).expect("linked");
     assert!(blocks(&store, "two.example"));
-    assert_eq!(store.apply(&config("three.example")).expect("applied").version, 3);
+    assert_eq!(store.apply(&config("three.example"), &BY).expect("applied").version, 3);
     assert_eq!(place.versions(), ["00000001", "00000002", "00000003"]);
     // A damaged version is passed over.
     fs::write(place.0.join("versions/00000002/policy"), "damaged").expect("written");
-    assert_eq!(store.rollback().expect("possible").version, 1);
+    assert_eq!(store.rollback(&BY).expect("possible").version, 1);
 }
 
 #[test]
 fn only_one_change_at_a_time() {
     let place = Place::new();
     let store = place.store();
-    store.apply(&config("one.example")).expect("applied");
+    store.apply(&config("one.example"), &BY).expect("applied");
     let lock = fs::File::create(place.0.join("lock")).expect("opened");
     lock.lock().expect("locked");
-    assert!(matches!(store.apply(&config("two.example")), Err(Error::Busy)));
-    assert!(matches!(store.rollback(), Err(Error::Busy)));
+    assert!(matches!(store.apply(&config("two.example"), &BY), Err(Error::Busy)));
+    assert!(matches!(store.rollback(&BY), Err(Error::Busy)));
     lock.unlock().expect("unlocked");
-    store.apply(&config("two.example")).expect("applied");
+    store.apply(&config("two.example"), &BY).expect("applied");
 }
 
 /// Something that listens in place of the DNS process, and what it was asked.
@@ -161,14 +163,14 @@ fn fake_dns(store: &Store, reply: &'static str) -> std::sync::mpsc::Receiver<Str
 fn a_version_that_dns_refuses_never_becomes_active() {
     let place = Place::new();
     let store = place.store();
-    store.apply(&config("one.example")).expect("applied");
-    store.apply(&config("two.example")).expect("applied");
+    store.apply(&config("one.example"), &BY).expect("applied");
+    store.apply(&config("two.example"), &BY).expect("applied");
     let asked = fake_dns(&store, "{\"Err\":\"too tired\"}");
-    let error = store.apply(&config("three.example")).expect_err("refused").to_string();
+    let error = store.apply(&config("three.example"), &BY).expect_err("refused").to_string();
     assert_eq!(error, "the DNS process has refused: too tired; nothing was changed");
     assert_eq!(asked.recv().expect("asked"), "{\"command\":\"activate\",\"version\":3}");
     assert_eq!((store.active().expect("readable"), store.versions().expect("readable")), (Some(2), vec![1, 2]));
-    assert!(store.rollback().is_err());
+    assert!(store.rollback(&BY).is_err());
     assert_eq!(store.active().expect("readable"), Some(2));
     assert_eq!(asked.recv().expect("asked"), "{\"command\":\"activate\",\"version\":1}");
 }
@@ -178,9 +180,9 @@ fn a_version_that_dns_refuses_never_becomes_active() {
 fn a_version_stays_if_dns_does_not_answer_properly() {
     let place = Place::new();
     let store = place.store();
-    store.apply(&config("one.example")).expect("applied");
+    store.apply(&config("one.example"), &BY).expect("applied");
     let _asked = fake_dns(&store, "");
-    assert!(matches!(store.apply(&config("two.example")), Err(Error::Dns(_))));
+    assert!(matches!(store.apply(&config("two.example"), &BY), Err(Error::Dns(_))));
     assert_eq!((store.active().expect("readable"), store.versions().expect("readable")), (Some(1), vec![1, 2]));
 }
 
@@ -188,11 +190,11 @@ fn a_version_stays_if_dns_does_not_answer_properly() {
 fn a_link_that_cannot_be_replaced_brings_the_old_version_back() {
     let place = Place::new();
     let store = place.store();
-    store.apply(&config("one.example")).expect("applied");
+    store.apply(&config("one.example"), &BY).expect("applied");
     let asked = fake_dns(&store, "{\"Ok\":{\"restart\":[]}}");
     // Something in the way that is no file.
     fs::create_dir(place.0.join("current.new")).expect("created");
-    assert!(matches!(store.apply(&config("two.example")), Err(Error::Io(..))));
+    assert!(matches!(store.apply(&config("two.example"), &BY), Err(Error::Io(..))));
     assert_eq!(store.active().expect("readable"), Some(1));
     for version in [2, 1] {
         let line = asked.recv().expect("asked");

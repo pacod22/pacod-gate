@@ -132,6 +132,9 @@ fn an_account_is_linked_with_a_code_and_logs_in() {
     let me = gate.send("GET", "/v1/session", Some(&session), "");
     assert_eq!(me.body, "{\"user\":\"admin\",\"role\":\"administrator\"}");
     assert_eq!(gate.command(&["user", "list"]), "admin: administrator, only single sign-on\n");
+    let audit = gate.command(&["audit"]);
+    let entry = "user admin: user: new user admin, role administrator, with single sign-on: account s-1 at https://";
+    assert!(audit.contains(entry), "{audit}");
     // Neither the answer nor the code counts again.
     assert_eq!(come_back(&gate, &back, &begun.cookie).status, 403);
     assert_eq!(gate.send("POST", "/v1/oidc/start", None, &format!("{{\"code\":\"{code}\"}}")).status, 401);

@@ -11,6 +11,7 @@
 5. A failure of an upstream server counts for one minute, also if it is over at once. This is the alert that work package 4.1 asks for.
 6. `alert = "notice" | "warning" | "error"` in a `[[list]]` tells receivers when a client asks for a name on it: once an hour for each client and list. This is the alert level of PLAN.md for threat lists.
 7. `queries = true` also sends the query log to a syslog server. The log files are the buffer, so nothing is held in memory for a receiver that cannot be reached, and nothing arrives that the log level hides. The log goes over `udp://` and `tcp://` only with `private = true`, because everybody on the way could read it.
+   `audit = true` sends the audit log in the same way; see 0033.
 8. The addresses of receivers are looked up and checked as for lists (0017). A redirect of a webhook is an error.
 9. The address of a webhook often is a secret. `url_file` and `token_file` name files that the user `pacod-gate` can read. `check` warns if an address in the configuration looks like a secret. Errors, `status` and the log never contain address or token.
 10. `pacod-gate test-alert` sends a message to every receiver and shows the results.

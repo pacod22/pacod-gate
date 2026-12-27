@@ -4,56 +4,14 @@
 mod common;
 
 use std::fs;
-use std::io::Read;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::role::{BLOCKED, CONTROL, Role, SERVER, ask, client, dns, query, receive};
+use common::syslog::{local, receiver, syslog, wait_for};
 use common::{World, answer, list, text};
-
-/// A syslog server for TCP. Returns its port and what it has received.
-fn syslog(listener: TcpListener) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let port = listener.local_addr().expect("an address").port();
-    let received: Arc<Mutex<Vec<String>>> = Arc::default();
-    let seen = received.clone();
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut text = String::new();
-            stream.read_to_string(&mut text).expect("text");
-            let mut rest = &text[..];
-            // Each message has its length before it.
-            while let Some((length, more)) = rest.split_once(' ') {
-                let (message, more) = more.split_at(length.parse().expect("a length"));
-                seen.lock().expect("no panic").push(message.to_string());
-                rest = more;
-            }
-        }
-    });
-    (port, received)
-}
-
-fn local() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").expect("a socket")
-}
-
-/// Waits for a message that contains this text.
-fn wait_for(received: &Mutex<Vec<String>>, what: &str, longest: u64) -> String {
-    let end = Instant::now() + Duration::from_secs(longest);
-    loop {
-        let found = received.lock().expect("no panic").iter().find(|message| message.contains(what)).cloned();
-        if let Some(found) = found {
-            return found;
-        }
-        assert!(Instant::now() < end, "{what:?} is missing in {:?}", received.lock().expect("no panic"));
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn receiver(name: &str, url: &str, more: &str) -> String {
-    format!("[[receiver]]\nname = \"{name}\"\nurl = \"{url}\"\nprivate = true\n{more}\n")
-}
 
 #[test]
 fn a_problem_is_told_when_it_begins_and_when_it_ends() {

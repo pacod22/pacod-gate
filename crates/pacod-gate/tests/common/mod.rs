@@ -3,6 +3,7 @@
 
 pub mod gate;
 pub mod role;
+pub mod syslog;
 
 use std::collections::HashMap;
 use std::fs;

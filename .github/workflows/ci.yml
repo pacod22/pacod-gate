@@ -67,6 +67,10 @@ jobs:
         run: ./dist/pacod-gate-"$TARGET" --version
       - name: Separate users
         run: docker run --rm -v "$PWD:/src:ro" debian:13-slim sh /src/packaging/tests/users.sh "/src/dist/pacod-gate-$TARGET"
+      - name: Full disk
+        run: >
+          docker run --rm --tmpfs /small:size=8m -v "$PWD:/src:ro" debian:13-slim
+          sh /src/packaging/tests/full-disk.sh "/src/dist/pacod-gate-$TARGET" /small
       - name: Firewall rules against other DNS servers
         run: >
           docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined

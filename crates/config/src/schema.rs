@@ -390,6 +390,9 @@ pub struct Receiver {
     /// It also gets the query log; only syslog.
     #[serde(default)]
     pub queries: bool,
+    /// It also gets the audit log, without the differences. So nobody can remove an entry unnoticed.
+    #[serde(default)]
+    pub audit: bool,
 }
 
 impl Config {

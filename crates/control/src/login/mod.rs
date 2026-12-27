@@ -22,6 +22,7 @@ use secret::{Password, Totp, equal, hash_of, hex, random};
 pub use users::Role;
 use users::{Link, User, Users, is_name};
 
+use crate::audit::{Action, Actor, Audit, Change};
 use crate::oidc::{Endpoints, Exchange, Identity, base64};
 use crate::update::now;
 
@@ -52,7 +53,10 @@ pub(crate) fn fingerprint(certificate: &[u8]) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caller {
     /// Somebody on this machine with access to the socket of `control`, which is the administrator.
-    Local,
+    Local {
+        /// The number of the user in the system.
+        uid: u32,
+    },
     /// Somebody who has logged in.
     User {
         /// The name.
@@ -62,6 +66,15 @@ pub enum Caller {
         /// The login was a moment ago.
         recent: bool,
     },
+}
+
+impl From<&Caller> for Actor {
+    fn from(caller: &Caller) -> Actor {
+        match caller {
+            Caller::Local { uid } => Actor::Local { uid: *uid },
+            Caller::User { name, .. } => Actor::User { name: name.clone() },
+        }
+    }
 }
 
 /// Why somebody is not let in.
@@ -170,8 +183,8 @@ impl std::fmt::Debug for Logins {
 
 impl Logins {
     /// Reads the users in this directory.
-    pub(crate) fn open(directory: &Path) -> Result<Logins, String> {
-        let users = Users::load(directory)?;
+    pub(crate) fn open(directory: &Path, audit: Audit) -> Result<Logins, String> {
+        let users = Users::load(directory, audit)?;
         let inner = Inner {
             users,
             sessions: HashMap::new(),
@@ -194,7 +207,7 @@ impl Logins {
 
     /// Makes a code with which this user can choose a new password. A new user is stored only then;
     /// for a known one, another role counts at once and ends all sessions.
-    pub(crate) fn invite(&self, name: &str, role: Option<Role>) -> Result<String, String> {
+    pub(crate) fn invite(&self, by: &Actor, name: &str, role: Option<Role>) -> Result<String, String> {
         if !is_name(name) {
             return Err("a name consists of 1 to 64 of the characters a-z, 0-9, . - _ and @".into());
         }
@@ -205,22 +218,31 @@ impl Logins {
             (None, Some(user)) => user.role,
             (None, None) => return Err(format!("there is no user {name}; for a new one, a role is needed")),
         };
-        if inner.users.get(name).is_some_and(|user| user.role != role) {
-            inner.users.change(|list| {
+        let (code, totp) = (hex(&random::<16>()?), Totp::new()?);
+        inner.codes.retain(|other| other.until > clock && other.user != name);
+        if inner.codes.len() >= CODES {
+            return Err("there are too many codes that nobody has used".into());
+        }
+        let old = inner.users.get(name).map(|user| user.role);
+        let about = match old {
+            None => format!("a code for the new user {name}, role {}", role.word()),
+            Some(old) if old == role => format!("a code for user {name}"),
+            Some(old) => format!("a code for user {name}, and role {} instead of {}", role.word(), old.word()),
+        };
+        if old.is_some_and(|old| old != role) {
+            inner.users.change(by, about, |list| {
                 for user in list.iter_mut().filter(|user| user.name == name) {
                     user.role = role;
                     user.generation += 1;
                 }
                 Ok(())
             })?;
-        }
-        let code = hex(&random::<16>()?);
-        inner.codes.retain(|other| other.until > clock && other.user != name);
-        if inner.codes.len() >= CODES {
-            return Err("there are too many codes that nobody has used".into());
+        } else {
+            let change = Change { action: Action::User, about, difference: String::new() };
+            inner.users.audit.write(by, change)?;
         }
         let (hash, user, until) = (hash_of(&code), name.into(), clock + CODE);
-        inner.codes.push(Code { hash, user, role, until, totp: Totp::new()? });
+        inner.codes.push(Code { hash, user, role, until, totp });
         Ok(code)
     }
 
@@ -251,7 +273,15 @@ impl Logins {
             list.push(User { name: name.clone(), role, password, totp, link: None, generation });
             Ok(())
         };
-        inner.users.change(change).map_err(Refused::Because)?;
+        let about = match inner.users.get(&name) {
+            None => format!("new user {name}, role {}, with password and second factor", role.word()),
+            Some(User { link: Some(_), .. }) => {
+                format!("new password and second factor for user {name}; single sign-on does not work any more")
+            }
+            Some(_) => format!("new password and second factor for user {name}"),
+        };
+        let by = Actor::User { name: name.clone() };
+        inner.users.change(&by, about, change).map_err(Refused::Because)?;
         inner.begin(&name, self.clock()).map_err(Refused::Because)
     }
 
@@ -275,7 +305,7 @@ impl Logins {
             return Err(Refused::Wrong);
         }
         let mut inner = self.lock();
-        let right = inner.users.change(|list| {
+        let right = inner.users.note(|list| {
             let user = list.iter_mut().find(|user| user.name == name && Some(user.generation) == generation);
             let totp = user.and_then(|user| user.totp.as_mut()).ok_or("")?;
             // Written down, so that a code does not count again after a restart.
@@ -409,7 +439,13 @@ impl Logins {
                     }
                     Ok(())
                 };
-                inner.users.change(change).map_err(Refused::Because)?;
+                let about = match inner.users.get(&name) {
+                    None => format!("new user {name}, role {}, with single sign-on", role.word()),
+                    Some(_) => format!("single sign-on for user {name}"),
+                };
+                let about = format!("{about}: account {} at {}", link.subject, link.issuer);
+                let by = Actor::User { name: name.clone() };
+                inner.users.change(&by, about, change).map_err(Refused::Because)?;
                 inner.codes.remove(at);
                 name
             }
@@ -434,12 +470,12 @@ impl Logins {
     }
 
     /// Removes a user with all sessions and codes.
-    pub(crate) fn remove(&self, name: &str) -> Result<(), String> {
+    pub(crate) fn remove(&self, by: &Actor, name: &str) -> Result<(), String> {
         let mut inner = self.lock();
-        inner.users.change(|list| {
-            let before = list.len();
+        let role = inner.users.get(name).map(|user| user.role).ok_or_else(|| format!("there is no user {name}"))?;
+        inner.users.change(by, format!("user {name} with the role {} was removed", role.word()), |list| {
             list.retain(|user| user.name != name);
-            if list.len() == before { Err(format!("there is no user {name}")) } else { Ok(()) }
+            Ok(())
         })?;
         inner.codes.retain(|code| code.user != name);
         inner.sessions.retain(|_, session| session.user != name);
@@ -501,6 +537,7 @@ impl Inner {
 mod tests {
     use super::*;
 
+    const LOCAL: Actor = Actor::Local { uid: 0 };
     const ONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
     const OTHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
 
@@ -508,12 +545,12 @@ mod tests {
         let place = std::env::temp_dir().join(format!("pacod-gate-login-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&place);
         std::fs::create_dir_all(&place).expect("a directory");
-        (Logins::open(&place).expect("no users"), place)
+        (Logins::open(&place, Audit::new(&place)).expect("no users"), place)
     }
 
     /// Chooses a password with a code. Returns the cookie.
     fn set_up(logins: &Logins, name: &str, role: Role) -> String {
-        let code = logins.invite(name, Some(role)).expect("a code");
+        let code = logins.invite(&LOCAL, name, Some(role)).expect("a code");
         let totp = {
             let inner = logins.lock();
             let totp = &inner.codes.iter().find(|code| code.user == name).expect("stored").totp;
@@ -525,7 +562,7 @@ mod tests {
     #[test]
     fn strangers_cannot_block_the_first_setup() {
         let (logins, place) = logins("block");
-        let code = logins.invite("a", Some(Role::Administrator)).expect("a code");
+        let code = logins.invite(&LOCAL, "a", Some(Role::Administrator)).expect("a code");
         for _ in 0..10 {
             let _ = logins.login(ONE, "NOT A NAME", "x", "0");
             let _ = logins.invitation(ONE, "wrong");
@@ -541,12 +578,12 @@ mod tests {
         let session = set_up(&logins, "a", Role::Administrator);
         assert!(logins.is_valid(&session) && !logins.is_valid("x"));
         // Another role counts at once.
-        logins.invite("a", Some(Role::Viewer)).expect("a code");
+        logins.invite(&LOCAL, "a", Some(Role::Viewer)).expect("a code");
         assert!(!logins.is_valid(&session));
         assert_eq!(logins.accounts()[0].role, Role::Viewer);
         let session = set_up(&logins, "a", Role::Viewer);
         // A new code alone changes nothing: it could be a mistake.
-        logins.invite("a", None).expect("a code");
+        logins.invite(&LOCAL, "a", None).expect("a code");
         assert!(logins.is_valid(&session));
         let change = |begun, used| {
             for session in logins.lock().sessions.values_mut() {
@@ -561,7 +598,7 @@ mod tests {
         change(0, -IDLE);
         assert!(!logins.is_valid(&session));
         let session = set_up(&logins, "a", Role::Viewer);
-        logins.remove("a").expect("removed");
+        logins.remove(&LOCAL, "a").expect("removed");
         assert!(!logins.is_valid(&session) && logins.accounts().is_empty());
         let _ = std::fs::remove_dir_all(place);
     }
@@ -570,7 +607,7 @@ mod tests {
     fn a_damaged_file_does_not_let_anybody_in() {
         let (_, place) = logins("damaged");
         std::fs::write(place.join("users.json"), "[{").expect("written");
-        assert!(Logins::open(&place).is_err());
+        assert!(Logins::open(&place, Audit::new(&place)).is_err());
         let _ = std::fs::remove_dir_all(place);
     }
 }

@@ -42,6 +42,9 @@ if pacod-gate status | grep 'without protection'; then fail "a protection is mis
 pacod-gate apply /root/config.toml | grep -q 'version 2 is active' || fail "no change through control"
 pacod-gate explain blocked.example --client 127.0.0.1 | grep -q 'blocked by rule 1' || fail "not blocked"
 [ -z "$(find $root -user root)" ] || fail "files of root in the store"
+# Root has made both changes: one without `control`, one with it.
+[ "$(pacod-gate audit | grep -c 'command line (uid 0): apply')" = 2 ] || fail "the audit log does not name root"
+as_dns cat $root/control/audit/head > /dev/null 2>&1 && fail "dns can read the audit log"
 
 # What an intruder in the DNS process could try. Without the protection of the program: only the
 # users count here.

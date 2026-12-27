@@ -180,7 +180,7 @@ pub(crate) fn secret(path: &Path) -> Result<String, String> {
 /// The line that people read.
 fn sentence(message: &Message) -> String {
     match message.event {
-        Event::Problem | Event::Event | Event::Query | Event::Test => message.text.clone(),
+        Event::Problem | Event::Event | Event::Query | Event::Audit | Event::Test => message.text.clone(),
         Event::Resolved => format!("resolved: {}", message.text),
     }
 }

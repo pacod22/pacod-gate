@@ -290,7 +290,9 @@ impl Service {
         let certificate = certificate(&self.store().api_tls(), wanted)?;
         let logins = match logins {
             Some(logins) => logins.clone(),
-            None => logins.insert(Arc::new(Logins::open(&self.store().root().join("control"))?)).clone(),
+            None => logins
+                .insert(Arc::new(Logins::open(&self.store().root().join("control"), self.store().audit())?))
+                .clone(),
         };
         let listen = |address: &SocketAddr| {
             let listener = pacod_gate_sys::socket::listen(*address);

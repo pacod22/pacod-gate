@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::gate::{Gate, NAME, PASSWORD, Person, config, cookie, start, totp};
 use common::role::{CONTROL, Role};
 use common::{World, text};
-use pacod_gate_control::{Call, Caller, Role as Right, Search};
+use pacod_gate_control::{Call, Caller, Firewall, Role as Right, Search};
 use pacod_gate_wire::Name;
 
 /// Every call, with a body where it needs one, and who may use it. The number has no default case, so
@@ -41,6 +41,8 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::Users, Right::Administrator),
         (Call::Invite { name: "new".into(), role: Some(Right::Viewer) }, Right::Administrator),
         (Call::RemoveUser { name: "nobody".into() }, Right::Administrator),
+        (Call::Audit { before: None, limit: 5, known: None }, Right::Administrator),
+        (Call::AcceptAudit, Right::Administrator),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -59,8 +61,12 @@ fn calls() -> Vec<(Call, Right)> {
         Call::Users => 13,
         Call::Invite { .. } => 14,
         Call::RemoveUser { .. } => 15,
+        Call::Audit { .. } => 16,
+        Call::AcceptAudit => 17,
+        // Not even for administrators in the network; see below.
+        Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..16), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..18), "a call is missing");
     calls
 }
 
@@ -87,6 +93,12 @@ fn every_call_with_every_role() {
                 assert_eq!(reply.status, 403);
             }
         }
+    }
+    // Only the command line knows what happens to the firewall.
+    let (method, path) = Call::NoteFirewall(Firewall::Activate).address();
+    assert_eq!(gate.send(method, &path, None, "").status, 401);
+    for (_, person) in &people {
+        assert_eq!(gate.send(method, &path, Some(&person.cookie), "").status, 403);
     }
     // What is no call says nothing to strangers either.
     assert_eq!(gate.send("GET", "/v1/other", None, "").status, 401);
@@ -224,9 +236,9 @@ fn a_live_view_ends_with_the_user_and_strangers_do_not_lock_out_the_administrato
 fn only_a_new_login_may_change_users() {
     for (call, _) in calls() {
         let old = Caller::User { name: "admin".into(), role: Right::Administrator, recent: false };
-        let changes_users = matches!(call, Call::Invite { .. } | Call::RemoveUser { .. });
-        assert_eq!(call.permit(&old).err().map(|failure| failure.status), changes_users.then_some(403), "{call:?}");
-        assert!(call.permit(&Caller::Local).is_ok());
+        let needs_new = matches!(call, Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit);
+        assert_eq!(call.permit(&old).err().map(|failure| failure.status), needs_new.then_some(403), "{call:?}");
+        assert!(call.permit(&Caller::Local { uid: 0 }).is_ok());
     }
 }
 

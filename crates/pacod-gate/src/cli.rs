@@ -6,9 +6,9 @@ use std::net::IpAddr;
 
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
-    Account, Activated, Applied, Call, Caller, Checked, Explained, Failure, Finding, Invited, Line, MAX_LINES,
-    MAX_PAUSE, Outcome, Role, RolledBack, Search, Service, Status, Store, Tested, Updated, date, is_running, printable,
-    request,
+    Account, Activated, Applied, Audited, Call, Caller, Checked, Explained, Failure, Finding, Firewall, Invited, Line,
+    MAX_ENTRIES, MAX_LINES, MAX_PAUSE, Outcome, Role, RolledBack, Search, Service, Shown, Status, Store, Tested,
+    Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -49,6 +49,19 @@ impl Command {
                 let role = options.read("--role", Role::parse)?;
                 options.end(Call::Invite { name: name.to_string(), role })?
             }
+            ("audit", ["accept"]) => Command::Call(Call::AcceptAudit),
+            ("audit", options) => {
+                let mut options = Options::parse(options, &[])?;
+                let known = options.read("--known", |text| {
+                    let (number, hash) = text.split_once(':')?;
+                    let good = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+                    good.then(|| Some((number.parse().ok()?, hash.to_ascii_lowercase())))?
+                })?;
+                let limit = options.read("--limit", |text| text.parse().ok().filter(|limit| *limit <= MAX_ENTRIES))?;
+                options.end(Call::Audit { before: None, limit: limit.unwrap_or(20), known })?
+            }
+            // Only for `firewall`, which starts it.
+            ("note-firewall", [what]) => Command::Call(Call::NoteFirewall(Firewall::parse(what)?)),
             ("findings", []) => Command::Call(Call::Findings),
             ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
@@ -197,6 +210,7 @@ fn run_as((user, group): (u32, u32), command: &Command, words: &[&str], store: &
         Command::Call(_) | Command::Firewall(_) => None,
     };
     process.args(words).arg("--state").arg(store.root()).current_dir("/").uid(user).gid(group);
+    process.env(BY, user::effective().to_string());
     process.stdin(if content.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut process = process.spawn()?;
     if let (Some(mut stdin), Some(content)) = (process.stdin.take(), content) {
@@ -294,16 +308,32 @@ fn show(service: &Service, call: &Call) -> Finished {
                 invited.fingerprint
             ))
         }
+        Call::Audit { .. } => show_audit(service, call),
+        Call::NoteFirewall(_) => Ok(ask(service, call, Vec::new())?),
+        Call::AcceptAudit => {
+            let problems: Vec<String> = ask(service, call, Vec::new())?;
+            let line = |problem: &String| format!("seen: {}\n", printable(problem));
+            let text: String = problems.iter().map(line).collect();
+            say(if problems.is_empty() { "the audit log has no problems\n" } else { &text })
+        }
         // The command line has no command for the others.
         _ => Err("this call has no command".into()),
     }
+}
+
+/// Tells a process under another user who has started it. Whoever could lie here is that user, and can
+/// write the audit log anyway.
+const BY: &str = "PACOD_GATE_BY";
+
+fn asking() -> u32 {
+    std::env::var(BY).ok().and_then(|uid| uid.parse().ok()).unwrap_or_else(user::effective)
 }
 
 /// Lets `control` carry out a call, or does it here if `control` is not running.
 fn send(service: &Service, call: &Call, body: Vec<u8>, out: &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), Failure> {
     match request(&service.store().api_socket(), call, body.clone(), out) {
         Some(result) => result,
-        None => service.call(&Caller::Local, call.clone(), &body, out),
+        None => service.call(&Caller::Local { uid: asking() }, call.clone(), &body, out),
     }
 }
 
@@ -314,6 +344,33 @@ fn ask<T: DeserializeOwned>(service: &Service, call: &Call, body: Vec<u8>) -> Re
         true
     })?;
     Ok(serde_json::from_slice(&answer)?)
+}
+
+fn show_audit(service: &Service, call: &Call) -> Finished {
+    let mut answer = Vec::new();
+    send(service, call, Vec::new(), &mut |part| {
+        answer.extend(part);
+        true
+    })?;
+    let mut lines = answer.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+    let state: Audited = serde_json::from_slice(lines.next().unwrap_or_default())?;
+    for line in lines {
+        let Shown { entry, .. } = serde_json::from_slice(line)?;
+        let (at, by, about) = (time(entry.time.div_euclid(1000)), entry.by.to_string(), printable(&entry.about));
+        say(&format!("{}  {at}  {}: {}: {about}\n", entry.number, printable(&by), entry.action.word()))?;
+        for line in entry.difference.lines() {
+            say(&format!("    {}\n", printable(line)))?;
+        }
+    }
+    if state.number > 0 {
+        say(&format!("last entry: {}:{}\n", state.number, printable(&state.hash)))?;
+    } else {
+        say("there is no entry yet\n")?;
+    }
+    for problem in &state.problems {
+        eprintln!("problem: {}", printable(problem));
+    }
+    if state.problems.is_empty() { Ok(()) } else { Err("the audit log was changed or is damaged".into()) }
 }
 
 /// Unlike `print!`, does not panic when the reader has closed the pipe.

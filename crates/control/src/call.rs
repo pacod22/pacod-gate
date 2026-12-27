@@ -8,6 +8,7 @@ use pacod_gate_qlog::Status;
 use pacod_gate_wire::Name;
 
 use crate::answers::Failure;
+use crate::audit::MAX_ENTRIES;
 use crate::link::MAX_PAUSE;
 use crate::login::{Caller, Role};
 
@@ -68,6 +69,19 @@ pub enum Call {
         /// The name.
         name: String,
     },
+    /// `GET /v1/audit`: who changed what, and whether the log is complete.
+    Audit {
+        /// Only entries before this number.
+        before: Option<u64>,
+        /// The latest ones, up to this number.
+        limit: usize,
+        /// Number and hash of an entry that somebody has noted elsewhere.
+        known: Option<(u64, String)>,
+    },
+    /// `POST /v1/audit/accept`: somebody has seen the problems of the audit log.
+    AcceptAudit,
+    /// `POST /v1/firewall/note`: the administrator changes the firewall, which `control` cannot do.
+    NoteFirewall(Firewall),
     /// `GET /v1/status`
     Status,
     /// `POST /v1/alerts/test`: sends a message to every receiver.
@@ -79,6 +93,35 @@ pub enum Call {
     },
     /// `GET /metrics`
     Metrics,
+}
+
+/// What the administrator does with the firewall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firewall {
+    /// It gets the rules.
+    Activate,
+    /// They go.
+    Remove,
+    /// That did not work.
+    Failed,
+}
+
+impl Firewall {
+    /// Reads the word for it.
+    pub fn parse(text: &str) -> Option<Firewall> {
+        Firewall::ALL.into_iter().find(|what| what.word() == text)
+    }
+
+    const ALL: [Firewall; 3] = [Firewall::Activate, Firewall::Remove, Firewall::Failed];
+
+    /// The word for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Firewall::Activate => "activate",
+            Firewall::Remove => "remove",
+            Firewall::Failed => "failed",
+        }
+    }
 }
 
 /// Which lines of the query log.
@@ -141,6 +184,21 @@ impl Call {
             ("POST", "/v1/users/code") => {
                 Call::Invite { name: parameters.needed("name")?, role: parameters.read("role", Role::parse)? }
             }
+            ("GET", "/v1/audit") => {
+                let limit = parameters.read("limit", |text| number(text).filter(|limit| *limit <= MAX_ENTRIES))?;
+                let (at, hash) = (parameters.read("number", number)?, parameters.read("hash", hash)?);
+                let known = match (at, hash) {
+                    (Some(at), Some(hash)) => Some((at as u64, hash)),
+                    (None, None) => None,
+                    _ => return Err(Failure::new(400, "number and hash belong together")),
+                };
+                let before = parameters.read("before", number)?.map(|before| before as u64);
+                Call::Audit { before, limit: limit.unwrap_or(100), known }
+            }
+            ("POST", "/v1/audit/accept") => Call::AcceptAudit,
+            ("POST", "/v1/firewall/note") => {
+                Call::NoteFirewall(parameters.read("what", Firewall::parse)?.ok_or_else(|| missing("what"))?)
+            }
             ("GET", "/v1/status") => Call::Status,
             ("POST", "/v1/alerts/test") => Call::TestAlert,
             ("GET", "/v1/statistics") => {
@@ -150,7 +208,7 @@ impl Call {
             ("GET", "/metrics") => Call::Metrics,
             (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
-            | (_, "/v1/users" | "/v1/users/code")
+            | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
             | (_, "/metrics") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
@@ -171,11 +229,17 @@ impl Call {
             // It contains addresses of lists and webhooks. Whoever changes it decides where this
             // gateway connects to.
             Call::Config | Call::Check | Call::Apply | Call::Rollback => (Role::Administrator, false),
-            Call::Users => (Role::Administrator, false),
-            Call::Invite { .. } | Call::RemoveUser { .. } => (Role::Administrator, true),
+            // It contains the differences of configurations.
+            Call::Users | Call::Audit { .. } => (Role::Administrator, false),
+            Call::Invite { .. } | Call::RemoveUser { .. } | Call::AcceptAudit => (Role::Administrator, true),
+            Call::NoteFirewall(_) => {
+                let local = matches!(caller, Caller::Local { .. });
+                let what = "only the command line on the machine changes the firewall";
+                return if local { Ok(()) } else { Err(Failure::new(403, what)) };
+            }
         };
         match caller {
-            Caller::Local => Ok(()),
+            Caller::Local { .. } => Ok(()),
             Caller::User { role, .. } if *role < needed => {
                 Err(Failure::new(403, format!("this needs the role {}", needed.word())))
             }
@@ -239,6 +303,22 @@ impl Call {
                 out.add("name", name);
                 method
             }
+            Call::Audit { before, limit, known } => {
+                let method = out.path("GET", "/v1/audit");
+                out.option("before", before.map(|before| before.to_string()).as_deref());
+                out.add("limit", &limit.to_string());
+                if let Some((number, hash)) = known {
+                    out.add("number", &number.to_string());
+                    out.add("hash", hash);
+                }
+                method
+            }
+            Call::AcceptAudit => out.path("POST", "/v1/audit/accept"),
+            Call::NoteFirewall(what) => {
+                let method = out.path("POST", "/v1/firewall/note");
+                out.add("what", what.word());
+                method
+            }
             Call::Status => out.path("GET", "/v1/status"),
             Call::TestAlert => out.path("POST", "/v1/alerts/test"),
             Call::Statistics { count } => {
@@ -266,6 +346,12 @@ fn address(text: &str) -> Option<IpAddr> {
 
 fn number(text: &str) -> Option<usize> {
     text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.parse().ok())?
+}
+
+/// SHA-256 in lower case, as it is shown.
+fn hash(text: &str) -> Option<String> {
+    let good = text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    good.then(|| text.into())
 }
 
 fn status(text: &str) -> Option<Status> {
@@ -394,6 +480,11 @@ mod tests {
             Call::Pause { group: None, minutes: 0 },
             Call::Queries(search),
             Call::Queries(Search { follow: true, limit: 0, ..Search::default() }),
+            Call::Audit { before: None, limit: 7, known: None },
+            Call::Audit { before: Some(9), limit: 1000, known: Some((5, "0a".repeat(32))) },
+            Call::AcceptAudit,
+            Call::NoteFirewall(Firewall::Activate),
+            Call::NoteFirewall(Firewall::Failed),
             Call::Status,
             Call::Statistics { count: 3 },
             Call::Metrics,
@@ -422,6 +513,12 @@ mod tests {
             ("GET", "/v1/queries?limit=10001", 400),
             ("GET", "/v1/queries?status=x", 400),
             ("GET", "/v1/queries?follow=perhaps", 400),
+            ("GET", "/v1/audit?limit=1001", 400),
+            ("GET", "/v1/audit?number=5", 400),
+            ("GET", "/v1/audit?number=5&hash=0A", 400),
+            ("GET", "/v1/audit/accept", 405),
+            ("POST", "/v1/firewall/note", 400),
+            ("POST", "/v1/firewall/note?what=nothing", 400),
         ] {
             assert_eq!(Call::parse(method, address).map_err(|failure| failure.status), Err(status), "{address}");
         }

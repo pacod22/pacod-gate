@@ -14,6 +14,7 @@ use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::Actor;
 use crate::fetch::{Fetched, Marks, Order};
 use crate::store::{Applied, Error, MAX_LIST, Store, lock};
 
@@ -98,7 +99,7 @@ impl<'a> Updater<'a> {
     }
 
     /// Checks a configuration, loads the lists that it needs and that are not there, and applies it.
-    pub fn apply(&self, text: &str) -> Result<Applied, Error> {
+    pub fn apply(&self, text: &str, by: &Actor) -> Result<Applied, Error> {
         let config = Config::parse(text).map_err(Error::Config)?;
         let missing = |list: &&List| self.store.copy(&list.name).is_none_or(|copy| copy.url != list.url);
         let missing: Vec<&List> = config.list.iter().filter(missing).collect();
@@ -111,26 +112,34 @@ impl<'a> Updater<'a> {
                 }
             }
         }
-        self.store.apply(text)
+        self.store.apply(text, by)
     }
 
     /// Loads all lists of the active configuration. If one is new, a new version is made. A list that
     /// fails changes nothing for the others. `confirmed` accepts a large change.
-    pub fn update(&self, confirmed: bool) -> Result<Updated, Error> {
+    pub fn update(&self, confirmed: bool, by: &Actor) -> Result<Updated, Error> {
         let _lock = self.lock()?;
         let (config, _) = self.store.load()?;
         let before = self.attempts();
         self.note(&Attempts { last: now(), failures: before.failures.saturating_add(1) })?;
         let mut updated = Updated { lists: Vec::new(), applied: None };
         let mut failed = false;
+        let mut changes = String::new();
         for list in &config.list {
+            let old = self.store.copy(&list.name).map_or(0, |copy| copy.names);
             let outcome = self.load(&config, list, confirmed);
+            if let Outcome::New(copy) = &outcome {
+                changes += &format!("-list {}: {old} names\n+list {}: {} names\n", list.name, list.name, copy.names);
+            }
             failed |= matches!(outcome, Outcome::Failed { .. });
             updated.lists.push((list.name.clone(), outcome));
         }
         // Also after a stop between loading and applying: the policy is older than a copy.
         if self.store.is_outdated(&config)? {
-            updated.applied = Some(self.store.reapply()?);
+            if changes.is_empty() {
+                changes = "lists that were loaded before, but not used yet\n".into();
+            }
+            updated.applied = Some(self.store.reapply(by, changes)?);
         }
         if !failed {
             self.note(&Attempts { last: now(), failures: 0 })?;

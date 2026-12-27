@@ -181,6 +181,7 @@ fn mistakes_are_found_and_named() {
         (receiver("url = \"tls://a\"\nlevel = \"high\""), "level must be"),
         (receiver("url = \"https://a\"\nqueries = true"), "only to syslog"),
         (receiver("url = \"udp://a\"\nqueries = true"), "only with tls://"),
+        (receiver("url = \"tcp://a\"\naudit = true"), "the audit log leaves the own network only with"),
         (receiver("url = \"tls://a\"\nqueries = true\n[log]\nlevel = \"off\""), "needs the query log"),
         (receiver("url = \"tls://a\"\n[[receiver]]\nname = \"r\"\nurl = \"tls://b\""), "same name"),
         ("[bypass]\ninterfaces = [\"a b\"]".into(), "bypass: interfaces must be"),

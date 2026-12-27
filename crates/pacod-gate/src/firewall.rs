@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use pacod_gate_config::{FirewallRules, Format, MAX_RULES, NO_RULES};
-use pacod_gate_control::{APPROVED, Store};
+use pacod_gate_control::{APPROVED, Firewall, Store};
 use pacod_gate_sys::user;
 
 use crate::Finished;
@@ -81,11 +81,20 @@ pub fn change(action: Action, store: &Store) -> Finished {
             if answer.trim() != "yes" {
                 return Err("nothing was changed".into());
             }
-            nft(&shown)?;
-            // Only what works is used again at the next start.
-            if let Err(error) = write(approved, &serde_json::to_vec(&rules)?) {
-                nft(NO_RULES)?;
-                return Err(format!("{APPROVED}: {error}; the rules were removed again").into());
+            note(store, Firewall::Activate)?;
+            let activate = || -> Finished {
+                nft(&shown)?;
+                // Only what works is used again at the next start.
+                if let Err(error) = write(approved, &serde_json::to_vec(&rules)?) {
+                    nft(NO_RULES)?;
+                    return Err(format!("{APPROVED}: {error}; the rules were removed again").into());
+                }
+                Ok(())
+            };
+            if let Err(error) = activate() {
+                // The first error is the one that matters.
+                let _ = note(store, Firewall::Failed);
+                return Err(error);
             }
             println!("the rules are active; to remove them: pacod-gate firewall remove");
             if !starts_with_the_system() {
@@ -94,7 +103,14 @@ pub fn change(action: Action, store: &Store) -> Finished {
             Ok(())
         }
         Action::Remove => {
-            nft(NO_RULES)?;
+            // Rules can lock people out, so this always works.
+            if store.root().exists() && note(store, Firewall::Remove).is_err() {
+                eprintln!("warning: the audit log has no entry about this");
+            }
+            if let Err(error) = nft(NO_RULES) {
+                let _ = note(store, Firewall::Failed);
+                return Err(error);
+            }
             match fs::remove_file(approved) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(format!("{APPROVED}: {error}").into()),
                 _ => {
@@ -150,6 +166,14 @@ fn propose(store: &Store) -> Result<String, Box<dyn std::error::Error>> {
     }
     // It has said itself what went wrong.
     if child.wait()?.success() { Ok(text) } else { Err("nothing was changed".into()) }
+}
+
+/// Writes into the audit log what is about to happen, with the rights of the owner of the log.
+fn note(store: &Store, what: Firewall) -> Finished {
+    let mut child = Command::new(std::env::current_exe()?);
+    child.args(["note-firewall", what.word(), "--state"]).arg(store.root()).stdin(Stdio::null());
+    // It has said itself what went wrong.
+    if child.status()?.success() { Ok(()) } else { Err("nothing was changed".into()) }
 }
 
 fn program() -> Option<&'static Path> {

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use pacod_gate_control::{
-    Access, Error, Service, Store, ask_provider, fetch_list, listen, now, parse_list, send_messages, serve,
+    Access, Actor, Error, Service, Store, ask_provider, fetch_list, listen, now, parse_list, send_messages, serve,
 };
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use pacod_gate_sys::user;
@@ -51,6 +51,10 @@ Commands:
                 a new user needs a role
   user list | remove <name>
                 show who can log in; or remove somebody and end the sessions
+  audit [--limit <number>] [--known <number>:<hash>]
+                show who changed what, and check that no entry was changed or is missing; with
+                --known, compare it with an entry that you have noted elsewhere
+  audit accept  note that you have seen the problems of the audit log
   test-alert    send a message to every receiver of alerts, to see whether it arrives
 
 Commands use the control process if it is running, and do the work themselves if not.
@@ -184,7 +188,7 @@ fn update(service: &Service) {
             Err(error) => Err(error),
         };
         let wait = match next {
-            Ok(Some(0)) => match updater.update(false) {
+            Ok(Some(0)) => match updater.update(false, &Actor::Schedule) {
                 Ok(updated) => {
                     eprint!("{}", cli::show_updated(&updated));
                     continue;

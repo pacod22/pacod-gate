@@ -7,6 +7,8 @@ use pacod_gate_config::{Config, MAX_CONFIG, Problem};
 use pacod_gate_policy::Policy;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{Action, Actor, Audit, AuditError, Change};
+use crate::diff::difference;
 use crate::link::{Activated, Link, LinkError};
 
 /// How many versions are kept, the active one included.
@@ -24,6 +26,7 @@ pub(crate) const MAX_LIST: u64 = 200 << 20;
 /// lock                                  held while something changes
 /// dns/socket                            how other processes reach the DNS process
 /// control/socket                        the API
+/// control/audit/                        who changed what; see `audit`
 /// ```
 ///
 /// A version is complete before it gets its name, and never changes afterwards. `current` is
@@ -48,6 +51,14 @@ pub enum Error {
     NoVersion,
     /// The DNS process does not use the new version, so the old one stays active.
     Dns(LinkError),
+    /// The change could not be written down.
+    Audit(AuditError),
+}
+
+impl From<AuditError> for Error {
+    fn from(error: AuditError) -> Error {
+        Error::Audit(error)
+    }
 }
 
 impl fmt::Display for Error {
@@ -59,6 +70,7 @@ impl fmt::Display for Error {
             Error::Busy => f.write_str("another change is running"),
             Error::NoVersion => f.write_str("there is no earlier version"),
             Error::Dns(error) => write!(f, "{error}; nothing was changed"),
+            Error::Audit(error) => error.fmt(f),
         }
     }
 }
@@ -190,9 +202,15 @@ impl Store {
         Ok(false)
     }
 
-    /// Compiles the active configuration again, with the lists as they are now.
-    pub(crate) fn reapply(&self) -> Result<Applied, Error> {
-        self.apply(&self.text()?)
+    /// Compiles the active configuration again, with the lists as they are now. `lists` says how they
+    /// have changed.
+    pub(crate) fn reapply(&self, by: &Actor, lists: String) -> Result<Applied, Error> {
+        self.replace(&self.text()?, by, Some(lists))
+    }
+
+    /// Who changed what.
+    pub(crate) fn audit(&self) -> Audit {
+        Audit::new(&self.root)
     }
 
     /// The file of a list as loaded. `name` comes from a checked configuration.
@@ -236,7 +254,11 @@ impl Store {
 
     /// Checks a configuration, stores it as a new version and makes it the active one. If the DNS
     /// process is running, it must accept the version first.
-    pub fn apply(&self, text: &str) -> Result<Applied, Error> {
+    pub fn apply(&self, text: &str, by: &Actor) -> Result<Applied, Error> {
+        self.replace(text, by, None)
+    }
+
+    fn replace(&self, text: &str, by: &Actor, lists: Option<String>) -> Result<Applied, Error> {
         let _lock = self.lock()?;
         let versions = self.root.join("versions");
         create_dir(&versions)?;
@@ -245,34 +267,56 @@ impl Store {
         let checked = self.compile(text, &place.0, false)?;
         write_new(&place.0.join("config.toml"), text.as_bytes())?;
         sync(&place.0)?;
-        let target = self.directory(version);
-        fs::rename(&place.0, &target).map_err(|error| Error::Io(target, error))?;
-        sync(&versions)?;
-        let dns = match self.activate(version) {
-            Ok(dns) => dns,
-            Err(error) => {
-                // Refused, so nobody uses it. After any other error, the DNS process may have
-                // accepted it: then it stays until it is one of the oldest.
-                if matches!(error, Error::Dns(LinkError::Refused(_))) {
-                    let _ = fs::remove_dir_all(self.directory(version));
-                }
-                return Err(error);
+        let active = self.active()?;
+        let about = match active {
+            Some(active) => format!("version {version} instead of {active}"),
+            None => format!("version {version}, the first one"),
+        };
+        let change = match lists {
+            Some(difference) => Change { action: Action::Lists, about, difference },
+            None => {
+                let difference = difference(&self.old_text(active), text);
+                Change { action: Action::Apply, about, difference }
             }
         };
+        let dns = self.audit().change(by, change, || {
+            let target = self.directory(version);
+            fs::rename(&place.0, &target).map_err(|error| Error::Io(target, error))?;
+            sync(&versions)?;
+            let dns = self.activate(version);
+            // Refused, so nobody uses it. After any other error, the DNS process may have
+            // accepted it: then it stays until it is one of the oldest.
+            if matches!(dns, Err(Error::Dns(LinkError::Refused(_)))) {
+                let _ = fs::remove_dir_all(self.directory(version));
+            }
+            dns
+        })?;
         self.remove_old()?;
         Ok(Applied { version, checked, dns })
     }
 
     /// Makes the version before the active one active again, without loading or compiling anything.
-    pub fn rollback(&self) -> Result<RolledBack, Error> {
+    pub fn rollback(&self, by: &Actor) -> Result<RolledBack, Error> {
         let _lock = self.lock()?;
         let active = self.active()?.ok_or(Error::NoVersion)?;
         let mut earlier = self.versions()?.into_iter().rev().filter(|version| *version < active);
         // One that was damaged on the disk is of no use.
         let sound = |version: &u64| Policy::open(&self.directory(*version).join("policy")).is_ok();
         let version = earlier.find(sound).ok_or(Error::NoVersion)?;
-        let dns = self.activate(version)?;
+        let change = Change {
+            action: Action::Rollback,
+            about: format!("version {version} again, instead of {active}; also with its lists"),
+            difference: difference(&self.old_text(Some(active)), &self.old_text(Some(version))),
+        };
+        let dns = self.audit().change(by, change, || self.activate(version))?;
         Ok(RolledBack { version, dns })
+    }
+
+    /// The text of a version, for a comparison. One that cannot be read counts as empty, so that the
+    /// difference shows everything.
+    fn old_text(&self, version: Option<u64>) -> String {
+        let read = |version| read_config(&self.directory(version).join("config.toml")).ok();
+        version.and_then(read).unwrap_or_default()
     }
 
     /// Makes the DNS process use the active version if it uses another one. This can happen if a

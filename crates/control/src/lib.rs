@@ -4,8 +4,10 @@
 mod alert;
 mod answers;
 mod api;
+mod audit;
 mod call;
 mod detect;
+mod diff;
 mod fetch;
 mod io;
 mod link;
@@ -26,7 +28,8 @@ pub use answers::{
     Explained, ExplainedStep, Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status, Tested, printable,
 };
 pub use api::{request, serve};
-pub use call::{Call, MAX_LINES, Search};
+pub use audit::{Action, Actor, AuditError, Audited, Entry, MAX_ENTRIES, Shown};
+pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};
 pub use fetch::Marks;
 pub use link::{

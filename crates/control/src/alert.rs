@@ -35,6 +35,8 @@ pub enum Event {
     Event,
     /// A line of the query log.
     Query,
+    /// An entry of the audit log.
+    Audit,
     /// Somebody wants to know whether messages arrive.
     Test,
 }
