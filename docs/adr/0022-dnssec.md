@@ -41,6 +41,10 @@ The validator of `domain` knows only RSA and ECDSA P-256. For other algorithms t
 
 `domain` with its validator is named in PLAN.md. It brings, among others, `moka` (a cache), `crossbeam`, `parking_lot`, `event-listener`, `async-lock`, `futures-util`, `jiff`, `rand`, `uuid`, `tracing` and `log`. All licences are allowed by `deny.toml`. The program for aarch64 grows by 1,049,264 bytes to 4,854,880. The limit is 6 MB, and phases 5 to 9 have to fit into the rest.
 
-## Not measured yet
+## Memory and speed
 
-Memory and speed with DNSSEC switched on. The measurements of phase 3 were made without it, and the idle memory was already close to the target of 12 MB. The gate of phase 4 is therefore open, also apart from the target device.
+In a container on a Mac, not on the target device; details in `bench/README.md`. The upstream server was local, and every answer was signed and had to be verified.
+
+- With 1,037,372 names, DNSSEC adds 0.4 MB idle and 0.7 MB after 1.1 million queries. New names fall from 90,000 to 36,000 queries per second. That is far above what a home network needs.
+- With 818,309 names, `dns` needs 12,204 kB idle and 19,584 kB after 1.5 million queries.
+- **The idle target of 12 MB is probably missed** with the 867,805 names that PLAN.md assumes: each 100,000 names add about 0.8 MB. The program itself has also become larger. The gate of phase 4 stays open until this is measured on the target device.
