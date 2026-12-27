@@ -47,14 +47,64 @@ fn wrong_usage_exits_with_2() {
         &[][..],
         &["dnss"],
         &["dns", "extra"],
-        &["dns"],
-        &["dns", "--listen"],
-        &["dns", "--listen", "x", "--upstream", "1.1.1.1:53"],
-        &["dns", "--listen", "127.0.0.1:0"],
+        &["dns", "--state"],
+        &["check"],
+        &["apply", "a", "b"],
+        &["rollback", "1"],
         &["--version", "extra"],
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stderr(&output).contains("Usage: pacod-gate"), "{args:?}");
     }
+}
+
+/// From the file to the running server, as an administrator does it.
+#[test]
+fn a_configuration_is_checked_applied_served_and_taken_back() {
+    use std::io::{BufRead, BufReader};
+    let place = std::env::temp_dir().join(format!("pacod-gate-cli-{}", std::process::id()));
+    std::fs::create_dir(&place).expect("a new directory");
+    let (state, file) = (place.join("state"), place.join("config.toml"));
+    let (state, file) = (state.to_str().expect("UTF-8"), file.to_str().expect("UTF-8"));
+    let write = |rule: &str| {
+        let text = format!(
+            "[server]\nlisten = [\"127.0.0.1:0\"]\n[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[rule]]\nmatch = \"{rule}\"\naction = \"block\"\n"
+        );
+        std::fs::write(file, text).expect("written");
+    };
+    let no_state = run(&["dns", "--state", state]);
+    assert_eq!(no_state.status.code(), Some(1));
+    write("bad..example");
+    for command in ["check", "apply"] {
+        let output = run(&[command, file, "--state", state]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("rule 1: it is not a valid name"), "{}", stderr(&output));
+    }
+    write("bad.example");
+    assert!(stdout(&run(&["check", file, "--state", state])).contains("the configuration is correct"));
+    assert_eq!(stdout(&run(&["apply", file, "--state", state])), "version 1 is active: 1 names\n");
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_pacod-gate"))
+        .args(["dns", "--state", state])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut line = String::new();
+    BufReader::new(server.stderr.take().expect("a pipe")).read_line(&mut line).expect("text");
+    let address = line.trim().rsplit(' ').next().expect("an address");
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("set");
+    socket.send_to(b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x03bad\x07example\0\0\x01\0\x01", address).expect("sent");
+    let mut reply = [0; 512];
+    let received = socket.recv(&mut reply);
+    server.kill().expect("stopped");
+    server.wait().expect("ended");
+    let length = received.expect("an answer");
+    assert_eq!(&reply[length - 4..length], [0, 0, 0, 0], "blocked");
+
+    write("other.example");
+    assert_eq!(stdout(&run(&["apply", file, "--state", state])), "version 2 is active: 1 names\n");
+    assert_eq!(stdout(&run(&["rollback", "--state", state])), "version 1 is active\n");
+    std::fs::remove_dir_all(&place).expect("removed");
 }

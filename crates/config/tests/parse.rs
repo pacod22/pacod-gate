@@ -1,0 +1,138 @@
+//! Correct files are understood, wrong ones are refused at the right place.
+#![forbid(unsafe_code)]
+
+use pacod_gate_config::Config;
+
+const UPSTREAM: &str = "[[upstream]]\nurl = \"udp://192.0.2.53\"\n";
+
+/// Everything that release 0.1 knows, as in PLAN.md.
+const FULL: &str = r#"
+[server]
+listen       = ["0.0.0.0:53", "[::]:53"]
+clients      = ["192.168.0.0/16", "fd00::/8"]
+block_answer = "null"
+
+[[upstream]]
+url          = "udp://9.9.9.9"
+
+[[group]]
+name         = "managed"
+clients      = ["192.168.1.0/26", "mac:02:00:00:00:00:01", "host:laptop"]
+lists        = ["threats", "good"]
+safe_search  = true
+youtube      = "strict"
+
+[[group]]
+name         = "default"
+lists        = ["threats"]
+
+[[group]]
+name         = "iot"
+clients      = ["if:vlan30"]
+default      = "block"
+block_answer = "nxdomain"
+
+[[list]]
+name         = "threats"
+url          = "https://lists.example/tif.txt"
+action       = "block"
+
+[[list]]
+name         = "good"
+url          = "https://lists.example/good.txt"
+action       = "allow"
+
+[[rule]]
+match        = '/^ads?[0-9]*\./'
+types        = ["A", "AAAA", "TYPE65"]
+invert       = false
+action       = "block"
+answer       = "refused"
+groups       = ["default"]
+
+[[zone]]
+name         = "home.arpa"
+reverse      = ["192.168.1.0/24"]
+groups       = ["default", "managed"]
+
+[[zone]]
+name         = "office.internal"
+forward      = "192.168.1.1"
+hidden       = "nxdomain"
+
+[[record]]
+name         = "_ldap._tcp.home.arpa"
+type         = "SRV"
+data         = "0 5 389 server.home.arpa"
+
+[[redirect]]
+match        = "||old-wiki.example.com^"
+to           = "wiki.home.arpa"
+"#;
+
+#[test]
+fn a_full_file_is_understood() {
+    let config = Config::parse(FULL).expect("correct");
+    assert_eq!(config.settings().expect("correct").upstream, ["9.9.9.9:53".parse().expect("an address")]);
+    assert_eq!(config.warnings().iter().map(ToString::to_string).collect::<Vec<_>>().len(), 1, "host name and zone");
+}
+
+#[test]
+fn a_short_file_is_enough() {
+    Config::parse(UPSTREAM).expect("correct");
+}
+
+#[test]
+fn mistakes_are_found_and_named() {
+    let group = |text: &str| format!("[[group]]\nname = \"g\"\n{text}");
+    let rule = |text: &str| format!("[[rule]]\n{text}");
+    let zone = |text: &str| format!("[[zone]]\nname = \"a.internal\"\n{text}");
+    for (text, expected) in [
+        ("lissten = 1".into(), "line 1: unknown field `lissten`"),
+        ("[server]\nblock_answer = \"no\"".into(), "server.block_answer"),
+        ("[server]\nblock_answer = \"address\"".into(), "server.block_address"),
+        ("[server]\nlisten = []".into(), "server.listen"),
+        ("[server]\nclients = [\"192.168.1.1/24\"]".into(), "server.clients: the address has bits after"),
+        ("[server]\ncache_mb = 0".into(), "server.cache_mb"),
+        ("[[upstream]]\nurl = \"tls://9.9.9.9\"".into(), "upstream 1: encrypted servers"),
+        ("[[upstream]]\nurl = \"9.9.9.9\"".into(), "upstream 1"),
+        ("[[upstream]]\nurl = \"udp://0.0.0.0\"".into(), "upstream 1"),
+        (group("lists = [\"x\"]"), "group g: there is no list \"x\""),
+        (group("clients = [\"mac:1\"]"), "MAC address"),
+        (group("clients = [\"10.0.0.1/8\"]"), "bits after the prefix"),
+        (group("youtube = \"on\""), "strict or moderate"),
+        (group("[[group]]\nname = \"g\""), "two groups"),
+        ("[[group]]\nname = \"G x\"".into(), "a name must consist"),
+        ("[[list]]\nname = \"a\"\nurl = \"http://x\"\naction = \"block\"".into(), "list 1: its address must start"),
+        ("[[list]]\nname = \"../a\"\nurl = \"https://x\"\naction = \"block\"".into(), "list 1: its name"),
+        (rule("match = \"a.example\"\naction = \"no\""), "rule 1: it must be allow or block"),
+        (rule("match = \"*.example\"\naction = \"block\""), "a character that no name has"),
+        (rule("match = \"||a.example\"\naction = \"block\""), "a ^ is missing"),
+        (rule("match = \"a.example\"\naction = \"allow\"\nanswer = \"null\""), "has no answer"),
+        (rule("match = \"a.example\"\naction = \"block\"\nanswer = \"b.example\""), "use [[redirect]]"),
+        (rule("match = \"a.example\"\naction = \"block\"\ninvert = true"), "regular expression"),
+        (rule("match = \"/a/\"\naction = \"block\"\ntypes = [\"a\"]"), "query type is unknown"),
+        (rule("match = \"a.example\"\naction = \"block\"\ngroups = [\"x\"]"), "there is no group \"x\""),
+        (rule("match = \"a.example\"\naction = \"block\"\ngroups = []"), "is empty"),
+        (zone("hidden = \"no\""), "zone a.internal: hidden"),
+        (zone("forward = \"x\""), "forward is not an address"),
+        ("[[zone]]\nname = \"a.local\"".into(), "home.arpa or internal"),
+        ("[[record]]\nname = \"a.example\"\ntype = \"A\"\ndata = \"x\"".into(), "record 1: it is not an IPv4"),
+        ("[[redirect]]\nmatch = \"a.example\"\nto = \"a.example\"".into(), "redirect 1: it leads to itself"),
+    ] {
+        let upstream = if text.contains("[[upstream]]") { "" } else { UPSTREAM };
+        let error = Config::parse(&format!("{text}\n{upstream}")).expect_err(&text).to_string();
+        assert!(error.contains(expected), "{error}\nexpected: {expected}");
+    }
+    assert!(Config::parse("").expect_err("no upstream").to_string().contains("at least one server"));
+}
+
+/// Errors go to terminals and logs, so they must not repeat what the file contains.
+#[test]
+fn a_secret_is_refused_and_not_repeated() {
+    for text in ["password = \"hunter2\"", "x = \"https://u:hunter2@lists.example\"", "webhook_hunter = hunter2"] {
+        let error = Config::parse(&format!("{UPSTREAM}{text}")).expect_err("refused").to_string();
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.starts_with("line 3"), "{error}");
+    }
+}

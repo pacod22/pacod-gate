@@ -1,4 +1,40 @@
 //! TOML schema and checks.
-//!
-//! Empty until work package 3.1 of PLAN.md.
 #![forbid(unsafe_code)]
+
+mod check;
+mod compile;
+mod schema;
+mod text;
+
+pub use check::contains_secret;
+pub use compile::Settings;
+pub use schema::{Config, Group, List, Record, Redirect, Rule, Server, Upstream, Zone};
+pub use text::Network;
+
+use std::fmt;
+
+/// Longest configuration file, in bytes.
+pub const MAX_CONFIG: usize = 4 << 20;
+
+/// Why a configuration is not used. Never quotes the file, which could contain a secret by mistake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// The place: a line of the file, or an entry such as `rule 3`.
+    pub place: String,
+    /// What is wrong there.
+    pub what: String,
+}
+
+impl Problem {
+    pub(crate) fn new(place: impl Into<String>, what: impl Into<String>) -> Problem {
+        Problem { place: place.into(), what: what.into() }
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.place.is_empty() { f.write_str(&self.what) } else { write!(f, "{}: {}", self.place, self.what) }
+    }
+}
+
+impl std::error::Error for Problem {}

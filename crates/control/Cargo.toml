@@ -10,3 +10,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pacod-gate-config.workspace = true
+pacod-gate-lists.workspace = true
+pacod-gate-policy.workspace = true
+
+[dev-dependencies]
+pacod-gate-wire.workspace = true

@@ -1,0 +1,296 @@
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use pacod_gate_config::{Config, MAX_CONFIG, Problem};
+use pacod_gate_policy::Policy;
+
+/// How many versions are kept, the active one included.
+pub const KEPT: usize = 5;
+/// Longest list, in bytes: about ten times the largest one in use today.
+const MAX_LIST: u64 = 200 << 20;
+
+/// The directory with all versions of configuration and policy:
+///
+/// ```text
+/// lists/<name>                          lists as loaded
+/// versions/<number>/config.toml, policy one directory for each version
+/// current                               link to the active version
+/// lock                                  held while something changes
+/// ```
+///
+/// A version is complete before it gets its name, and never changes afterwards. `current` is
+/// replaced in one step. So a power failure at any moment leaves a sound version active.
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+/// Why nothing was changed.
+#[derive(Debug)]
+pub enum Error {
+    /// The configuration is wrong.
+    Config(Problem),
+    /// The directory cannot be used.
+    Io(PathBuf, io::Error),
+    /// Another change is running.
+    Busy,
+    /// There is no earlier version.
+    NoVersion,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Config(problem) => problem.fmt(f),
+            Error::Io(path, error) => write!(f, "{}: {error}", path.display()),
+            Error::Busy => f.write_str("another change is running"),
+            Error::NoVersion => f.write_str("there is no earlier version"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What a check has found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// Different names in the policy.
+    pub names: usize,
+    /// Size of the policy file in bytes.
+    pub bytes: u64,
+    /// What works but is probably not meant.
+    pub warnings: Vec<Problem>,
+}
+
+/// A new active version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    /// Its number.
+    pub version: u64,
+    /// What the check has found.
+    pub checked: Checked,
+}
+
+impl Store {
+    /// Uses this directory. It is created with the first change.
+    pub fn new(root: impl Into<PathBuf>) -> Store {
+        Store { root: root.into() }
+    }
+
+    /// The file of a list as loaded. `name` comes from a checked configuration.
+    pub fn list(&self, name: &str) -> PathBuf {
+        self.root.join("lists").join(name)
+    }
+
+    /// The directory of the active version itself. Whoever reads several files of one version must
+    /// use this, because the link can change in between.
+    pub fn active_directory(&self) -> Result<PathBuf, Error> {
+        fs::canonicalize(self.current()).map_err(|error| Error::Io(self.current(), error))
+    }
+
+    /// The link to the active version.
+    pub fn current(&self) -> PathBuf {
+        self.root.join("current")
+    }
+
+    /// The active configuration, with the policy file that was made from it.
+    pub fn load(&self) -> Result<(Config, PathBuf), Error> {
+        let directory = self.active_directory()?;
+        let config = Config::parse(&read_config(&directory.join("config.toml"))?).map_err(Error::Config)?;
+        Ok((config, directory.join("policy")))
+    }
+
+    /// Checks a configuration completely, up to a finished policy, without activating it. A list
+    /// that is not loaded yet is a warning.
+    pub fn check(&self, text: &str) -> Result<Checked, Error> {
+        // Next to nothing of this is worth keeping, so it goes to the place for temporary files.
+        let place = Temporary::new(&std::env::temp_dir())?;
+        self.compile(text, &place.0, true)
+    }
+
+    /// Checks a configuration, stores it as a new version and makes it the active one.
+    pub fn apply(&self, text: &str) -> Result<Applied, Error> {
+        let _lock = self.lock()?;
+        let versions = self.root.join("versions");
+        create_dir(&versions)?;
+        let version = self.versions()?.last().map_or(1, |last| last + 1);
+        let place = Temporary::new(&versions)?;
+        let checked = self.compile(text, &place.0, false)?;
+        write_new(&place.0.join("config.toml"), text.as_bytes())?;
+        sync(&place.0)?;
+        let target = self.directory(version);
+        fs::rename(&place.0, &target).map_err(|error| Error::Io(target, error))?;
+        sync(&versions)?;
+        self.activate(version)?;
+        self.remove_old()?;
+        Ok(Applied { version, checked })
+    }
+
+    /// Makes the version before the active one active again, without loading or compiling anything.
+    /// Returns its number.
+    pub fn rollback(&self) -> Result<u64, Error> {
+        let _lock = self.lock()?;
+        let active = self.active()?.ok_or(Error::NoVersion)?;
+        let mut earlier = self.versions()?.into_iter().rev().filter(|version| *version < active);
+        // One that was damaged on the disk is of no use.
+        let sound = |version: &u64| Policy::open(&self.directory(*version).join("policy")).is_ok();
+        let version = earlier.find(sound).ok_or(Error::NoVersion)?;
+        self.activate(version)?;
+        Ok(version)
+    }
+
+    /// The number of the active version.
+    pub fn active(&self) -> Result<Option<u64>, Error> {
+        match fs::read_link(self.current()) {
+            Ok(target) => Ok(target.file_name().and_then(|name| name.to_str()).and_then(|name| name.parse().ok())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io(self.current(), error)),
+        }
+    }
+
+    /// The numbers of all versions, in rising order.
+    pub fn versions(&self) -> Result<Vec<u64>, Error> {
+        let path = self.root.join("versions");
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::Io(path, error)),
+        };
+        let number = |entry: fs::DirEntry| entry.file_name().to_str()?.parse::<u64>().ok();
+        let mut versions: Vec<u64> = entries.flatten().filter_map(number).collect();
+        versions.sort_unstable();
+        Ok(versions)
+    }
+
+    fn directory(&self, version: u64) -> PathBuf {
+        self.root.join("versions").join(format!("{version:08}"))
+    }
+
+    fn compile(&self, text: &str, target: &Path, lists_may_miss: bool) -> Result<Checked, Error> {
+        let config = Config::parse(text).map_err(Error::Config)?;
+        let mut warnings = config.warnings();
+        let mut compiler = config.compiler().map_err(Error::Config)?;
+        for (number, list) in config.list.iter().enumerate() {
+            let path = self.list(&list.name);
+            let wrong = |what: String| Error::Config(Problem { place: format!("list {}", list.name), what });
+            match File::open(&path) {
+                Ok(file) => {
+                    let reader = io::BufReader::new(file);
+                    let add = |entry: pacod_gate_lists::Entry| compiler.add(number, &entry.name, entry.subdomains);
+                    pacod_gate_lists::parse(reader, MAX_LIST, add).map_err(|error| wrong(error.to_string()))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let what = "it is not loaded yet".to_string();
+                    if !lists_may_miss {
+                        return Err(wrong(what));
+                    }
+                    warnings.push(Problem { place: format!("list {}", list.name), what });
+                }
+                Err(error) => return Err(Error::Io(path, error)),
+            }
+        }
+        let path = target.join("policy");
+        compiler.write(&path).map_err(|error| Error::Config(config.explain(&error)))?;
+        // The same check as in the DNS process, which would refuse the file later.
+        let policy = Policy::open(&path).map_err(|error| Error::Io(path.clone(), io::Error::other(error)))?;
+        let bytes = fs::metadata(&path).map_err(|error| Error::Io(path, error))?.len();
+        Ok(Checked { names: policy.names(), bytes, warnings })
+    }
+
+    fn activate(&self, version: u64) -> Result<(), Error> {
+        let next = self.root.join("current.new");
+        let wrong = |error| Error::Io(next.clone(), error);
+        // Left behind if the power failed at this point before.
+        match fs::remove_file(&next) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(wrong(error)),
+            _ => {}
+        }
+        std::os::unix::fs::symlink(format!("versions/{version:08}"), &next).map_err(wrong)?;
+        fs::rename(&next, self.current()).map_err(wrong)?;
+        sync(&self.root)
+    }
+
+    /// Removes the oldest versions, but never the active one, and what an interrupted change left.
+    fn remove_old(&self) -> Result<(), Error> {
+        let active = self.active()?;
+        let versions = self.versions()?;
+        let old = versions.len().saturating_sub(KEPT);
+        for version in versions.into_iter().take(old).filter(|version| Some(*version) != active) {
+            let path = self.directory(version);
+            fs::remove_dir_all(&path).map_err(|error| Error::Io(path, error))?;
+        }
+        let path = self.root.join("versions");
+        for entry in fs::read_dir(&path).map_err(|error| Error::Io(path, error))?.flatten() {
+            if entry.file_name().to_str().is_some_and(|name| name.starts_with(PREFIX)) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    /// Held by the system, so it ends with the process in every case.
+    fn lock(&self) -> Result<File, Error> {
+        create_dir(&self.root)?;
+        let path = self.root.join("lock");
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path);
+        let file = file.map_err(|error| Error::Io(path.clone(), error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(Error::Busy),
+            Err(TryLockError::Error(error)) => Err(Error::Io(path, error)),
+        }
+    }
+}
+
+/// Reads a configuration file, but no more than allowed.
+fn read_config(path: &Path) -> Result<String, Error> {
+    let wrong = |error| Error::Io(path.into(), error);
+    let mut text = String::new();
+    File::open(path).map_err(wrong)?.take(MAX_CONFIG as u64 + 1).read_to_string(&mut text).map_err(wrong)?;
+    Ok(text)
+}
+
+const PREFIX: &str = ".new-";
+
+/// A new directory that disappears again unless it is renamed.
+struct Temporary(PathBuf);
+
+impl Temporary {
+    fn new(parent: &Path) -> Result<Temporary, Error> {
+        use std::hash::{BuildHasher, RandomState};
+        use std::os::unix::fs::DirBuilderExt;
+        // Fails if the name exists, so nobody can prepare it.
+        let path = parent.join(format!("{PREFIX}{:016x}", RandomState::new().hash_one(std::process::id())));
+        DirBuilder::new().mode(0o750).create(&path).map_err(|error| Error::Io(path.clone(), error))?;
+        Ok(Temporary(path))
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Readable for the group, to which the DNS process belongs, and for nobody else.
+fn create_dir(path: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::DirBuilderExt;
+    DirBuilder::new().recursive(true).mode(0o750).create(path).map_err(|error| Error::Io(path.into(), error))
+}
+
+fn write_new(path: &Path, content: &[u8]) -> Result<(), Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let write = || {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o640).open(path)?;
+        file.write_all(content)?;
+        file.sync_all()
+    };
+    write().map_err(|error| Error::Io(path.into(), error))
+}
+
+/// Waits until the names in a directory are on the disk.
+fn sync(path: &Path) -> Result<(), Error> {
+    File::open(path).and_then(|directory| directory.sync_all()).map_err(|error| Error::Io(path.into(), error))
+}

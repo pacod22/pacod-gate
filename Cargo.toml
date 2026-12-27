@@ -12,6 +12,8 @@ repository = "https://github.com/pacod22/pacod-gate"
 publish = false
 
 [workspace.dependencies]
+pacod-gate-config = { path = "crates/config" }
+pacod-gate-control = { path = "crates/control" }
 pacod-gate-dns = { path = "crates/dns" }
 pacod-gate-lists = { path = "crates/lists" }
 pacod-gate-policy = { path = "crates/policy" }
@@ -24,7 +26,9 @@ libc = "0.2.192"
 memmap2 = "0.9.12"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "std", "syntax"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 siphasher = { version = "1.0.6", default-features = false }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 tokio = { version = "1.55", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [workspace.lints.rust]

@@ -9,6 +9,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// The addresses that have the first `prefix` bits in common with this one.
+    pub fn new(address: IpAddr, prefix: u8) -> Option<Network> {
+        (prefix <= if address.is_ipv4() { 32 } else { 128 }).then_some(Network { address, prefix })
+    }
+
     /// Networks that are not reachable from the internet: whoever asks from there is at home.
     pub fn private() -> Vec<Network> {
         [

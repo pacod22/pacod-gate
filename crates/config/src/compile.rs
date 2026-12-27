@@ -1,0 +1,332 @@
+use std::net::SocketAddr;
+
+use pacod_gate_policy::{
+    Action, BlockAnswer, CompileError, Compiler, Group, MAX_LISTS, RecordData, Rule, SafeSearch, Target, Types, Zone,
+};
+
+use crate::text::{addresses, block_answer, mac, name, pattern, query_type, server};
+use crate::{Config, Network, Problem};
+
+/// What the DNS process needs besides the policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// Upstream servers in order of preference.
+    pub upstream: Vec<SocketAddr>,
+    /// Who may ask; empty for all private networks.
+    pub clients: Vec<Network>,
+}
+
+type Mask = [u64; 4];
+
+impl Config {
+    /// The upstream servers and the networks that may ask.
+    pub fn settings(&self) -> Result<Settings, Problem> {
+        if self.server.listen.is_empty() {
+            return Err(Problem::new("server.listen", "at least one address is needed"));
+        }
+        if !(1..=1024).contains(&self.server.cache_mb) {
+            return Err(Problem::new("server.cache_mb", "it must be between 1 and 1024"));
+        }
+        if self.server.workers > 64 {
+            return Err(Problem::new("server.workers", "it must be at most 64"));
+        }
+        if self.upstream.is_empty() {
+            return Err(Problem::new("upstream", "at least one server is needed"));
+        }
+        let mut upstream = Vec::new();
+        for (number, entry) in (1..).zip(&self.upstream) {
+            let wrong = |what| Problem::new(format!("upstream {number}"), what);
+            let Some((scheme, address)) = entry.url.split_once("://") else {
+                return Err(wrong("the address must look like udp://9.9.9.9"));
+            };
+            match scheme {
+                "udp" => upstream.push(server(address).ok_or_else(|| wrong("it is not an address of a server"))?),
+                // Never a silent fallback to queries that everybody can read.
+                "tls" | "https" | "quic" => return Err(wrong("encrypted servers are not supported yet")),
+                _ => return Err(wrong("the address must look like udp://9.9.9.9")),
+            }
+        }
+        let clients =
+            self.server.clients.iter().map(|text| text.parse().map_err(|what| Problem::new("server.clients", what)));
+        Ok(Settings { upstream, clients: clients.collect::<Result<_, _>>()? })
+    }
+
+    /// Everything of the policy except the names on the lists. List number `n` is `self.list[n]`.
+    pub fn compiler(&self) -> Result<Compiler, Problem> {
+        for (number, list) in (1..).zip(&self.list) {
+            let wrong = |what| Problem::new(format!("list {number}"), what);
+            if !is_label(&list.name) {
+                return Err(wrong("its name must consist of 1 to 40 of the characters a-z, 0-9, - and _"));
+            }
+            if self.list.iter().filter(|other| other.name == list.name).count() > 1 {
+                return Err(wrong("another list has the same name"));
+            }
+            if !list.url.strip_prefix("https://").is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/')) {
+                return Err(wrong("its address must start with https://"));
+            }
+            action(&list.action).map_err(wrong)?;
+        }
+        if self.list.len() > MAX_LISTS {
+            return Err(Problem::new("list", "at most 64 lists are possible"));
+        }
+        let mut compiler = self.groups()?;
+        self.rules(&mut compiler)?;
+        self.local(&mut compiler)?;
+        Ok(compiler)
+    }
+
+    /// Things that work but are probably not meant.
+    pub fn warnings(&self) -> Vec<Problem> {
+        let mut warnings = Vec::new();
+        for group in &self.group {
+            let place = || format!("group {}", group.name);
+            if group.clients.iter().any(|client| client.starts_with("host:")) {
+                let sees =
+                    |zone: &&crate::Zone| zone.groups.as_ref().is_some_and(|groups| groups.contains(&group.name));
+                if let Some(zone) = self.zone.iter().find(sees) {
+                    let what = format!(
+                        "it is entered by host name, which every device can choose, and sees the restricted zone {}",
+                        zone.name
+                    );
+                    warnings.push(Problem::new(place(), what));
+                }
+            }
+            if group.default.as_deref() == Some("block")
+                && !group.clients.is_empty()
+                && group.clients.iter().all(|client| client.starts_with("mac:") || client.starts_with("host:"))
+            {
+                let what = "it is strict, but a device can leave it with another MAC address or name; use a network or interface";
+                warnings.push(Problem::new(place(), what));
+            }
+        }
+        for list in &self.list {
+            if !self.group.iter().any(|group| group.lists.contains(&list.name)) {
+                warnings.push(Problem::new(format!("list {}", list.name), "no group uses it"));
+            }
+        }
+        warnings
+    }
+
+    /// The group `default` first, then the others in their order.
+    fn ordered(&self) -> impl Iterator<Item = &crate::Group> {
+        let is_default = |group: &&crate::Group| group.name == "default";
+        self.group.iter().filter(is_default).chain(self.group.iter().filter(move |group| !is_default(group)))
+    }
+
+    fn groups(&self) -> Result<Compiler, Problem> {
+        let base = block_answer(&self.server.block_answer, &self.server.block_address)
+            .map_err(|what| Problem::new("server.block_answer", what))?;
+        let open = Group { allow: 0, block: 0, default: Action::Allow, answer: base };
+        let mut compiler: Option<Compiler> = None;
+        // The default group exists without an entry.
+        if !self.group.iter().any(|group| group.name == "default") {
+            compiler = Some(Compiler::new(open));
+        }
+        for group in self.ordered() {
+            let wrong = |what: &str| Problem::new(format!("group {}", group.name), what);
+            if !is_label(&group.name) {
+                return Err(Problem::new(
+                    "group",
+                    "a name must consist of 1 to 40 of the characters a-z, 0-9, - and _",
+                ));
+            }
+            if self.group.iter().filter(|other| other.name == group.name).count() > 1 {
+                return Err(wrong("two groups have this name"));
+            }
+            let mut content = open;
+            for name in &group.lists {
+                let number = self.list.iter().position(|list| list.name == *name);
+                let number = number.ok_or_else(|| wrong(&format!("there is no list {name:?}")))?;
+                match self.list[number].action.as_str() {
+                    "allow" => content.allow |= 1 << number,
+                    _ => content.block |= 1 << number,
+                }
+            }
+            if let Some(default) = &group.default {
+                content.default = action(default).map_err(wrong)?;
+            }
+            if let Some(answer) = &group.block_answer {
+                content.answer = block_answer(answer, &self.server.block_address).map_err(wrong)?;
+            }
+            let number = match &mut compiler {
+                None => {
+                    compiler = Some(Compiler::new(content));
+                    0
+                }
+                Some(compiler) => compiler.add_group(content).map_err(|error| wrong(&error.to_string()))?,
+            };
+            let Some(compiler) = &mut compiler else { continue };
+            for client in &group.clients {
+                add_client(compiler, client, number).map_err(|what| wrong(&format!("client {client:?}: {what}")))?;
+            }
+            let mask = mask([usize::from(number)]);
+            if group.safe_search {
+                compiler.add_safe_search(mask, SafeSearch::Search);
+            }
+            match group.youtube.as_deref() {
+                None => {}
+                Some("strict") => compiler.add_safe_search(mask, SafeSearch::YoutubeStrict),
+                Some("moderate") => compiler.add_safe_search(mask, SafeSearch::YoutubeModerate),
+                Some(_) => return Err(wrong("youtube must be strict or moderate")),
+            }
+        }
+        compiler.ok_or_else(|| Problem::new("group", "there is no group"))
+    }
+
+    /// The set of groups with these names; all without names.
+    fn mask(&self, names: Option<&Vec<String>>) -> Result<Mask, String> {
+        let known: Vec<&str> = self.ordered().map(|group| group.name.as_str()).collect();
+        let implicit = !known.contains(&"default");
+        let count = known.len() + usize::from(implicit);
+        let Some(names) = names else { return Ok(mask(0..count)) };
+        if names.is_empty() {
+            return Err("the list of groups is empty; leave it out for all groups".into());
+        }
+        let number = |name: &String| match known.iter().position(|known| known == name) {
+            Some(index) => Ok(index + usize::from(implicit)),
+            None if name == "default" => Ok(0),
+            None => Err(format!("there is no group {name:?}")),
+        };
+        Ok(mask(names.iter().map(number).collect::<Result<Vec<_>, _>>()?))
+    }
+
+    fn rules(&self, compiler: &mut Compiler) -> Result<(), Problem> {
+        for (number, rule) in (1..).zip(&self.rule) {
+            let wrong = |what: &str| Problem::new(format!("rule {number}"), what);
+            let action = action(&rule.action).map_err(wrong)?;
+            let answer = match rule.answer.as_deref() {
+                None => None,
+                Some(_) if action == Action::Allow => return Err(wrong("a rule that allows has no answer")),
+                Some("refused") => Some(BlockAnswer::Refused),
+                Some("drop") => Some(BlockAnswer::Drop),
+                Some(text) => Some(match addresses(text) {
+                    Some((Some(v4), Some(v6))) => BlockAnswer::Address(v4, v6),
+                    Some((Some(v4), None)) => BlockAnswer::AddressV4(v4),
+                    Some(_) => return Err(wrong("an IPv6 address needs an IPv4 address before it")),
+                    None => block_answer(text, &self.server.block_address)
+                        .map_err(|_| wrong("the answer must be null, nodata, nxdomain, address, address-v4, refused, drop or an address; for another name use [[redirect]]"))?,
+                }),
+            };
+            let groups = self.mask(rule.groups.as_ref()).map_err(|what| wrong(&what))?;
+            let content = Rule { groups, action, answer };
+            let expression = rule.matches.strip_prefix('/').and_then(|rest| rest.strip_suffix('/'));
+            if let Some(expression) = expression {
+                let types = rule.types.iter().map(|text| {
+                    query_type(text).ok_or_else(|| {
+                        wrong("a query type is unknown; use its name in capital letters, or for example TYPE65")
+                    })
+                });
+                let listed = types.collect::<Result<Vec<_>, _>>()?;
+                let types = if listed.is_empty() { Types::all() } else { Types { listed, except: false } };
+                compiler.add_regex(expression, types, rule.invert, content);
+            } else if rule.invert || !rule.types.is_empty() {
+                return Err(wrong("types and invert need a regular expression between slashes"));
+            } else {
+                let (name, subdomains) = pattern(&rule.matches).map_err(wrong)?;
+                compiler.add_rule(&name, subdomains, content);
+            }
+        }
+        Ok(())
+    }
+
+    fn local(&self, compiler: &mut Compiler) -> Result<(), Problem> {
+        for zone in &self.zone {
+            let wrong = |what: &str| Problem::new(format!("zone {}", zone.name), what);
+            let own = name(&zone.name).map_err(wrong)?;
+            if own.labels().last() == Some(b"local") {
+                return Err(wrong("devices use names below local among themselves; use home.arpa or internal"));
+            }
+            let reverse = zone.reverse.iter().map(|text| {
+                let network: Network = text.parse().map_err(wrong)?;
+                Ok((network.address, network.prefix))
+            });
+            let public = match zone.hidden.as_deref() {
+                None | Some("nxdomain") => false,
+                Some("public") => true,
+                Some(_) => return Err(wrong("hidden must be nxdomain or public")),
+            };
+            let forward =
+                zone.forward.as_deref().map(|text| server(text).ok_or_else(|| wrong("forward is not an address")));
+            compiler.add_zone(Zone {
+                name: own,
+                reverse: reverse.collect::<Result<_, Problem>>()?,
+                groups: self.mask(zone.groups.as_ref()).map_err(|what| wrong(&what))?,
+                public,
+                forward: forward.transpose()?,
+            });
+        }
+        for (number, record) in (1..).zip(&self.record) {
+            let wrong = |what: &str| Problem::new(format!("record {number}"), what);
+            let data = RecordData::parse(&record.rtype, &record.data).map_err(wrong)?;
+            if record.ttl > 604_800 {
+                return Err(wrong("the lifetime is longer than a week"));
+            }
+            compiler.add_record(&name(&record.name).map_err(wrong)?, data, record.ttl);
+        }
+        for (number, redirect) in (1..).zip(&self.redirect) {
+            let wrong = |what: &str| Problem::new(format!("redirect {number}"), what);
+            let (from, subdomains) = pattern(&redirect.matches).map_err(wrong)?;
+            let target = match addresses(&redirect.to) {
+                Some((v4, v6)) => Target::Address(v4, v6),
+                None => Target::Name(name(&redirect.to).map_err(wrong)?),
+            };
+            if target == Target::Name(from) {
+                return Err(wrong("it leads to itself"));
+            }
+            let groups = self.mask(redirect.groups.as_ref()).map_err(|what| wrong(&what))?;
+            compiler.add_redirect(&from, subdomains, groups, target);
+        }
+        Ok(())
+    }
+
+    /// Names the entry that an error of the compiler is about.
+    pub fn explain(&self, error: &CompileError) -> Problem {
+        // The compiler counts rules from 0.
+        match error {
+            CompileError::Contradiction(a, b) => Problem::new(
+                format!("rule {}", a + 1),
+                format!("it says the opposite of rule {} for the same name and group", b + 1),
+            ),
+            CompileError::Regex(rule, what) => Problem::new(format!("rule {}", rule + 1), what),
+            other => Problem::new("", other.to_string()),
+        }
+    }
+}
+
+fn add_client(compiler: &mut Compiler, client: &str, group: u8) -> Result<(), String> {
+    let result = if let Some(text) = client.strip_prefix("mac:") {
+        compiler.add_mac(mac(text).ok_or("it is not a MAC address such as 02:00:00:00:00:01")?, group)
+    } else if let Some(text) = client.strip_prefix("host:") {
+        compiler.add_host(&name(text)?, group)
+    } else if let Some(text) = client.strip_prefix("if:") {
+        compiler.add_interface(text, group)
+    } else {
+        let network: Network = client.parse()?;
+        compiler.add_network(network.address, network.prefix, group)
+    };
+    result.map_err(|error| error.to_string())
+}
+
+fn action(text: &str) -> Result<Action, &'static str> {
+    match text {
+        "allow" => Ok(Action::Allow),
+        "block" => Ok(Action::Block),
+        _ => Err("it must be allow or block"),
+    }
+}
+
+fn mask(groups: impl IntoIterator<Item = usize>) -> Mask {
+    let mut mask = [0; 4];
+    for group in groups {
+        if let Some(word) = mask.get_mut(group / 64) {
+            *word |= 1 << (group % 64);
+        }
+    }
+    mask
+}
+
+/// Such names also serve as file names.
+fn is_label(text: &str) -> bool {
+    let allowed = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
+    (1..=40).contains(&text.len()) && text.bytes().all(allowed)
+}

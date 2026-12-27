@@ -1,0 +1,197 @@
+use std::net::SocketAddr;
+
+use serde::Deserialize;
+
+use crate::{MAX_CONFIG, Problem, contains_secret};
+
+/// The whole file. Unknown entries are errors, so that a typing mistake is noticed.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// The DNS server.
+    pub server: Server,
+    /// Where names are looked up.
+    pub upstream: Vec<Upstream>,
+    /// Client groups. The group `default` always exists.
+    pub group: Vec<Group>,
+    /// Subscribed lists.
+    pub list: Vec<List>,
+    /// Own rules.
+    pub rule: Vec<Rule>,
+    /// Local zones.
+    pub zone: Vec<Zone>,
+    /// Own records.
+    pub record: Vec<Record>,
+    /// Redirections by domain.
+    pub redirect: Vec<Redirect>,
+}
+
+/// `[server]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Server {
+    /// Addresses with ports to listen on.
+    pub listen: Vec<SocketAddr>,
+    /// Networks that may ask. Without an entry: all private networks.
+    pub clients: Vec<String>,
+    /// The answer to blocked queries.
+    pub block_answer: String,
+    /// The addresses for `block_answer = "address"` and `"address-v4"`.
+    pub block_address: Vec<std::net::IpAddr>,
+    /// Memory for stored answers in megabytes.
+    pub cache_mb: u32,
+    /// Queries per second for each client and thread; 0 is no limit.
+    pub rate: u32,
+    /// Threads; 0 chooses by the number of processor cores.
+    pub workers: u32,
+}
+
+impl Default for Server {
+    fn default() -> Server {
+        Server {
+            listen: vec![([0, 0, 0, 0], 53).into(), ([0u16; 8], 53).into()],
+            clients: Vec::new(),
+            block_answer: "null".into(),
+            block_address: Vec::new(),
+            cache_mb: 4,
+            rate: 1000,
+            workers: 0,
+        }
+    }
+}
+
+/// `[[upstream]]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    /// For example `udp://9.9.9.9`.
+    pub url: String,
+}
+
+/// `[[group]]`
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    /// Its name.
+    pub name: String,
+    /// Networks, `mac:<address>`, `host:<name>` or `if:<interface>`.
+    #[serde(default)]
+    pub clients: Vec<String>,
+    /// Names of lists.
+    #[serde(default)]
+    pub lists: Vec<String>,
+    /// `allow`, or `block` for a strict group.
+    pub default: Option<String>,
+    /// An answer other than that of the server.
+    pub block_answer: Option<String>,
+    /// Filtered search at Google, Bing and DuckDuckGo.
+    #[serde(default)]
+    pub safe_search: bool,
+    /// `strict` or `moderate`.
+    pub youtube: Option<String>,
+}
+
+/// `[[list]]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct List {
+    /// Its name.
+    pub name: String,
+    /// Where it is loaded from.
+    pub url: String,
+    /// `block` or `allow`.
+    pub action: String,
+}
+
+/// `[[rule]]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// `name`, `||name^` for the name with all names below it, or `/regular expression/`.
+    #[serde(rename = "match")]
+    pub matches: String,
+    /// Query types; only with a regular expression.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// Applies to everything that does not match; only with a regular expression.
+    #[serde(default)]
+    pub invert: bool,
+    /// `allow` or `block`.
+    pub action: String,
+    /// An answer other than that of the group, or an address.
+    pub answer: Option<String>,
+    /// Names of groups. Without it: all.
+    pub groups: Option<Vec<String>>,
+}
+
+/// `[[zone]]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    /// Its name.
+    pub name: String,
+    /// Networks whose reverse names belong to it.
+    #[serde(default)]
+    pub reverse: Vec<String>,
+    /// Names of the groups that see it. Without it: all.
+    pub groups: Option<Vec<String>>,
+    /// What the others get: `nxdomain` or `public`.
+    pub hidden: Option<String>,
+    /// The server that knows it.
+    pub forward: Option<String>,
+}
+
+/// `[[record]]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    /// The complete name.
+    pub name: String,
+    /// The type.
+    #[serde(rename = "type")]
+    pub rtype: String,
+    /// The data, as in a zone file.
+    pub data: String,
+    /// The lifetime in seconds.
+    #[serde(default = "lifetime")]
+    pub ttl: u32,
+}
+
+fn lifetime() -> u32 {
+    300
+}
+
+/// `[[redirect]]`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redirect {
+    /// `name`, or `||name^` for the name with all names below it.
+    #[serde(rename = "match")]
+    pub matches: String,
+    /// A name, an address, or an IPv4 and an IPv6 address with a space between them.
+    pub to: String,
+    /// Names of groups. Without it: all.
+    pub groups: Option<Vec<String>>,
+}
+
+impl Config {
+    /// Reads a file and checks everything that can be checked without the lists.
+    pub fn parse(text: &str) -> Result<Config, Problem> {
+        if text.len() > MAX_CONFIG {
+            return Err(Problem::new("", "the file is larger than 4 MB"));
+        }
+        if let Some(line) = contains_secret(text) {
+            let what = "this looks like a password or a private key; secrets belong into separate files";
+            return Err(Problem::new(format!("line {line}"), what));
+        }
+        let config: Config = toml::from_str(text).map_err(|error| {
+            // The text form of the error would quote the line.
+            let at = error.span().map_or(0, |span| span.start).min(text.len());
+            let line = text.as_bytes()[..at].iter().filter(|byte| **byte == b'\n').count() + 1;
+            Problem::new(format!("line {line}"), error.message())
+        })?;
+        config.compiler()?;
+        config.settings()?;
+        Ok(config)
+    }
+}
