@@ -2,7 +2,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 
 use pacod_gate_policy::Client;
-use pacod_gate_sys::neighbour::{self, InterfaceName, Mac, Neighbours};
+use pacod_gate_sys::neighbour::{InterfaceName, Mac, Neighbours};
 
 use crate::network::client;
 
@@ -50,7 +50,7 @@ impl Lookup for Neighbours {
     }
 
     fn name(&mut self, interface: u32) -> Option<InterfaceName> {
-        neighbour::interface_name(interface)
+        Neighbours::name(self, interface)
     }
 }
 

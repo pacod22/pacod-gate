@@ -65,6 +65,8 @@ jobs:
         run: cargo xtask package "$TARGET"
       - name: Run
         run: ./dist/pacod-gate-"$TARGET" --version
+      - name: Separate users
+        run: sudo sh packaging/tests/users.sh "dist/pacod-gate-$TARGET"
       - name: A second build in another directory gives the same bytes
         run: |
           git worktree add "$RUNNER_TEMP/again" HEAD

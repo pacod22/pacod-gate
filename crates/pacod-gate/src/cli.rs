@@ -7,10 +7,10 @@ use std::net::IpAddr;
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
     Activated, Applied, Call, Checked, Explained, Failure, Line, MAX_LINES, MAX_PAUSE, Outcome, RolledBack, Search,
-    Service, Status, Store, Updated, printable, request,
+    Service, Status, Store, Updated, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
-use pacod_gate_sys::clock;
+use pacod_gate_sys::{clock, user};
 use pacod_gate_wire::Name;
 use serde::de::DeserializeOwned;
 
@@ -128,8 +128,11 @@ fn read(file: &str) -> Result<Vec<u8>, String> {
     Ok(text)
 }
 
-/// Carries out a command and writes the result for people.
-pub fn run(command: &Command, store: Store) -> Finished {
+/// Carries out a command and writes the result for people. `words` are those it was read from.
+pub fn run(command: &Command, words: &[&str], store: Store) -> Finished {
+    if let Some(owner) = other_owner(&store) {
+        return run_as(owner, command, words, &store);
+    }
     let service = Service::new(store, std::env::current_exe()?);
     match command {
         Command::Check(file) => {
@@ -144,6 +147,43 @@ pub fn run(command: &Command, store: Store) -> Finished {
         }
         Command::Call(call) => show(&service, call),
     }
+}
+
+/// The user and group to whom the store belongs, if the administrator is about to change it without
+/// the help of `control`. Files that belong to the administrator would be useless for both processes.
+fn other_owner(store: &Store) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    if user::effective() != 0 || is_running(&store.api_socket()) {
+        return None;
+    }
+    let owner = fs::metadata(store.root()).ok()?;
+    (owner.uid() != 0).then(|| (owner.uid(), owner.gid()))
+}
+
+/// Starts the same command as another user, without any right of this one.
+fn run_as((user, group): (u32, u32), command: &Command, words: &[&str], store: &Store) -> Finished {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command as Process, Stdio};
+    let mut words = words.to_vec();
+    let mut process = Process::new(std::env::current_exe()?);
+    // The other user may not be able to read the file, so its content goes through a pipe.
+    let content = match command {
+        Command::Check(file) | Command::Apply(file) => {
+            words[1] = "-";
+            Some(read(file)?)
+        }
+        Command::Call(_) => None,
+    };
+    process.args(words).arg("--state").arg(store.root()).current_dir("/").uid(user).gid(group);
+    process.stdin(if content.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut process = process.spawn()?;
+    if let (Some(mut stdin), Some(content)) = (process.stdin.take(), content) {
+        // An error shows in the result of the process.
+        let _ = stdin.write_all(&content);
+    }
+    let status = process.wait()?;
+    // It has said itself what went wrong.
+    if status.success() { Ok(()) } else { std::process::exit(status.code().unwrap_or(1)) }
 }
 
 fn show(service: &Service, call: &Call) -> Finished {

@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pacod_gate_config::{Config, List};
 use pacod_gate_lists::Reason;
+use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -266,6 +267,10 @@ struct Parsed {
 /// Returns the answer for the parent.
 pub fn fetch_list(input: impl Read, output: impl Write) -> Result<String, String> {
     let order: Order = serde_json::from_reader(input.take(MAX_ANSWER)).map_err(|error| error.to_string())?;
+    // Only what this one file needs. If the system cannot do it, `control` has asked for consent.
+    let own = order.ca_file.iter().map(PathBuf::as_path);
+    let read: Vec<&Path> = own.chain(crate::fetch::ROOTS.iter().map(Path::new)).collect();
+    protect(&read, Calls::Fetch)?;
     let mut output = BufWriter::with_capacity(64 << 10, output);
     let fetched = crate::fetch::fetch(&order, &mut output)?;
     serde_json::to_string(&fetched).map_err(|error| error.to_string())
@@ -274,6 +279,7 @@ pub fn fetch_list(input: impl Read, output: impl Write) -> Result<String, String
 /// The process that parses: reads a list in any format from `input`, and writes the names it
 /// contains, one in each line, to `output`. Returns the answer for the parent.
 pub fn parse_list(input: impl Read, output: impl Write) -> Result<String, String> {
+    protect(&[], Calls::Parse)?;
     let mut output = BufWriter::with_capacity(64 << 10, output);
     let mut result = Ok(());
     let report = pacod_gate_lists::parse(BufReader::with_capacity(64 << 10, input), MAX_LIST, |entry| {
@@ -286,6 +292,12 @@ pub fn parse_list(input: impl Read, output: impl Write) -> Result<String, String
     result.and_then(|()| output.flush()).map_err(|error| error.to_string())?;
     let ignored = Reason::ALL.iter().map(|reason| report.ignored(*reason).count).sum();
     serde_json::to_string(&Parsed { names: report.entries, ignored }).map_err(|error| error.to_string())
+}
+
+/// Takes all other rights away from this process.
+fn protect(read: &[&Path], calls: Calls) -> Result<(), String> {
+    let rights = Rights { read, write: &[], execute: &[], calls };
+    sandbox::enter(&rights).map(drop).map_err(|error| format!("the process cannot be protected: {error}"))
 }
 
 /// How many different lines were added and removed.

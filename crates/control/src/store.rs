@@ -107,6 +107,16 @@ impl Store {
         self.root.join("log")
     }
 
+    /// The directory of everything.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The directory of all versions.
+    pub fn versions_directory(&self) -> PathBuf {
+        self.root.join("versions")
+    }
+
     /// The socket of the DNS process.
     pub fn dns_socket(&self) -> PathBuf {
         self.root.join("dns").join("socket")

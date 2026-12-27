@@ -30,6 +30,7 @@ pub type Out<'a> = &'a mut dyn FnMut(Vec<u8>) -> bool;
 pub struct Service {
     store: Store,
     program: PathBuf,
+    unprotected: Vec<String>,
 }
 
 impl From<Error> for Failure {
@@ -58,7 +59,12 @@ impl From<LinkError> for Failure {
 impl Service {
     /// `program` is this program; it is started again to load lists.
     pub fn new(store: Store, program: PathBuf) -> Service {
-        Service { store, program }
+        Service { store, program, unprotected: Vec::new() }
+    }
+
+    /// Notes which protections the process of this service lacks, for `status`.
+    pub fn lacks(self, unprotected: Vec<String>) -> Service {
+        Service { unprotected, ..self }
     }
 
     /// The store behind it.
@@ -122,6 +128,7 @@ impl Service {
                 messages.push(format!("the DNS process still uses version {}", dns.version));
             }
             messages.extend(dns.restart.iter().map(|what| format!("{what} is used only after a restart of dns")));
+            messages.extend(dns.unprotected.iter().map(|what| format!("dns runs without {what}")));
             if dns.failing {
                 messages.push("the query log cannot be written".into());
             }
@@ -132,6 +139,7 @@ impl Service {
                 }),
             );
         }
+        messages.extend(self.unprotected.iter().map(|what| format!("control runs without {what}")));
         let updates = self.updater().attempts();
         if updates.failures > 0 {
             messages.push(format!("the last {} attempts to load all lists have failed", updates.failures));

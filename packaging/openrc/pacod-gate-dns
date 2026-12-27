@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+
+name="pacod-gate DNS server"
+description="Answers, filters and forwards DNS queries"
+supervisor="supervise-daemon"
+command="/usr/bin/pacod-gate"
+command_args="dns"
+command_user="pacod-gate-dns:pacod-gate"
+capabilities="^cap_net_bind_service"
+no_new_privs="yes"
+umask="0027"
+rc_ulimit="-n 8192"
+respawn_delay=5
+respawn_max=0
+
+depend() {
+	need net
+	provide dns
+	after firewall
+}
+
+start_pre() {
+	checkpath -d -m 0750 -o pacod-gate:pacod-gate /var/lib/pacod-gate /var/lib/pacod-gate/versions
+	checkpath -d -m 0750 -o pacod-gate-dns:pacod-gate /var/lib/pacod-gate/log /var/lib/pacod-gate/dns
+}

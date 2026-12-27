@@ -96,6 +96,8 @@ pub struct State {
     pub paused: Vec<(String, u64)>,
     /// Settings that are used only after a restart.
     pub restart: Vec<String>,
+    /// Protections that the system lacks.
+    pub unprotected: Vec<String>,
 }
 
 /// The most frequent names and clients since the start of the DNS process.
@@ -170,6 +172,11 @@ impl Link {
     pub fn explain(&self, name: String, qtype: u16, client: IpAddr) -> Result<Explained, LinkError> {
         self.ask(&Request::Explain { name, qtype, client })
     }
+}
+
+/// Whether a process listens on this socket. If in doubt, yes.
+pub fn is_running(path: &Path) -> bool {
+    !matches!(connect(path), Ok(None))
 }
 
 /// Connects to a socket. `None` if nobody listens there.

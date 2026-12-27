@@ -34,4 +34,4 @@
 
 - Commands of later releases: `devices`, `leases`, `app-password`, `backup`, `restore`, `debug-report`, `ca`; in `status`, load, temperature and free space (PLAN.md: release 0.2).
 - `explain <URL>` explains the host only. URL rules come with release 0.3.
-- Who may use the sockets is decided by file permissions alone until work package 3.5.
+- Who may use the sockets is decided by the users and file modes in ADR 0020. The API itself has no login yet; that follows with the web interface.

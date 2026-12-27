@@ -90,8 +90,9 @@ fn a_configuration_is_checked_applied_served_and_taken_back() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("the server starts");
-    let mut line = String::new();
-    BufReader::new(server.stderr.take().expect("a pipe")).read_line(&mut line).expect("text");
+    // Notices about missing protection can come first.
+    let mut lines = BufReader::new(server.stderr.take().expect("a pipe")).lines().map_while(Result::ok);
+    let line = lines.find(|line| line.contains("listening on")).expect("the server listens");
     let address = line.trim().rsplit(' ').next().expect("an address");
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
     socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("set");

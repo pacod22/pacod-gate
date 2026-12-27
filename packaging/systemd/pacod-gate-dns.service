@@ -1,0 +1,41 @@
+[Unit]
+Description=pacod-gate DNS server
+Documentation=https://github.com/pacod22/pacod-gate
+After=network.target
+Before=nss-lookup.target
+Wants=nss-lookup.target
+# Also after a long time without a configuration: it starts as soon as there is one.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/pacod-gate dns
+Restart=always
+RestartSec=5
+User=pacod-gate-dns
+Group=pacod-gate
+UMask=0027
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+LimitNOFILE=8192
+OOMScoreAdjust=-500
+# The program protects itself with Landlock and seccomp. These work also if the kernel lacks both.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pacod-gate/log /var/lib/pacod-gate/dns
+InaccessiblePaths=/var/lib/pacod-gate/control
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -33,7 +33,7 @@ const TOTAL: Duration = Duration::from_secs(900);
 /// Longest value that is kept to ask for changes only.
 const MAX_MARK: usize = 1024;
 /// Where systems keep the certificate authorities they trust.
-const ROOTS: [&str; 4] = [
+pub(crate) const ROOTS: [&str; 4] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
     "/etc/ssl/ca-bundle.pem",

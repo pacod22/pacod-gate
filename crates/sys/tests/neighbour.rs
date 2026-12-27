@@ -1,12 +1,12 @@
 //! What the kernel says about addresses, compared with its own files.
 
-use pacod_gate_sys::neighbour::{Neighbours, interface_name};
+use pacod_gate_sys::neighbour::Neighbours;
 
 #[test]
 fn an_interface_that_does_not_exist_has_no_name() {
-    assert_eq!(interface_name(0), None);
-    assert_eq!(interface_name(u32::MAX), None);
-    let name = interface_name(1).expect("the loopback interface");
+    assert_eq!(Neighbours::open().expect("a connection").name(0), None);
+    assert_eq!(Neighbours::open().expect("a connection").name(u32::MAX), None);
+    let name = Neighbours::open().expect("a connection").name(1).expect("the loopback interface");
     assert!(name.starts_with(b"lo"));
 }
 
@@ -38,7 +38,7 @@ fn the_kernel_knows_the_gateway() {
         return;
     };
     let interface = neighbours.interface(gateway.into()).expect("a route");
-    let name = interface_name(interface).expect("a name");
+    let name = Neighbours::open().expect("a connection").name(interface).expect("a name");
     assert_eq!(String::from_utf8_lossy(&name).trim_end_matches('\0'), device);
 
     let socket = UdpSocket::bind("0.0.0.0:0").expect("a socket");

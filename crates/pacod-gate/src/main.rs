@@ -5,10 +5,13 @@ mod cli;
 mod dns;
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use pacod_gate_control::{Access, Error, Service, Store, fetch_list, listen, now, parse_list, serve};
+use pacod_gate_sys::sandbox::{self, Calls, Rights};
+use pacod_gate_sys::user;
 
 const STATE: &str = "/var/lib/pacod-gate";
 const USAGE: &str = "\
@@ -38,6 +41,9 @@ Commands:
 Commands use the control process if it is running, and do the work themselves if not.
 
 Options:
+  --allow-missing-protection
+                       for control: start although the system cannot protect files or system
+                       calls; status shows what is missing
   --state <directory>  where configuration, policy and lists are kept
                        (default: /var/lib/pacod-gate)
   -h, --help           show this text
@@ -45,6 +51,7 @@ Options:
 ";
 
 fn main() -> ExitCode {
+    user::share_with_group();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // An argument that is not UTF-8 becomes None and falls through to wrong usage.
     let words: Vec<_> = args.iter().map(|arg| arg.to_str()).collect();
@@ -57,7 +64,8 @@ fn main() -> ExitCode {
         [Some("-h" | "--help")] => print(USAGE),
         [Some("-V" | "--version")] => print(concat!("pacod-gate ", env!("CARGO_PKG_VERSION"), "\n")),
         [Some("dns")] => finish("dns", dns::run(store)),
-        [Some("control")] => finish("control", control(store)),
+        [Some("control")] => finish("control", control(store, false)),
+        [Some("control"), Some("--allow-missing-protection")] => finish("control", control(store, true)),
         [Some(role @ ("dhcp" | "gateway"))] => {
             eprintln!("pacod-gate {role}: not implemented yet");
             ExitCode::FAILURE
@@ -68,7 +76,7 @@ fn main() -> ExitCode {
         ref words => {
             let words = words.iter().copied().collect::<Option<Vec<&str>>>().unwrap_or_default();
             match cli::Command::parse(&words) {
-                Some(command) => finish(words[0], cli::run(&command, store)),
+                Some(command) => finish(words[0], cli::run(&command, &words, store)),
                 None => usage(),
             }
         }
@@ -102,11 +110,27 @@ fn child(result: Result<String, String>) -> ExitCode {
 }
 
 /// Loads lists at the planned times and answers the API.
-fn control(store: Store) -> Finished {
+fn control(store: Store, consent: bool) -> Finished {
     // Also without a configuration: the first one can come through the API.
     // `dns` must not reach it: whoever can use the API can change the configuration.
     let socket = listen(&store.api_socket(), Access::Owner)?;
-    let service = Arc::new(Service::new(store, std::env::current_exe()?));
+    let program = std::env::current_exe()?;
+    // Before the first thread; see `sandbox`. Reading is not limited here: the certificates of list
+    // providers can be anywhere, and the user of this process decides what it can read.
+    let unprotected = sandbox::enter(&Rights {
+        read: &[Path::new("/")],
+        write: &[store.root(), &std::env::temp_dir(), Path::new("/dev/null")],
+        execute: &[&program],
+        calls: Calls::Control,
+    })?;
+    if !unprotected.is_empty() && !consent {
+        return Err(format!(
+            "this system lacks {}; to start anyway, use --allow-missing-protection",
+            unprotected.join(" and ")
+        )
+        .into());
+    }
+    let service = Arc::new(Service::new(store, program).lacks(unprotected));
     let planned = service.clone();
     std::thread::Builder::new().name("lists".into()).spawn(move || update(&planned))?;
     eprintln!("pacod-gate control: started");

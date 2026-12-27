@@ -15,6 +15,10 @@ workspace = true
 libc.workspace = true
 memmap2.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+seccompiler.workspace = true
+
 [features]
 # For tests only.
 counting-allocator = []

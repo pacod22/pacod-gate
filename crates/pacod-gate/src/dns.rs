@@ -15,6 +15,8 @@ use pacod_gate_control::{
 use pacod_gate_dns::{Handle, Network, Server, Settings, Step};
 use pacod_gate_policy::{Action, Cause, Policy, Recognised, Route};
 use pacod_gate_qlog::{self as qlog, Level, Log, Status};
+use pacod_gate_sys::sandbox::{self, Calls, Rights};
+use pacod_gate_sys::signal::End;
 use pacod_gate_wire::{Header, Name, Question, Records, qtype};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -67,6 +69,18 @@ pub fn run(store: Store) -> Finished {
     let socket = listen(&store.dns_socket(), Access::Group)?;
     let directory = store.log();
     fs::create_dir_all(&directory)?;
+    let end = End::prepare()?;
+    // Before the first thread, because threads take the protection over from the one that starts
+    // them. DNS without protection is better than no DNS, so what is missing only shows in `status`.
+    let unprotected = sandbox::enter(&Rights {
+        read: &[&store.versions_directory()],
+        write: &[&directory, store.dns_socket().parent().ok_or("the socket has no directory")?],
+        execute: &[],
+        calls: Calls::Dns,
+    })?;
+    for what in &unprotected {
+        eprintln!("pacod-gate dns: this system lacks {what}");
+    }
     let limit = u64::from(config.log.max_mb) << 20;
     let log = Arc::new(Log::start(qlog::Settings { directory, level, days: config.log.days, limit })?);
     settings.log = Some(log.clone());
@@ -83,16 +97,27 @@ pub fn run(store: Store) -> Finished {
         groups: RefCell::new(groups(&config)),
         paused: RefCell::default(),
         start: Instant::now(),
+        unprotected,
     };
+    let log = role.log.clone();
     let (sender, failed) = oneshot::channel();
     std::thread::Builder::new().name("wait".into()).spawn(move || sender.send(server.wait()))?;
+    let (asked, stop) = oneshot::channel();
+    std::thread::Builder::new().name("end".into()).spawn(move || {
+        end.wait();
+        asked.send(())
+    })?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    LocalSet::new().block_on(&runtime, async move {
+    let result = LocalSet::new().block_on(&runtime, async move {
         tokio::select! {
+            _ = stop => Ok(()),
             result = failed => Ok(result.map_err(|_| "a thread has stopped")??),
             result = serve(socket, Rc::new(role)) => result,
         }
-    })
+    });
+    // The last seconds would be missing otherwise.
+    log.flush(PATIENCE);
+    result
 }
 
 /// What cannot change while the server runs.
@@ -136,6 +161,8 @@ struct Role {
     /// By name, because a group can have another number in the next version.
     paused: RefCell<Vec<(String, Instant)>>,
     start: Instant,
+    /// Protections that this system lacks.
+    unprotected: Vec<String>,
 }
 
 async fn serve(socket: StdListener, role: Rc<Role>) -> Finished {
@@ -263,6 +290,7 @@ impl Role {
             failing: counters.failing,
             paused: paused.map(|(name, until)| (name.clone(), left(until))).collect(),
             restart: self.restart(),
+            unprotected: self.unprotected.clone(),
         }
     }
 

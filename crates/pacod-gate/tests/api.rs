@@ -111,6 +111,9 @@ fn ask(address: &str, name: &str) -> [u8; 4] {
     *reply[..length].last_chunk().expect("four bytes")
 }
 
+/// Only Linux can protect a process, and an emulator cannot. Whether the protection works is tested in
+/// `sandbox.rs`.
+const CONTROL: &[&str] = &["control", "--allow-missing-protection"];
 const BLOCKED: [u8; 4] = [0; 4];
 const OPEN: [u8; 4] = [127, 0, 0, 1];
 const SERVER: &str = "[server]\nlisten = [\"127.0.0.1:0\"]\n";
@@ -136,7 +139,7 @@ fn all_commands_of_release_0_1_work() {
         let _ = std::fs::remove_dir_all(world.place.join("state"));
         world.page("/a.txt", answer("200 OK", "", "||listed.example^\n||second.example^\n||third.example^\n"));
         let control = with_control.then(|| {
-            let role = Role::start(&world, &["control"]);
+            let role = Role::start(&world, CONTROL);
             role.wait_for("started");
             role
         });
@@ -207,7 +210,9 @@ fn all_commands_of_release_0_1_work() {
         let output = text(&world.run(&["status"]));
         assert!(output.contains("configuration: version 3 is active; kept: 1, 2, 3\n"), "{output}");
         assert!(output.contains("list a: 4 names, loaded 20"), "{output}");
-        assert_eq!(output.matches("attention: ").count(), 2, "restart and pause: {output}");
+        let messages =
+            output.lines().filter(|line| line.starts_with("attention") && !line.contains("without protection"));
+        assert_eq!(messages.count(), 2, "restart and pause: {output}");
         drop(control);
     }
 }
@@ -215,7 +220,7 @@ fn all_commands_of_release_0_1_work() {
 #[test]
 fn the_api_answers_over_http() {
     let world = World::new();
-    let control = Role::start(&world, &["control"]);
+    let control = Role::start(&world, CONTROL);
     control.wait_for("started");
     let mode = |path: &std::path::Path| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
     let socket = world.store().api_socket();
@@ -245,21 +250,21 @@ fn the_api_answers_over_http() {
     assert!(line.contains("\"name\":\"secret.example\",\"type\":\"A\",\"status\":\"forwarded\""), "{line}");
 
     // A second process does not take the socket of the first one.
-    for role in ["control", "dns"] {
-        let output = world.run(&[role]);
+    for role in [CONTROL, &["dns"]] {
+        let output = world.run(role);
         assert_eq!(output.status.code(), Some(1));
         assert!(text(&output).contains("another process is running already"), "{}", text(&output));
     }
     // One that was killed does not stand in the way.
     drop(control);
-    Role::start(&world, &["control"]).wait_for("started");
+    Role::start(&world, CONTROL).wait_for("started");
 }
 
 #[test]
 fn the_live_view_shows_new_queries() {
     let world = World::new();
     assert!(world.apply(&[], SERVER).status.success());
-    let control = Role::start(&world, &["control"]);
+    let control = Role::start(&world, CONTROL);
     control.wait_for("started");
     let (mut server, address) = dns(&world);
     ask(&address, "first.example");
@@ -311,7 +316,7 @@ fn stopping_control_under_load_loses_no_query() {
             })
             .collect();
         for _ in 0..5 {
-            let mut control = Role::start(&world, &["control"]);
+            let mut control = Role::start(&world, CONTROL);
             control.wait_for("started");
             // In the middle of a change.
             let mut change = Role::start(&world, &["rollback"]);
@@ -323,4 +328,45 @@ fn stopping_control_under_load_loses_no_query() {
         let total: u32 = clients.into_iter().map(|client| client.join().expect("no query was lost")).sum();
         assert!(total > 1000, "{total} queries");
     });
+}
+
+/// The last queries are in the log although it is written only every five seconds.
+#[test]
+fn dns_ends_in_order() {
+    let world = World::new();
+    assert!(world.apply(&[], SERVER).status.success());
+    let (mut server, address) = dns(&world);
+    ask(&address, "last.example");
+    let killed = Command::new("sh").arg("-c").arg(format!("kill {}", server.child.id())).status().expect("started");
+    assert!(killed.success());
+    assert_eq!(server.child.wait().expect("ended").code(), Some(0));
+    assert!(text(&world.run(&["log"])).contains(" last.example "));
+}
+
+/// Without a protection, `control` needs consent; with it, every thread of both processes has it.
+#[test]
+fn protection_is_complete_or_needs_consent() {
+    let world = World::new();
+    assert!(world.apply(&[], SERVER).status.success());
+    let control = Role::start(&world, &["control"]);
+    let line = control.lines.recv_timeout(Duration::from_secs(20)).expect("a line");
+    let (dns, _) = dns(&world);
+    let status = text(&world.run(&["status"]));
+    if line.contains("started") {
+        assert!(!status.contains("without protection"), "{status}");
+        for role in [&control, &dns] {
+            let threads = std::fs::read_dir(format!("/proc/{}/task", role.child.id())).expect("a process");
+            let mut count = 0;
+            for thread in threads {
+                let status = std::fs::read_to_string(thread.expect("a thread").path().join("status")).expect("text");
+                assert!(status.contains("\nSeccomp:\t2\n") && status.contains("\nNoNewPrivs:\t1\n"), "{status}");
+                count += 1;
+            }
+            assert!(count >= 2, "{count} threads");
+        }
+    } else {
+        assert!(std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"), "{line}");
+        assert!(line.contains("use --allow-missing-protection"), "{line}");
+        assert!(status.contains("attention: dns runs without protection of files"), "{status}");
+    }
 }

@@ -1,0 +1,53 @@
+#!/bin/sh
+# Tests that both processes work under users of their own, and that each one reaches only its files.
+# Runs as root in a container that is thrown away: it adds users and writes to /var/lib.
+#
+# Usage: users.sh <program>
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+cp "$1" /usr/bin/pacod-gate
+root=/var/lib/pacod-gate
+fail() { echo "FAILED: $1"; exit 1; }
+groupadd pacod-gate
+useradd -g pacod-gate -d $root -s /usr/sbin/nologin pacod-gate
+useradd -g pacod-gate -d $root -s /usr/sbin/nologin pacod-gate-dns
+# The same content as in the file for systemd.
+grep '^d ' "$(dirname "$0")/../systemd/pacod-gate.tmpfiles" | while read -r _ path mode user group _; do
+	install -d -m "$mode" -o "$user" -g "$group" "$path"
+done
+as_dns() { setpriv --reuid pacod-gate-dns --regid pacod-gate --clear-groups --no-new-privs "$@"; }
+
+umask 077
+cat > /root/config.toml <<'C'
+[server]
+listen = ["127.0.0.1:53"]
+[[upstream]]
+url = "udp://192.0.2.53"
+[[rule]]
+match = "blocked.example"
+action = "block"
+C
+# Without `control`, by the administrator, from a file that nobody else can read.
+pacod-gate apply /root/config.toml
+[ -z "$(find $root -user root)" ] || fail "files of root in the store"
+
+setpriv --reuid pacod-gate --regid pacod-gate --clear-groups --no-new-privs pacod-gate control &
+setpriv --reuid pacod-gate-dns --regid pacod-gate --clear-groups --no-new-privs \
+	--inh-caps -all,+net_bind_service --ambient-caps -all,+net_bind_service \
+	--bounding-set -all,+net_bind_service pacod-gate dns &
+sleep 2
+pacod-gate status | grep -q 'dns: running' || fail "dns is not running"
+if pacod-gate status | grep 'without protection'; then fail "a protection is missing"; fi
+pacod-gate apply /root/config.toml | grep -q 'version 2 is active' || fail "no change through control"
+pacod-gate explain blocked.example --client 127.0.0.1 | grep -q 'blocked by rule 1' || fail "not blocked"
+[ -z "$(find $root -user root)" ] || fail "files of root in the store"
+
+# What an intruder in the DNS process could try. Without the protection of the program: only the
+# users count here.
+as_dns pacod-gate apply - < /root/config.toml && fail "dns can use the API"
+for path in $root/new $root/versions/new $root/lists/new $root/control/new; do
+	as_dns touch "$path" 2>/dev/null && fail "dns can write $path"
+done
+as_dns sh -c "echo > $root/versions/00000001/config.toml" 2>/dev/null && fail "dns can change a version"
+as_dns touch $root/log/allowed || fail "dns cannot write its log"
+echo "users: everything as expected"

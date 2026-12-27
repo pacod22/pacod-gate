@@ -1,0 +1,34 @@
+[Unit]
+Description=pacod-gate lists, configuration and API
+Documentation=https://github.com/pacod22/pacod-gate
+After=network.target
+
+[Service]
+Type=exec
+# If the kernel has neither Landlock nor seccomp, this fails. Whoever accepts that adds
+# --allow-missing-protection with "systemctl edit".
+ExecStart=/usr/bin/pacod-gate control
+Restart=on-failure
+RestartSec=5
+User=pacod-gate
+Group=pacod-gate
+UMask=0027
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pacod-gate
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

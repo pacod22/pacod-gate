@@ -3,7 +3,6 @@
 //! Two questions over netlink, each about one address. The kernel answers from its own tables and
 //! sends nothing into the network. Systems other than Linux, for development only, know nothing.
 
-use std::ffi::CStr;
 use std::io;
 use std::net::IpAddr;
 
@@ -12,14 +11,6 @@ pub type Mac = [u8; 6];
 
 /// Name of an interface, filled with zeros.
 pub type InterfaceName = [u8; libc::IF_NAMESIZE];
-
-/// The name of the interface with this number.
-pub fn interface_name(number: u32) -> Option<InterfaceName> {
-    let mut name = [0; libc::IF_NAMESIZE];
-    // SAFETY: the buffer has the size that the function requires, and lives during the call.
-    let result = unsafe { libc::if_indextoname(number, name.as_mut_ptr().cast()) };
-    (!result.is_null() && CStr::from_bytes_until_nul(&name).is_ok()).then_some(name)
-}
 
 /// A connection to the kernel.
 #[derive(Debug)]
@@ -44,6 +35,14 @@ impl Neighbours {
     pub fn interface(&mut self, _address: IpAddr) -> Option<u32> {
         None
     }
+
+    /// The name of the interface with this number.
+    pub fn name(&self, number: u32) -> Option<InterfaceName> {
+        let mut name = [0; libc::IF_NAMESIZE];
+        // SAFETY: the buffer has the size that the function requires, and lives during the call.
+        let result = unsafe { libc::if_indextoname(number, name.as_mut_ptr().cast()) };
+        (!result.is_null()).then_some(name)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -62,6 +61,13 @@ impl Neighbours {
     pub fn interface(&mut self, address: IpAddr) -> Option<u32> {
         self.netlink.interface(address.to_canonical()).ok().flatten()
     }
+
+    /// The name of the interface with this number.
+    ///
+    /// The function of the C library would open a Unix socket, which the DNS process must not do.
+    pub fn name(&self, number: u32) -> Option<InterfaceName> {
+        self.netlink.name(number)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -69,9 +75,9 @@ mod linux {
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::net::IpAddr;
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use super::Mac;
+    use super::{InterfaceName, Mac};
 
     const HEADER: usize = 16;
     /// `struct ndmsg` and `struct rtmsg` have the same size.
@@ -119,6 +125,17 @@ mod linux {
             let answer = self.ask(libc::RTM_GETROUTE, body, libc::RTA_DST, address, &mut buffer)?;
             let number = answer.and_then(|answer| attribute(answer, libc::RTA_OIF)?.try_into().ok());
             Ok(number.map(u32::from_ne_bytes))
+        }
+
+        pub(super) fn name(&self, number: u32) -> Option<InterfaceName> {
+            let index = libc::c_int::try_from(number).ok()?;
+            let ifr_ifru = libc::__c_anonymous_ifr_ifru { ifru_ifindex: index };
+            let mut request = libc::ifreq { ifr_name: [0; libc::IF_NAMESIZE], ifr_ifru };
+            // SAFETY: `request` has the type that belongs to SIOCGIFNAME and lives during the call. The
+            // kernel accepts this question on every kind of socket.
+            let result =
+                unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::SIOCGIFNAME as libc::Ioctl, &raw mut request) };
+            (result == 0).then(|| request.ifr_name.map(|byte| byte.to_ne_bytes()[0]))
         }
 
         /// Asks one question. The kernel has answered by the time the question is written.
