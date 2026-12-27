@@ -74,6 +74,14 @@ name = "pacod-gate-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "pacod-gate-lists",
+ "pacod-gate-wire",
+]
+
+[[package]]
+name = "pacod-gate-lists"
+version = "0.1.0"
+dependencies = [
  "pacod-gate-wire",
 ]
 

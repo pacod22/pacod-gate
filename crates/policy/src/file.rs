@@ -8,13 +8,15 @@
 //! | 16 | number of names, 8 bytes |
 //! | 24 | key of the hash, 16 bytes |
 //! | 40 | checksum of everything else, 8 bytes |
-//! | 48 | number of rules, groups and networks, 4 bytes each, then 4 bytes of zero |
+//! | 48 | number of rules, groups, networks and regular expressions, 4 bytes each |
 //! | 64 | 65,537 bucket starts of 4 bytes, then 4 bytes of zero |
 //! | then | names, 8 bytes each: lower 48 bits of the hash above 16 bits of list-set number |
 //! | then | list sets, 24 bytes each: lists for the name, lists for all names below it too (8 bytes each), first rule for the name, first rule for all names below it too (4 bytes each) |
 //! | then | rules, 64 bytes each: groups (32), next rule for the same name (4), action (4), answer (24) |
 //! | then | groups, 48 bytes each: allowing lists (8), blocking lists (8), default (8), answer (24) |
 //! | then | networks, 24 bytes each: address (16), length of the prefix (4), group (4); longest prefix first |
+//! | then | regular expressions, 40 bytes each: rule, counted from 0 (4), inverted (1), all types but the listed ones (1), number of types (1), zero (1), types (32) |
+//! | then | text of each regular expression: length (4), content |
 //!
 //! Rules are numbered from 1; 0 is no rule.
 //!
@@ -32,9 +34,10 @@ use pacod_gate_wire::Name;
 use siphasher::sip::SipHasher13;
 
 use crate::model::{Action, BlockAnswer, Cause, Decision, number};
+use crate::regex::Expressions;
 
 pub(crate) const MAGIC: &[u8; 8] = b"PACODPOL";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 pub(crate) const CHECKSUM: usize = 40;
 pub(crate) const BUCKETS: usize = 1 << 16;
 pub(crate) const STARTS: usize = 64;
@@ -44,6 +47,7 @@ pub(crate) const SET: usize = 24;
 pub(crate) const RULE: usize = 64;
 pub(crate) const GROUP: usize = 48;
 pub(crate) const NETWORK: usize = 24;
+pub(crate) const REGEX: usize = 40;
 
 /// A set of lists, one bit for each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -94,6 +98,8 @@ pub struct Policy {
     rules: Table,
     groups: Table,
     networks: Table,
+    regexes: Table,
+    expressions: Expressions,
 }
 
 /// Where records of one size are in the file.
@@ -144,7 +150,9 @@ impl Policy {
         let rules = Table { at, count: count(48)? };
         let groups = Table { at: at.saturating_add(rules.count * RULE), count: count(52)? };
         let networks = Table { at: groups.at.saturating_add(groups.count * GROUP), count: count(56)? };
-        if networks.at.saturating_add(networks.count * NETWORK) != map.len() {
+        let regexes = Table { at: networks.at.saturating_add(networks.count * NETWORK), count: count(60)? };
+        let texts = regexes.at.saturating_add(regexes.count * REGEX);
+        if texts > map.len() || (regexes.count == 0 && texts != map.len()) {
             return Err(damaged("its length is wrong"));
         }
         if u64_at(&map, CHECKSUM) != Some(checksum(&map)) {
@@ -163,7 +171,9 @@ impl Policy {
         if groups.count == 0 {
             return Err(damaged("it has no groups"));
         }
-        Ok(Policy { map, key, names, sets, rules, groups, networks })
+        let expressions =
+            Expressions::read(&map[texts..], regexes.count).ok_or(damaged("a regular expression is wrong"))?;
+        Ok(Policy { map, key, names, sets, rules, groups, networks, regexes, expressions })
     }
 
     /// Number of different names.
@@ -194,9 +204,14 @@ impl Policy {
     /// Decides about a name for a client group: own allow rule, own block rule, allowing list,
     /// blocking list, default of the group.
     ///
-    /// Reads only mapped memory, and does not allocate.
-    pub fn decide(&self, group: u8, name: &Name) -> Decision {
-        let found = self.find(name, Some(group));
+    /// Rules for a name are named as the cause before those with a regular expression. Does not
+    /// read files, and allocates only until the regular expressions have seen some names.
+    pub fn decide(&self, group: u8, name: &Name, qtype: u16) -> Decision {
+        let mut found = self.find(name, Some(group));
+        // Only an own allow rule cannot be overruled any more.
+        if self.regexes.count > 0 && found.allow.is_none() {
+            self.find_regexes(name, qtype, group, &mut found);
+        }
         let block = |cause, answer| Decision { action: Action::Block, cause, answer };
         let allow = |cause| Decision { action: Action::Allow, cause, answer: BlockAnswer::Null };
         let settings = self.groups.get(&self.map, group.into(), GROUP);
@@ -240,18 +255,29 @@ impl Policy {
         found
     }
 
+    fn find_regexes(&self, name: &Name, qtype: u16, group: u8, found: &mut Found) {
+        let matches = self.expressions.matches(name);
+        for index in 0..self.regexes.count {
+            let Some(regex) = self.regexes.get(&self.map, index, REGEX) else { return };
+            let listed = regex[8..].as_chunks::<2>().0.iter().take(regex[6].into());
+            let listed = listed.into_iter().any(|listed| u16::from_le_bytes(*listed) == qtype);
+            let matched = matches[index / 64] >> (index % 64) & 1 == 1;
+            // One of the two is always set: matched or inverted, listed or excepted.
+            if matched != (regex[4] == 1) && listed != (regex[5] == 1) {
+                let rule = u32_at(regex, 0).unwrap_or(u32::MAX);
+                if let Some(content) = self.rules.get(&self.map, rule as usize, RULE) {
+                    apply(content, rule, group, found);
+                }
+            }
+        }
+    }
+
     /// Goes through the rules for one name.
     fn follow(&self, first: Option<u32>, group: u8, found: &mut Found) {
         let mut next = first.unwrap_or(0);
         while let Some(index) = next.checked_sub(1) {
             let Some(rule) = self.rules.get(&self.map, index as usize, RULE) else { return };
-            if rule[usize::from(group / 8)] >> (group % 8) & 1 == 1 {
-                if rule[36] == 0 {
-                    found.allow.get_or_insert(index);
-                } else {
-                    found.block.get_or_insert((index, BlockAnswer::read(&rule[40..])));
-                }
-            }
+            apply(rule, index, group, found);
             // The compiler links every rule to a later one. So this ends.
             let following = u32_at(rule, 32).unwrap_or(0);
             next = if following > next { following } else { 0 };
@@ -268,6 +294,18 @@ impl Policy {
         let entry = entry.find(|entry| entry >> 16 >= wanted).filter(|entry| entry >> 16 == wanted)?;
         let sets = Table { at: NAMES + self.names * NAME, count: self.sets };
         sets.get(&self.map, (entry & 0xffff) as usize, SET)
+    }
+}
+
+/// Notes a matching rule if it is for this group. The first one of each kind counts.
+fn apply(rule: &[u8], index: u32, group: u8, found: &mut Found) {
+    if rule[usize::from(group / 8)] >> (group % 8) & 1 == 0 {
+        return;
+    }
+    if rule[36] == 0 {
+        found.allow.get_or_insert(index);
+    } else {
+        found.block.get_or_insert((index, BlockAnswer::read(&rule[40..])));
     }
 }
 

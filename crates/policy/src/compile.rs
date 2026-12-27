@@ -8,8 +8,9 @@ use std::path::Path;
 
 use pacod_gate_wire::Name;
 
-use crate::file::{BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, SET, STARTS, VERSION, checksum, hash};
-use crate::model::{Action, BlockAnswer, Group, Rule, number};
+use crate::file::{BUCKETS, CHECKSUM, MAGIC, NAME, NAMES, REGEX, SET, STARTS, VERSION, checksum, hash};
+use crate::model::{Action, BlockAnswer, Group, Rule, Types, number};
+use crate::regex::{self, MAX_REGEX};
 use crate::{MAX_GROUPS, MAX_LISTS};
 
 /// In place of a list number, for a name that no list contains. Lists end at 127.
@@ -23,10 +24,19 @@ pub struct Compiler {
     key: (u64, u64),
     /// Hash; list number times 2, plus 1 if all names below are meant.
     names: Vec<(u64, u8)>,
-    /// Hash and whether all names below are meant, for each rule.
-    rules: Vec<(u64, bool, Rule)>,
+    /// Hash and whether all names below are meant; nothing for a regular expression.
+    rules: Vec<(Option<(u64, bool)>, Rule)>,
+    regexes: Vec<Regex>,
     groups: Vec<Group>,
     networks: Vec<(u128, u32, u8)>,
+}
+
+#[derive(Debug)]
+struct Regex {
+    rule: u32,
+    pattern: String,
+    types: Types,
+    invert: bool,
 }
 
 /// Why no policy was written.
@@ -38,6 +48,8 @@ pub enum CompileError {
     TooMany(&'static str),
     /// Two rules, by their numbers, say the opposite about the same name and group.
     Contradiction(u32, u32),
+    /// The regular expression of the rule with this number is not usable.
+    Regex(u32, String),
     /// A list, network or rule names a group or list that does not exist.
     Unknown(&'static str),
 }
@@ -48,6 +60,7 @@ impl fmt::Display for CompileError {
             CompileError::Io(error) => write!(f, "the policy cannot be written: {error}"),
             CompileError::TooMany(what) => write!(f, "too many {what}"),
             CompileError::Contradiction(a, b) => write!(f, "rules {a} and {b} contradict each other"),
+            CompileError::Regex(rule, error) => write!(f, "the regular expression of rule {rule}: {error}"),
             CompileError::Unknown(what) => write!(f, "{what} does not exist"),
         }
     }
@@ -70,6 +83,7 @@ impl Compiler {
             key: (random(), random()),
             names: Vec::new(),
             rules: Vec::new(),
+            regexes: Vec::new(),
             groups: vec![default],
             networks: Vec::new(),
         }
@@ -106,8 +120,41 @@ impl Compiler {
 
     /// Adds an own rule and returns its number, counted from 0.
     pub fn add_rule(&mut self, name: &Name, subdomains: bool, rule: Rule) -> u32 {
-        self.rules.push((hash(self.key, name.as_bytes()), subdomains, rule));
+        self.rules.push((Some((hash(self.key, name.as_bytes()), subdomains)), rule));
         (self.rules.len() - 1) as u32
+    }
+
+    /// Adds an own rule with a regular expression for the name, in lower case and without a dot at
+    /// the end. With `invert` it applies to all names that do not match. `types` is not inverted.
+    pub fn add_regex(&mut self, pattern: &str, types: Types, invert: bool, rule: Rule) -> u32 {
+        let number = self.rules.len() as u32;
+        self.rules.push((None, rule));
+        self.regexes.push(Regex { rule: number, pattern: pattern.into(), types, invert });
+        number
+    }
+
+    /// The table of expressions and their texts.
+    fn compile_regexes(&self) -> Result<Vec<u8>, CompileError> {
+        if self.regexes.len() > MAX_REGEX {
+            return Err(CompileError::TooMany("regular expressions"));
+        }
+        let mut bytes = Vec::with_capacity(self.regexes.len() * REGEX);
+        for regex in &self.regexes {
+            let count = regex.types.listed.len();
+            if count > 16 {
+                return Err(CompileError::TooMany("query types in one rule"));
+            }
+            bytes.extend(regex.rule.to_le_bytes());
+            bytes.extend([u8::from(regex.invert), u8::from(regex.types.except), count as u8, 0]);
+            let mut types = regex.types.listed.clone();
+            types.resize(16, 0);
+            bytes.extend(types.iter().flat_map(|qtype| qtype.to_le_bytes()));
+        }
+        let patterns: Vec<String> = self.regexes.iter().map(|regex| regex.pattern.clone()).collect();
+        let texts = regex::compile(&patterns)
+            .map_err(|(number, error)| CompileError::Regex(self.regexes[number].rule, error))?;
+        bytes.extend(texts);
+        Ok(bytes)
     }
 
     /// The rules in the order of their numbers, each linked to the next one for the same name, and
@@ -119,14 +166,15 @@ impl Compiler {
         });
         let mut next = vec![0u32; self.rules.len()];
         let mut first: HashMap<u64, [u32; 2]> = HashMap::new();
-        for (index, (hash, below, rule)) in self.rules.iter().enumerate().rev() {
+        for (index, (name, rule)) in self.rules.iter().enumerate().rev() {
             if rule.groups.iter().zip(known).any(|(groups, known)| groups & !known != 0) {
                 return Err(CompileError::Unknown("the group of a rule"));
             }
+            let Some((hash, below)) = name else { continue };
             let place = &mut first.entry(*hash).or_default()[usize::from(*below)];
             let mut other = *place;
             while let Some(later) = other.checked_sub(1) {
-                let (_, _, against) = &self.rules[later as usize];
+                let (_, against) = &self.rules[later as usize];
                 let common = rule.groups.iter().zip(against.groups).any(|(a, b)| a & b != 0);
                 if common && against.action != rule.action {
                     return Err(CompileError::Contradiction(index as u32, later));
@@ -137,7 +185,7 @@ impl Compiler {
             *place = u32::try_from(index + 1).map_err(|_| CompileError::TooMany("rules"))?;
         }
         let mut bytes = Vec::with_capacity(self.rules.len() * 64);
-        for ((_, _, rule), next) in self.rules.iter().zip(next) {
+        for ((_, rule), next) in self.rules.iter().zip(next) {
             bytes.extend(rule.groups.iter().flat_map(|groups| groups.to_le_bytes()));
             bytes.extend(next.to_le_bytes());
             bytes.extend(u32::from(rule.action == Action::Block).to_le_bytes());
@@ -151,6 +199,7 @@ impl Compiler {
     /// Fails if the file exists: a file in use must never change.
     pub fn write(mut self, path: &Path) -> Result<(), CompileError> {
         let (rules, first) = self.link_rules()?;
+        let regexes = self.compile_regexes()?;
         // A name that only rules mention needs a place in the table as well.
         self.names.extend(first.keys().map(|&hash| (hash, ONLY_RULES)));
         self.names.sort_unstable();
@@ -205,7 +254,10 @@ impl Compiler {
             file.extend(prefix.to_le_bytes());
             file.extend(u32::from(*group).to_le_bytes());
         }
-        for (at, count) in [(48, self.rules.len()), (52, self.groups.len()), (56, self.networks.len())] {
+        file.extend(&regexes);
+        for (at, count) in
+            [(48, self.rules.len()), (52, self.groups.len()), (56, self.networks.len()), (60, self.regexes.len())]
+        {
             file[at..at + 4].copy_from_slice(&(count as u32).to_le_bytes());
         }
         file[..8].copy_from_slice(MAGIC);

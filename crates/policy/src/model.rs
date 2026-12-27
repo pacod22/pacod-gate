@@ -53,6 +53,22 @@ pub struct Rule {
     pub answer: Option<BlockAnswer>,
 }
 
+/// The query types a regular expression applies to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Types {
+    /// At most 16 types. None, together with `except`, means every type.
+    pub listed: Vec<u16>,
+    /// All types but the listed ones.
+    pub except: bool,
+}
+
+impl Types {
+    /// Every type.
+    pub fn all() -> Types {
+        Types { listed: Vec::new(), except: true }
+    }
+}
+
 /// What caused a decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {

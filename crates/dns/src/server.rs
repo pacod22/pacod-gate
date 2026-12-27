@@ -315,21 +315,23 @@ impl Worker {
             return reply(answer::bad_version(request, &query, out));
         }
         match (query.question.qclass, query.question.qtype) {
-            (1, qtype::ANY) => return reply(answer::any(request, &query, out)),
             // Transfers of zones and records that exist only inside a message.
             (1, qtype::OPT | 0 | 249..=254) => return reply(answer::empty(request, &query, rcode::NOTIMP, out)),
             (1, _) => {}
             _ => return reply(answer::empty(request, &query, rcode::REFUSED, out)),
         }
         let judge = self.judge(address);
-        if let Some(blocked) = judge.question(&query.question.name) {
+        if let Some(blocked) = judge.question(&query.question) {
             return reply(answer::blocked(request, &query, blocked, out));
+        }
+        if query.question.qtype == qtype::ANY {
+            return reply(answer::any(request, &query, out));
         }
         let mut stored = self.stored.borrow_mut();
         match self.forwarder.stored(&ask(&query), &mut stored[..]) {
             Some(hit) if !hit.stale => {
                 let stored = &mut stored[..hit.length];
-                if let Some(blocked) = judge.answer(&query.question.name, stored) {
+                if let Some(blocked) = judge.answer(&query.question, stored) {
                     return reply(answer::blocked(request, &query, blocked, out));
                 }
                 reply(answer::finish(request, &query, transport, stored, hit.age, u32::MAX, out))
@@ -352,7 +354,7 @@ impl Worker {
         if let Some(reply) = reply.as_ref().filter(|reply| matches!(reply.info.rcode, 0 | 3)) {
             let mut stored = reply.message.clone();
             // With the policy of this moment, which may be newer than the question.
-            if let Some(blocked) = self.judge(address).answer(&query.question.name, &stored) {
+            if let Some(blocked) = self.judge(address).answer(&query.question, &stored) {
                 return answer::blocked(request, query, blocked, out);
             }
             return answer::finish(request, query, transport, &mut stored, 0, u32::MAX, out);
@@ -360,7 +362,7 @@ impl Worker {
         let mut stored = self.stored.borrow_mut();
         if let Some(hit) = self.forwarder.stored(&ask, &mut stored[..]) {
             let stored = &mut stored[..hit.length];
-            if let Some(blocked) = self.judge(address).answer(&query.question.name, stored) {
+            if let Some(blocked) = self.judge(address).answer(&query.question, stored) {
                 return answer::blocked(request, query, blocked, out);
             }
             return answer::finish(request, query, transport, stored, 0, STALE, out);
@@ -389,16 +391,16 @@ struct Judge {
 
 impl Judge {
     /// The answer if this name is blocked.
-    fn question(&self, name: &Name) -> Option<BlockAnswer> {
-        let decision = self.policy.as_ref()?.decide(self.group, name);
+    fn question(&self, question: &Question) -> Option<BlockAnswer> {
+        let decision = self.policy.as_ref()?.decide(self.group, &question.name, question.qtype);
         (decision.action == Action::Block).then_some(decision.answer)
     }
 
     /// The answer if a CNAME leads to a blocked name. Whoever allows a name by an own rule or an
     /// allowing list means the page behind it, so its targets are not examined.
-    fn answer(&self, name: &Name, message: &[u8]) -> Option<BlockAnswer> {
+    fn answer(&self, asked: &Question, message: &[u8]) -> Option<BlockAnswer> {
         let policy = self.policy.as_ref()?;
-        if policy.decide(self.group, name).cause != Cause::Default {
+        if policy.decide(self.group, &asked.name, asked.qtype).cause != Cause::Default {
             return None;
         }
         let (header, question) = (Header::parse(message).ok()?, Question::parse(message).ok()?);
@@ -406,7 +408,7 @@ impl Judge {
             .flatten()
             .filter(|record| record.rtype == qtype::CNAME)
             .filter_map(|record| Name::parse(message, record.data.start).ok())
-            .map(|(target, _)| policy.decide(self.group, &target))
+            .map(|(target, _)| policy.decide(self.group, &target, asked.qtype))
             // A strict group allows a name, not the servers it points to: only rules and lists count.
             .find(|decision| decision.action == Action::Block && decision.cause != Cause::Default)
             .map(|decision| decision.answer)
@@ -487,11 +489,13 @@ mod tests {
 
     /// A policy that blocks bad.example.
     fn policy() -> Arc<Policy> {
-        use pacod_gate_policy::{Compiler, Group};
+        use pacod_gate_policy::{Compiler, Group, Rule, Types};
         let path = std::env::temp_dir().join(format!("pacod-gate-worker-{}", std::process::id()));
         let group = Group { allow: 0, block: 1, default: Action::Allow, answer: BlockAnswer::Null };
         let mut compiler = Compiler::new(group);
         compiler.add(0, &Name::from_text("bad.example").expect("valid"), true);
+        let rule = Rule { groups: [1, 0, 0, 0], action: Action::Block, answer: None };
+        compiler.add_regex(r"^ads?[0-9]*\.", Types::all(), false, rule);
         compiler.write(&path).expect("written");
         let policy = Policy::open(&path).expect("sound");
         std::fs::remove_file(&path).expect("removed");
@@ -517,19 +521,25 @@ mod tests {
         let forwarder = Arc::new(Forwarder::new(1 << 20, Upstream::new([address])));
         let worker = Worker::new(forwarder, Network::private().into(), 0, watch::channel(Some(policy())).1);
         let request = query("www.example.com");
-        let blocked = query("www.bad.example");
+        let blocked = [query("www.bad.example"), query("ad7.example")];
         let mut out = [0; SEND];
         let from = IpAddr::from([127, 0, 0, 1]);
         let Next::Ask(first) = worker.handle(&request, from, Transport::Udp, &mut out) else { panic!("not stored") };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
         let expected =
             runtime.block_on(worker.ask(&request, from, &first, Transport::Udp, &mut out)).expect("an answer");
+        // The states of the regular expressions are computed when a name first needs them.
+        for blocked in &blocked {
+            worker.handle(blocked, from, Transport::Udp, &mut out);
+        }
         let count = allocations(|| {
             for _ in 0..1000 {
                 let next = worker.handle(&request, from, Transport::Udp, &mut out);
                 assert!(matches!(next, Next::Reply(length) if length == expected));
-                let next = worker.handle(&blocked, from, Transport::Udp, &mut out);
-                assert!(matches!(next, Next::Reply(_)));
+                for blocked in &blocked {
+                    let next = worker.handle(blocked, from, Transport::Udp, &mut out);
+                    assert!(matches!(next, Next::Reply(_)));
+                }
             }
         });
         assert_eq!(count, 0);

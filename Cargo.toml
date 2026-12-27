@@ -23,6 +23,7 @@ domain = { version = "=0.13.1", default-features = false, features = ["std"] }
 libc = "0.2.192"
 memmap2 = "0.9.12"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "std", "syntax"] }
 siphasher = { version = "1.0.6", default-features = false }
 tokio = { version = "1.55", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 

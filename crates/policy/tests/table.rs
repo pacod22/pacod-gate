@@ -156,15 +156,15 @@ fn the_order_of_decisions() {
     assert_ne!(block_www, allow_all);
     for group in both {
         for (text, action, cause) in cases {
-            let decision = policy.decide(group, &name(text));
+            let decision = policy.decide(group, &name(text), 1);
             assert_eq!((decision.action, decision.cause), (action, cause), "{text} in group {group}");
         }
     }
-    assert_eq!(policy.decide(0, &name("other.example")).action, Allow);
+    assert_eq!(policy.decide(0, &name("other.example"), 1).action, Allow);
     let expected = Decision { action: Block, cause: Cause::Default, answer: BlockAnswer::NxDomain };
-    assert_eq!(policy.decide(1, &name("other.example")), expected);
-    assert_eq!(policy.decide(1, &Name::ROOT), expected);
-    assert_eq!(policy.decide(9, &name("all.example")).action, Block, "an unknown group opens nothing");
+    assert_eq!(policy.decide(1, &name("other.example"), 1), expected);
+    assert_eq!(policy.decide(1, &Name::ROOT, 1), expected);
+    assert_eq!(policy.decide(9, &name("all.example"), 1).action, Block, "an unknown group opens nothing");
 }
 
 #[test]
@@ -182,10 +182,10 @@ fn a_rule_applies_to_its_groups_with_its_answer() {
     compiler.add_rule(&name("a.example"), false, rule(&[7], Action::Block));
     let (_place, policy) = finish(compiler);
     for (group, answer) in [0, 63, 64, 200].into_iter().zip(answers) {
-        assert_eq!(policy.decide(group, &name("a.example")).answer, answer);
+        assert_eq!(policy.decide(group, &name("a.example"), 1).answer, answer);
     }
-    assert_eq!(policy.decide(7, &name("a.example")).answer, BlockAnswer::NoData, "that of the group");
-    assert_eq!(policy.decide(8, &name("a.example")).action, Action::Allow);
+    assert_eq!(policy.decide(7, &name("a.example"), 1).answer, BlockAnswer::NoData, "that of the group");
+    assert_eq!(policy.decide(8, &name("a.example"), 1).action, Action::Allow);
 }
 
 #[test]
