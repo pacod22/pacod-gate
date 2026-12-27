@@ -1,0 +1,12 @@
+[package]
+name = "pacod-gate"
+description = "DNS security gateway: all roles and the command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

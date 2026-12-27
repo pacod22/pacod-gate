@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.101"
+repository = "https://github.com/pacod22/pacod-gate"
+# Released as signed programs, never published to crates.io.
+publish = false
+
+[workspace.dependencies]
+# Pinned exactly: PLAN.md, "Technology choices".
+domain = { version = "=0.13.1", default-features = false, features = ["std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+# The size settings of the test build in PLAN.md. The benchmarks of phase 1 may change opt-level.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

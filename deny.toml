@@ -1,0 +1,65 @@
+# cargo-deny: licences, banned and duplicate crates, where crates come from, and advisories.
+# `cargo xtask check` runs it; so does CI. Install with `cargo install cargo-deny --locked`.
+
+[graph]
+targets = []
+all-features = false
+no-default-features = false
+
+[advisories]
+# The RustSec database, as `cargo audit` reads it. An advisory that does not apply is
+# ignored here with its id and the reason.
+ignore = []
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = [
+    # TLS goes through rustls with ring; a system-dependent stack must not creep in.
+    { crate = "openssl-sys", use-instead = "rustls" },
+    { crate = "aws-lc-rs", use-instead = "ring" },
+    { crate = "aws-lc-sys", use-instead = "ring" },
+    # Rejected in PLAN.md, "Technology choices".
+    { crate = "hickory-proto", use-instead = "domain" },
+    { crate = "hickory-resolver", use-instead = "domain" },
+    { crate = "hickory-server", use-instead = "domain" },
+    { crate = "dhcproto" },
+    { crate = "hudsucker" },
+    { crate = "libsqlite3-sys" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

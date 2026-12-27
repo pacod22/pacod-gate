@@ -1,0 +1,12 @@
+[package]
+name = "pacod-gate-policy"
+description = "Policy file format, compiler, lookup and order of decisions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

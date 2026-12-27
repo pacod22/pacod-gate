@@ -1,0 +1,108 @@
+name: CI
+
+# Actions are pinned to a commit; the comment names the release.
+# The Rust version comes from rust-toolchain.toml.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so that new advisories are noticed without a push.
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  check:
+    name: Format, clippy, tests, dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+      - run: cargo xtask check
+      - run: cargo audit
+
+  build:
+    name: Static program (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Tests on the released target
+        run: cargo test --workspace --locked --target "$TARGET"
+      - name: Build
+        run: cargo xtask package "$TARGET"
+      - name: Run
+        run: ./dist/pacod-gate-"$TARGET" --version
+      - name: A second build in another directory gives the same bytes
+        run: |
+          git worktree add "$RUNNER_TEMP/again" HEAD
+          (cd "$RUNNER_TEMP/again" && cargo xtask package "$TARGET")
+          cmp "dist/pacod-gate-$TARGET" "$RUNNER_TEMP/again/dist/pacod-gate-$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pacod-gate-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  sign:
+    name: Sign and verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: The programs arrived unchanged
+        run: cd dist && sha256sum --check ./*.sha256
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/pacod-gate-x86_64-unknown-linux-musl
+            dist/pacod-gate-aarch64-unknown-linux-musl
+      - name: Verify the signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for target in x86_64 aarch64; do
+            gh attestation verify "dist/pacod-gate-$target-unknown-linux-musl" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --source-ref refs/heads/main
+          done

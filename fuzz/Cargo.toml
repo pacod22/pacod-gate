@@ -1,0 +1,23 @@
+[package]
+name = "pacod-gate-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+pacod-gate-wire = { path = "../crates/wire" }
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+# Apart from the workspace: fuzzing needs a nightly compiler.
+[workspace]
