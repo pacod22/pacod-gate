@@ -20,6 +20,7 @@ pacod-gate-policy = { path = "../crates/policy" }
 pacod-gate-qlog = { path = "../crates/qlog" }
 pacod-gate-resolver = { path = "../crates/resolver" }
 tokio = { version = "1.55", default-features = false, features = ["net", "rt", "time"] }
+pacod-gate-urlmatch = { path = "../crates/urlmatch" }
 pacod-gate-wire = { path = "../crates/wire" }
 
 [[bin]]
@@ -140,6 +141,13 @@ bench = false
 [[bin]]
 name = "dhcp6"
 path = "fuzz_targets/dhcp6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url"
+path = "fuzz_targets/url.rs"
 test = false
 doc = false
 bench = false

@@ -949,6 +949,10 @@ dependencies = [
 [[package]]
 name = "pacod-gate-urlmatch"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "regex-automata",
+]
 
 [[package]]
 name = "pacod-gate-wire"
