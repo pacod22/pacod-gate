@@ -222,36 +222,45 @@ impl<'a> Updater<'a> {
         Ok(Outcome::New(copy))
     }
 
-    /// Starts this program for one step. It gets no environment, and nothing but the two files.
     fn run<T: DeserializeOwned>(&self, command: &str, input: Input, output: &Path) -> Result<T, String> {
-        let failed = |error: io::Error| format!("{command}: {error}");
-        let output = File::create_new(output).map_err(failed)?;
-        let mut child = Command::new(&self.program);
-        child.arg(command).env_clear().stdout(output).stderr(Stdio::piped());
-        let mut child = match input {
-            Input::File(file) => child.stdin(file).spawn().map_err(failed)?,
-            Input::Text(text) => {
-                let mut child = child.stdin(Stdio::piped()).spawn().map_err(failed)?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    // An error shows in the answer.
-                    let _ = stdin.write_all(&text);
-                }
-                child
-            }
-        };
-        let mut answer = String::new();
-        let read = child.stderr.take().map(|stderr| stderr.take(MAX_ANSWER).read_to_string(&mut answer));
-        let status = child.wait().map_err(failed)?;
-        read.transpose().map_err(failed)?;
-        if !status.success() {
-            let line = answer.lines().last().unwrap_or("the process stopped without an answer");
-            return Err(printable(line));
-        }
-        serde_json::from_str(answer.trim()).map_err(|_| format!("{command}: the answer of the process is wrong"))
+        let output = File::create_new(output).map_err(|error| format!("{command}: {error}"))?;
+        run(&self.program, command, input, output.into())
     }
 }
 
-enum Input {
+/// Starts this program for one step. It gets no environment, and nothing but input and output.
+pub(crate) fn run<T: DeserializeOwned>(
+    program: &Path,
+    command: &str,
+    input: Input,
+    output: Stdio,
+) -> Result<T, String> {
+    let failed = |error: io::Error| format!("{command}: {error}");
+    let mut child = Command::new(program);
+    child.arg(command).env_clear().stdout(output).stderr(Stdio::piped());
+    let mut child = match input {
+        Input::File(file) => child.stdin(file).spawn().map_err(failed)?,
+        Input::Text(text) => {
+            let mut child = child.stdin(Stdio::piped()).spawn().map_err(failed)?;
+            if let Some(mut stdin) = child.stdin.take() {
+                // An error shows in the answer.
+                let _ = stdin.write_all(&text);
+            }
+            child
+        }
+    };
+    let mut answer = String::new();
+    let read = child.stderr.take().map(|stderr| stderr.take(MAX_ANSWER).read_to_string(&mut answer));
+    let status = child.wait().map_err(failed)?;
+    read.transpose().map_err(failed)?;
+    if !status.success() {
+        let line = answer.lines().last().unwrap_or("the process stopped without an answer");
+        return Err(printable(line));
+    }
+    serde_json::from_str(answer.trim()).map_err(|_| format!("{command}: the answer of the process is wrong"))
+}
+
+pub(crate) enum Input {
     File(File),
     Text(Vec<u8>),
 }
@@ -295,7 +304,7 @@ pub fn parse_list(input: impl Read, output: impl Write) -> Result<String, String
 }
 
 /// Takes all other rights away from this process.
-fn protect(read: &[&Path], calls: Calls) -> Result<(), String> {
+pub(crate) fn protect(read: &[&Path], calls: Calls) -> Result<(), String> {
     let rights = Rights { read, write: &[], execute: &[], calls };
     sandbox::enter(&rights).map(drop).map_err(|error| format!("the process cannot be protected: {error}"))
 }

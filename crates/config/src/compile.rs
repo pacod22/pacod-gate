@@ -182,10 +182,18 @@ impl Config {
             }
         }
         for list in &self.list {
+            let place = || format!("list {}", list.name);
             if !self.group.iter().any(|group| group.lists.contains(&list.name)) {
-                warnings.push(Problem::new(format!("list {}", list.name), "no group uses it"));
+                warnings.push(Problem::new(place(), "no group uses it"));
+            }
+            if list.alert.is_some() && self.receiver.is_empty() {
+                warnings.push(Problem::new(place(), "there is no [[receiver]] for its alerts"));
             }
         }
+        warnings.extend(self.receivers().iter().flatten().filter(|receiver| receiver.is_secret()).map(|receiver| {
+            let what = "the address looks like a secret; put it into a file and use url_file";
+            Problem::new(format!("receiver {}", receiver.settings.name), what)
+        }));
         warnings
     }
 
@@ -422,7 +430,7 @@ fn mask(groups: impl IntoIterator<Item = usize>) -> Mask {
 }
 
 /// Such names also serve as file names.
-fn is_label(text: &str) -> bool {
+pub(crate) fn is_label(text: &str) -> bool {
     let allowed = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
     (1..=40).contains(&text.len()) && text.bytes().all(allowed)
 }

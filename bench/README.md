@@ -38,4 +38,16 @@ The rounds differ by up to 10 % for the first two rows and by up to 20 % for new
 
 With 5.1 too, against the program before phase 5: 6.8 % for answers from the cache, 2.8 % for blocked and 4.7 % for new names. The limit is not reached, but 5.3 to 5.5 have to share the rest. The gate of phase 5 allows 10 % for all functions together and stays open until all of them exist.
 
-Memory of `dns` when idle with 818,309 names: 12,100 kB without encrypted listeners, as before 5.1, and 12,796 kB with all three. The program has 5,117,120 bytes (before: 4,854,880).
+Memory of `dns` when idle with 818,309 names: 12,100 kB without encrypted listeners, as before 5.1, and 12,796 kB with all three. The program has 5,182,656 bytes (before: 4,854,880).
+
+## Alerts (5.5)
+
+Measured in a container on aarch64, idle after 40 seconds. Not the target device.
+
+| `control` | RSS | Private | Threads |
+| --- | --- | --- | --- |
+| Before (5.1) | 2,548 kB | 76 kB | 2 |
+| Without a receiver | 2,732 kB | 96 kB | 3 |
+| With a receiver that gets the query log | 2,768 kB | 116 kB | 4 |
+
+The program has 5,313,728 bytes (before: 5,182,656). `dns` has not changed.

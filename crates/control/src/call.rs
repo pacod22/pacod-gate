@@ -53,6 +53,8 @@ pub enum Call {
     Queries(Search),
     /// `GET /v1/status`
     Status,
+    /// `POST /v1/alerts/test`: sends a message to every receiver.
+    TestAlert,
     /// `GET /v1/statistics`
     Statistics {
         /// Entries in each list.
@@ -117,13 +119,15 @@ impl Call {
                 follow: parameters.flag("follow")?,
             }),
             ("GET", "/v1/status") => Call::Status,
+            ("POST", "/v1/alerts/test") => Call::TestAlert,
             ("GET", "/v1/statistics") => {
                 let count = parameters.read("count", |text| number(text).filter(|count| *count <= MAX_TOP))?;
                 Call::Statistics { count: count.unwrap_or(10) }
             }
             ("GET", "/metrics") => Call::Metrics,
             (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
-            | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/metrics") => {
+            | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test")
+            | (_, "/metrics") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
             _ => return Err(Failure::new(404, "there is nothing at this address")),
@@ -170,6 +174,7 @@ impl Call {
                 method
             }
             Call::Status => out.path("GET", "/v1/status"),
+            Call::TestAlert => out.path("POST", "/v1/alerts/test"),
             Call::Statistics { count } => {
                 let method = out.path("GET", "/v1/statistics");
                 out.add("count", &count.to_string());

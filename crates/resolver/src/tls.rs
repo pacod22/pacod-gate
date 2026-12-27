@@ -34,7 +34,7 @@ pub fn roots(path: Option<&Path>) -> Result<Roots, String> {
 }
 
 /// The certificate authorities in a text in PEM form.
-pub(crate) fn authorities(pem: &[u8]) -> Result<Roots, String> {
+pub fn authorities(pem: &[u8]) -> Result<Roots, String> {
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(pem) {
         // The file of a system may contain some that rustls does not understand.

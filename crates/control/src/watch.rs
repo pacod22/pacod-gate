@@ -1,0 +1,445 @@
+//! Tells receivers about problems, and gives them the query log if they want it.
+//!
+//! One thread looks for problems. Each receiver has a thread with a queue of its own, so none of them
+//! can hold up another one, and nothing here can hold up the DNS process: it knows no receivers.
+
+use std::collections::{HashMap, VecDeque};
+use std::process::Stdio;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use pacod_gate_config::{Receiver, Severity, Upstream, type_name};
+use pacod_gate_qlog::{Cause, Record, Status};
+
+use crate::alert::{Event, Message, Tracker};
+use crate::answers::{Failure, ReceiverState, Tested, printable};
+use crate::link::{Request, State};
+use crate::send::Delivery;
+use crate::service::{Names, RECEIVER, Service};
+use crate::tail::Tail;
+use crate::update::{Input, now, read_json, run};
+
+/// How often somebody looks for problems and for new lines of the query log.
+const LOOK: Duration = Duration::from_secs(5);
+/// Alerts that wait for one receiver. After that, the oldest are dropped.
+const WAITING: usize = 200;
+/// Messages of one delivery.
+const ALERTS: usize = 50;
+const QUERIES: usize = 500;
+/// After a failure, the next attempt comes after this time; twice as long after each further one.
+const RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(300);
+/// The same client and list lead to one alert in this time.
+const AGAIN: Duration = Duration::from_secs(3600);
+/// Pairs of clients and lists that are remembered. After that, clients are not told apart.
+const HITS: usize = 1000;
+/// Names under which places in the query log are written down. The first one belongs to alerts.
+const LISTS: &str = "log-of-lists";
+const FORWARDED: &str = "log-for-";
+const KNOWN: &str = "alerts";
+
+#[derive(Debug, Default)]
+struct Queue {
+    /// With increasing numbers.
+    messages: VecDeque<(u64, Message)>,
+    next: u64,
+    /// Dropped, and not yet told.
+    lost: u64,
+    closed: bool,
+}
+
+#[derive(Debug, Default)]
+struct Mailbox {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+impl Mailbox {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns how many wait, and whether one was dropped for it.
+    fn add(&self, message: Message) -> (usize, bool) {
+        let mut queue = self.lock();
+        let full = queue.messages.len() >= WAITING;
+        if full {
+            queue.messages.pop_front();
+            queue.lost += 1;
+        }
+        let number = queue.next;
+        queue.next += 1;
+        queue.messages.push_back((number, message));
+        self.changed.notify_all();
+        (queue.messages.len(), full)
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until this moment, or until `ready`. Returns false if nobody needs the receiver any more.
+    fn wait(&self, until: Option<Instant>, ready: impl Fn(&Queue) -> bool) -> bool {
+        let mut queue = self.lock();
+        loop {
+            if queue.closed {
+                return false;
+            }
+            if ready(&queue) {
+                return true;
+            }
+            queue = match until.map(|until| until.saturating_duration_since(Instant::now())) {
+                Some(Duration::ZERO) => return true,
+                Some(left) => self.changed.wait_timeout(queue, left).unwrap_or_else(PoisonError::into_inner).0,
+                None => self.changed.wait(queue).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+/// A receiver that is in use.
+struct Worker {
+    receiver: Receiver,
+    resolvers: Vec<Upstream>,
+    level: Severity,
+    mailbox: Arc<Mailbox>,
+}
+
+/// What of the active configuration matters here.
+#[derive(Default)]
+struct Wanted {
+    version: Option<u64>,
+    workers: Vec<Worker>,
+    /// Lists whose hits are told.
+    lists: HashMap<String, Severity>,
+}
+
+impl Service {
+    /// Watches over everything until the end of the process. Needs a thread of its own.
+    pub fn watch(self: &Arc<Self>) {
+        let known = self.store().root().join("control").join(format!("{KNOWN}.json"));
+        let mut tracker = Tracker::new(read_json(&known));
+        let mut wanted = Wanted::default();
+        let mut hits = Hits::default();
+        loop {
+            self.look_at_configuration(&mut wanted);
+            if !wanted.workers.is_empty() {
+                let dns = self.store().link().ask::<State>(&Request::State);
+                let version = self.store().active().ok().flatten();
+                let conditions = self.conditions(&dns, version, &self.updater().attempts(), true);
+                let messages = tracker.step(now(), &conditions, dns.is_ok());
+                if !messages.is_empty() {
+                    messages.into_iter().for_each(|message| self.tell(&wanted.workers, &message));
+                    // If this fails, a restart repeats alerts. That is better than none.
+                    let _ = self.store().write_json(&known, &tracker.known());
+                }
+                hits.look(self, &wanted);
+            }
+            thread::sleep(LOOK);
+        }
+    }
+
+    /// Starts and ends the threads of receivers, if there is another configuration.
+    fn look_at_configuration(self: &Arc<Self>, wanted: &mut Wanted) {
+        let version = self.store().active().ok().flatten();
+        if version == wanted.version {
+            return;
+        }
+        let Ok((config, _)) = self.store().load() else { return };
+        let Ok(receivers) = config.receivers() else { return };
+        let old = std::mem::take(wanted);
+        wanted.version = version;
+        let level =
+            |list: &pacod_gate_config::List| Some((list.name.clone(), Severity::parse(list.alert.as_deref()?)?));
+        wanted.lists = config.list.iter().filter_map(level).collect();
+        let (mut kept, ended): (Vec<_>, Vec<_>) = old.workers.into_iter().partition(|worker| {
+            let same = |receiver: &pacod_gate_config::CheckedReceiver| *receiver.settings == worker.receiver;
+            worker.resolvers == config.upstream && receivers.iter().any(same)
+        });
+        ended.iter().for_each(|worker| worker.mailbox.close());
+        let names: Vec<&str> = receivers.iter().map(|receiver| &*receiver.settings.name).collect();
+        self.states().retain(|state| kept.iter().any(|worker| worker.receiver.name == state.name));
+        for worker in &ended {
+            if !names.contains(&&*worker.receiver.name) {
+                // Added again later, it begins anew.
+                let _ = std::fs::remove_file(Tail::note(self.store(), &format!("{FORWARDED}{}", worker.receiver.name)));
+            }
+        }
+        for receiver in &receivers {
+            let settings = receiver.settings;
+            if kept.iter().any(|worker| worker.receiver == *settings) {
+                continue;
+            }
+            let mailbox = Arc::new(Mailbox::default());
+            self.states().push(ReceiverState { name: settings.name.clone(), ..ReceiverState::default() });
+            let work = Work {
+                service: self.clone(),
+                mailbox: mailbox.clone(),
+                receiver: settings.clone(),
+                resolvers: config.upstream.clone(),
+                host: host(),
+            };
+            let thread = thread::Builder::new().name(format!("to {}", settings.name));
+            if let Err(error) = thread.spawn(move || work.run()) {
+                eprintln!("pacod-gate control: receiver {}: {error}", settings.name);
+                continue;
+            }
+            let (receiver, resolvers, level) = (settings.clone(), config.upstream.clone(), receiver.level);
+            kept.push(Worker { receiver, resolvers, level, mailbox });
+        }
+        wanted.workers = kept;
+    }
+
+    fn tell(&self, workers: &[Worker], message: &Message) {
+        for worker in workers.iter().filter(|worker| message.level >= worker.level) {
+            // It cannot be told that it does not listen.
+            if message.kind == RECEIVER && message.subject == worker.receiver.name {
+                continue;
+            }
+            let (waiting, dropped) = worker.mailbox.add(message.clone());
+            self.note(&worker.receiver.name, |state| {
+                state.waiting = waiting;
+                state.lost += u64::from(dropped);
+            });
+        }
+    }
+
+    fn states(&self) -> MutexGuard<'_, Vec<ReceiverState>> {
+        self.receivers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note(&self, name: &str, change: impl FnOnce(&mut ReceiverState)) {
+        if let Some(state) = self.states().iter_mut().find(|state| state.name == name) {
+            change(state);
+        }
+    }
+
+    /// Sends a message to every receiver, and waits for the results.
+    pub(crate) fn test_alert(&self) -> Result<Vec<Tested>, Failure> {
+        let (config, _) = self.store().load()?;
+        let message = Message {
+            time: now() * 1000,
+            event: Event::Test,
+            level: Severity::Notice,
+            kind: "test".into(),
+            subject: String::new(),
+            text: "this is a test message".into(),
+        };
+        // At the same time, so that it does not take longer with a receiver that does not answer.
+        Ok(thread::scope(|scope| {
+            let test = |receiver: &Receiver| {
+                let delivery = Delivery {
+                    receiver: receiver.clone(),
+                    resolvers: config.upstream.clone(),
+                    host: host(),
+                    messages: vec![message.clone()],
+                };
+                scope
+                    .spawn(move || Tested { name: delivery.receiver.name.clone(), problem: self.send(&delivery).err() })
+            };
+            let running: Vec<_> = config.receiver.iter().map(test).collect();
+            running.into_iter().filter_map(|test| test.join().ok()).collect()
+        }))
+    }
+
+    /// Sends messages with the help of a process of its own.
+    fn send(&self, delivery: &Delivery) -> Result<(), String> {
+        let order = serde_json::to_vec(delivery).map_err(|error| error.to_string())?;
+        run::<()>(self.program(), "send-messages", Input::Text(order), Stdio::null())
+    }
+}
+
+/// The thread of one receiver.
+struct Work {
+    service: Arc<Service>,
+    mailbox: Arc<Mailbox>,
+    receiver: Receiver,
+    resolvers: Vec<Upstream>,
+    host: String,
+}
+
+impl Work {
+    fn run(self) {
+        let (service, name) = (&self.service, &self.receiver.name);
+        let mut names = Names::new(service.store());
+        let mut tail: Option<Tail> = None;
+        // Read from the log, but not delivered.
+        let mut queries: Vec<Message> = Vec::new();
+        let mut failures = 0;
+        let mut more = false;
+        loop {
+            let until = self.receiver.queries.then(|| Instant::now() + if more { Duration::ZERO } else { LOOK });
+            if !self.mailbox.wait(until, |queue| !queue.messages.is_empty()) {
+                break;
+            }
+            if self.receiver.queries && queries.is_empty() {
+                match self.read(&mut tail, &mut names) {
+                    Ok(found) => queries = found,
+                    Err(error) => eprintln!("pacod-gate control: receiver {name}: query log: {error}"),
+                }
+                more = queries.len() >= QUERIES;
+            }
+            let (alerts, lost) = {
+                let queue = self.mailbox.lock();
+                (queue.messages.iter().take(ALERTS).cloned().collect::<Vec<_>>(), queue.lost)
+            };
+            let last = alerts.last().map(|(number, _)| *number);
+            let mut messages: Vec<Message> = alerts.into_iter().map(|(_, message)| message).collect();
+            if lost > 0 {
+                let text = format!("{lost} older alerts were dropped, because this receiver could not be reached");
+                messages.insert(0, event("alerts-lost", Severity::Warning, String::new(), text));
+            }
+            messages.extend(queries.iter().cloned());
+            if messages.is_empty() {
+                continue;
+            }
+            let (receiver, resolvers) = (self.receiver.clone(), self.resolvers.clone());
+            match service.send(&Delivery { receiver, resolvers, host: self.host.clone(), messages }) {
+                Ok(()) => {
+                    if failures > 0 {
+                        eprintln!("pacod-gate control: receiver {name} works again");
+                    }
+                    failures = 0;
+                    queries.clear();
+                    let waiting = {
+                        let mut queue = self.mailbox.lock();
+                        queue.lost -= lost;
+                        while queue.messages.front().is_some_and(|(number, _)| Some(*number) <= last) {
+                            queue.messages.pop_front();
+                        }
+                        queue.messages.len()
+                    };
+                    service.note(name, |state| (state.problem, state.waiting) = (None, waiting));
+                    if let Some(tail) = &mut tail {
+                        tail.save(service.store(), false);
+                    }
+                }
+                Err(problem) => {
+                    if failures == 0 {
+                        eprintln!("pacod-gate control: attention: receiver {name}: {}", printable(&problem));
+                    }
+                    service.note(name, |state| state.problem = Some(problem));
+                    let wait = RETRY.saturating_mul(1 << failures.min(10)).min(LONGEST_RETRY);
+                    failures += 1;
+                    if !self.mailbox.wait(Some(Instant::now() + wait), |_| false) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The next lines of the query log.
+    fn read(&self, tail: &mut Option<Tail>, names: &mut Names) -> std::io::Result<Vec<Message>> {
+        let store = self.service.store();
+        let tail = match tail {
+            Some(tail) => tail,
+            None => {
+                let new = Tail::open(store, &format!("{FORWARDED}{}", self.receiver.name))?;
+                tail.insert(new)
+            }
+        };
+        // If the DNS process does not run, everything is written anyway.
+        let _ = store.link().ask::<()>(&Request::Flush);
+        let records = tail.take(QUERIES)?;
+        let mut found = Vec::with_capacity(records.len() + 1);
+        if tail.has_lost() {
+            let text = "a part of the query log was removed before this receiver could get it";
+            found.push(event("queries-lost", Severity::Warning, String::new(), text.into()));
+        }
+        found.extend(records.iter().map(|record| query(record, names)));
+        Ok(found)
+    }
+}
+
+/// Clients that asked for names on lists with an alert.
+#[derive(Default)]
+struct Hits {
+    tail: Option<Tail>,
+    told: HashMap<(String, String), Instant>,
+}
+
+impl Hits {
+    fn look(&mut self, service: &Service, wanted: &Wanted) {
+        let store = service.store();
+        if wanted.lists.is_empty() {
+            if self.tail.take().is_some() {
+                let _ = std::fs::remove_file(Tail::note(store, LISTS));
+            }
+            return;
+        }
+        if let Err(error) = self.read(service, wanted) {
+            eprintln!("pacod-gate control: alerts of lists: {error}");
+        }
+    }
+
+    fn read(&mut self, service: &Service, wanted: &Wanted) -> std::io::Result<()> {
+        let store = service.store();
+        let tail = match &mut self.tail {
+            Some(tail) => tail,
+            None => self.tail.insert(Tail::open(store, LISTS)?),
+        };
+        let _ = store.link().ask::<()>(&Request::Flush);
+        let mut names = Names::new(store);
+        self.told.retain(|_, since| since.elapsed() < AGAIN);
+        loop {
+            let records = tail.take(QUERIES)?;
+            for record in &records {
+                if record.status != Status::Blocked || !matches!(record.cause, Cause::List(_)) {
+                    continue;
+                }
+                let Some(list) = names.reason(record).text else { continue };
+                let Some(level) = wanted.lists.get(&list) else { continue };
+                let client = record.client.map_or_else(|| "a client".into(), |client| format!("client {client}"));
+                // An intruder can use many addresses. The alerts must not push out all others.
+                let client = if self.told.len() < HITS { client } else { "one of many clients".into() };
+                let pair = (list, client);
+                if self.told.contains_key(&pair) {
+                    continue;
+                }
+                let (list, client) = pair.clone();
+                let what = record.name.as_ref().map_or_else(|| "a name".into(), |name| name.to_string());
+                let text = format!("{client} asked for {what}, which is blocked by list {list}");
+                let message = Message { time: record.time, ..event("list", *level, list, text) };
+                service.tell(&wanted.workers, &message);
+                self.told.insert(pair, Instant::now());
+            }
+            if records.len() < QUERIES {
+                break;
+            }
+        }
+        tail.save(store, false);
+        Ok(())
+    }
+}
+
+fn event(kind: &str, level: Severity, subject: String, text: String) -> Message {
+    Message { time: now() * 1000, event: Event::Event, level, kind: kind.into(), subject, text }
+}
+
+/// A line of the query log. What the level of the log hides is not there.
+fn query(record: &Record, names: &mut Names) -> Message {
+    let hidden = |text: Option<String>| text.unwrap_or_else(|| "-".into());
+    let reason = names.reason(record).to_string().replace(['"', '\\'], "'");
+    let text = format!(
+        "client={} name={} type={} status={} code={} reason=\"{reason}\" micros={}",
+        hidden(record.client.map(|client| client.to_string())),
+        hidden(record.name.as_ref().map(|name| name.to_string())),
+        type_name(record.qtype),
+        record.status.word(),
+        record.rcode,
+        record.micros
+    );
+    let (level, kind, subject) = (Severity::Notice, "query".into(), String::new());
+    Message { time: record.time, event: Event::Query, level, kind, subject, text }
+}
+
+/// The name of this machine, if the system tells it.
+fn host() -> String {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let name = read("/proc/sys/kernel/hostname").or_else(|| read("/etc/hostname")).unwrap_or_default();
+    let name = name.trim();
+    if name.is_empty() { "-".into() } else { name.chars().take(255).collect() }
+}

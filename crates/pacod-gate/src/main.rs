@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use pacod_gate_control::{Access, Error, Service, Store, fetch_list, listen, now, parse_list, serve};
+use pacod_gate_control::{Access, Error, Service, Store, fetch_list, listen, now, parse_list, send_messages, serve};
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use pacod_gate_sys::user;
 
@@ -37,6 +37,7 @@ Commands:
                 show the latest queries; the status is forwarded, cached, blocked, local,
                 redirected or failed
   status        show processes, versions, lists and messages
+  test-alert    send a message to every receiver of alerts, to see whether it arrives
 
 Commands use the control process if it is running, and do the work themselves if not.
 
@@ -73,6 +74,8 @@ fn main() -> ExitCode {
         // Steps of an update, each in its own process.
         [Some("fetch-list")] => child(fetch_list(io::stdin(), io::stdout())),
         [Some("parse-list")] => child(parse_list(io::stdin(), io::stdout())),
+        // Alerts, each time in a process of its own.
+        [Some("send-messages")] => child(send_messages(io::stdin())),
         ref words => {
             let words = words.iter().copied().collect::<Option<Vec<&str>>>().unwrap_or_default();
             match cli::Command::parse(&words) {
@@ -133,6 +136,8 @@ fn control(store: Store, consent: bool) -> Finished {
     let service = Arc::new(Service::new(store, program).lacks(unprotected));
     let planned = service.clone();
     std::thread::Builder::new().name("lists".into()).spawn(move || update(&planned))?;
+    let watching = service.clone();
+    std::thread::Builder::new().name("alerts".into()).spawn(move || watching.watch())?;
     eprintln!("pacod-gate control: started");
     match serve(socket, service)? {}
 }

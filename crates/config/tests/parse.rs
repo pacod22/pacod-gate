@@ -90,6 +90,10 @@ fn mistakes_are_found_and_named() {
     let group = |text: &str| format!("[[group]]\nname = \"g\"\n{text}");
     let rule = |text: &str| format!("[[rule]]\n{text}");
     let zone = |text: &str| format!("[[zone]]\nname = \"a.internal\"\n{text}");
+    let receiver = |text: &str| format!("[[receiver]]\nname = \"r\"\n{text}");
+    let list = |action: &str, alert: &str| {
+        format!("[[list]]\nname = \"a\"\nurl = \"https://x\"\naction = \"{action}\"\nalert = \"{alert}\"")
+    };
     for (text, expected) in [
         ("lissten = 1".into(), "line 1: unknown field `lissten`"),
         ("[server]\nblock_answer = \"no\"".into(), "server.block_answer"),
@@ -136,6 +140,23 @@ fn mistakes_are_found_and_named() {
         ("[[zone]]\nname = \"a.local\"".into(), "home.arpa or internal"),
         ("[[record]]\nname = \"a.example\"\ntype = \"A\"\ndata = \"x\"".into(), "record 1: it is not an IPv4"),
         ("[[redirect]]\nmatch = \"a.example\"\nto = \"a.example\"".into(), "redirect 1: it leads to itself"),
+        (receiver(""), "receiver 1: either url or url_file"),
+        (receiver("url = \"tls://a\"\nurl_file = \"/a\""), "either url or url_file"),
+        (receiver("url = \"http://a.example\""), "must start with udp://"),
+        (receiver("url = \"https://\""), "address of the webhook is wrong"),
+        (receiver("url = \"udp://a.example:0\""), "a host and a port"),
+        (receiver("url = \"udp://0.0.0.0\""), "a host and a port"),
+        (receiver("url = \"udp://\""), "a host and a port"),
+        (receiver("url_file = \"a\""), "complete path"),
+        (receiver("url = \"tls://a\"\ntoken_file = \"/a\""), "only a webhook has a token"),
+        (receiver("url = \"tcp://a\"\nca = \"x\""), "ca is only for"),
+        (receiver("url = \"tls://a\"\nlevel = \"high\""), "level must be"),
+        (receiver("url = \"https://a\"\nqueries = true"), "only to syslog"),
+        (receiver("url = \"udp://a\"\nqueries = true"), "only with tls://"),
+        (receiver("url = \"tls://a\"\nqueries = true\n[log]\nlevel = \"off\""), "needs the query log"),
+        (receiver("url = \"tls://a\"\n[[receiver]]\nname = \"r\"\nurl = \"tls://b\""), "same name"),
+        (list("allow", "error"), "only for a list that blocks"),
+        (list("block", "high"), "alert must be"),
     ] {
         let upstream = if text.contains("[[upstream]]") { "" } else { UPSTREAM };
         let error = Config::parse(&format!("{text}\n{upstream}")).expect_err(&text).to_string();
@@ -164,4 +185,29 @@ fn encrypted_servers() {
     let record = "[[record]]\nname = \"DNS.home.arpa\"\ntype = \"A\"\ndata = \"192.168.1.2\"\n";
     let config = Config::parse(&format!("{text}{UPSTREAM}{record}")).expect("correct");
     assert!(config.warnings().is_empty());
+}
+
+#[test]
+fn receivers() {
+    use pacod_gate_config::Transport;
+    for (url, transport, host, port) in [
+        ("udp://192.0.2.1", Transport::Udp, "192.0.2.1", 514),
+        ("tcp://192.0.2.1:1514", Transport::Tcp, "192.0.2.1", 1514),
+        ("tls://[2001:db8::1]", Transport::Tls, "2001:db8::1", 6514),
+        ("tls://[2001:db8::1]:7000", Transport::Tls, "2001:db8::1", 7000),
+        ("tls://logs.example", Transport::Tls, "logs.example", 6514),
+        ("tls://logs.example:7000", Transport::Tls, "logs.example", 7000),
+    ] {
+        let config = Config::parse(&format!("{UPSTREAM}[[receiver]]\nname = \"r\"\nurl = \"{url}\"\n")).expect(url);
+        assert_eq!(config.receiver[0].target(), Ok((transport, host, port)), "{url}");
+    }
+    for (address, secret) in [
+        ("url = \"https://hooks.example/services/T00000000/B00000000/abcdefghijklmnopqrstuvwx\"", true),
+        ("url = \"https://hooks.example/x?key=1\"", true),
+        ("url = \"https://hooks.example/alerts\"", false),
+        ("url_file = \"/etc/pacod-gate/hook\"", false),
+    ] {
+        let config = Config::parse(&format!("{UPSTREAM}[[receiver]]\nname = \"r\"\n{address}\n")).expect(address);
+        assert_eq!(config.warnings().iter().any(|warning| warning.what.contains("url_file")), secret, "{address}");
+    }
 }

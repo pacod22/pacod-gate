@@ -2,29 +2,22 @@
 
 use std::future::poll_fn;
 use std::io::Write;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
 use hyper::body::Body;
-use hyper::client::conn::http1;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri, header};
-use pacod_gate_policy::is_public;
 use pacod_gate_resolver::tls;
-use pacod_gate_resolver::upstream::{Ask, Upstream};
-use pacod_gate_wire::{Header, Name, Question, Records, qtype};
-use rustls::pki_types::ServerName;
+use pacod_gate_resolver::upstream::Upstream;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 
-use crate::io::Io;
+use crate::net;
 
 const REDIRECTS: usize = 5;
-const CONNECT: Duration = Duration::from_secs(10);
 /// Longest pause between two parts of an answer, and longest time for all of it.
 const PAUSE: Duration = Duration::from_secs(30);
 const TOTAL: Duration = Duration::from_secs(900);
@@ -134,46 +127,11 @@ fn mark(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
 type Connected = Response<hyper::body::Incoming>;
 
 async fn request(order: &Order, uri: &Uri, tls: &TlsConnector, upstream: &Upstream) -> Result<Connected, String> {
-    if uri.scheme_str() != Some("https") {
-        return Err("only https:// is allowed, also after a redirect".into());
-    }
-    let authority = uri.authority().filter(|authority| !authority.as_str().contains('@'));
-    let authority = authority.ok_or("the address has no proper host")?;
-    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
-    let addresses = match host.parse::<IpAddr>() {
-        Ok(address) => vec![address],
-        Err(_) => resolve(upstream, host).await?,
-    };
-    // Checked here and not by name, so that no answer of a DNS server leads into the own network.
-    let allowed: Vec<_> = addresses.iter().filter(|address| order.private || is_public(**address)).collect();
-    if allowed.is_empty() {
-        return Err("the host is in a private network; if that is right, set private = true".into());
-    }
-    let name = ServerName::try_from(host.to_string()).map_err(|_| "the address has no proper host")?;
-    let mut last = String::new();
-    let mut connected = None;
-    for address in allowed {
-        let connect = async {
-            let stream = TcpStream::connect((*address, authority.port_u16().unwrap_or(443))).await?;
-            tls.connect(name.clone(), stream).await
-        };
-        match timeout(CONNECT, connect).await {
-            Ok(Ok(stream)) => {
-                connected = Some(stream);
-                break;
-            }
-            Ok(Err(error)) => last = error.to_string(),
-            Err(_) => last = "no answer within 10 seconds".into(),
-        }
-    }
-    let stream = connected.ok_or_else(|| format!("no connection: {last}"))?;
-    let failed = |error: hyper::Error| format!("the connection failed: {error}");
-    let (mut sender, connection) = http1::handshake::<_, String>(Io::new(stream)).await.map_err(failed)?;
-    // Ends with the runtime. Its error also reaches whoever waits for the answer.
-    drop(tokio::spawn(async move { drop(connection.await) }));
+    let (authority, target) = net::authority(uri)?;
+    let stream = net::reach_tls(upstream, target, order.private, tls).await?;
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
     let mut request = Request::get(path)
-        .header(header::HOST, authority.as_str())
+        .header(header::HOST, authority)
         .header(header::USER_AGENT, "pacod-gate")
         .header(header::ACCEPT_ENCODING, "identity");
     for (name, value) in
@@ -183,31 +141,7 @@ async fn request(order: &Order, uri: &Uri, tls: &TlsConnector, upstream: &Upstre
             request = request.header(name, value);
         }
     }
-    let request = request.body(String::new()).map_err(|_| "the address is wrong")?;
-    timeout(PAUSE, sender.send_request(request)).await.map_err(|_| "no answer within 30 seconds")?.map_err(failed)
-}
-
-/// Asks for both kinds of addresses at the same time. IPv4 comes first.
-async fn resolve(upstream: &Upstream, host: &str) -> Result<Vec<IpAddr>, String> {
-    let name = Name::from_text(host).map_err(|_| "the address has no proper host")?;
-    let ask = |qtype| Ask { name, qtype, dnssec_ok: false, checking_disabled: false, source: 0 };
-    let (ask_v4, ask_v6) = (ask(qtype::A), ask(qtype::AAAA));
-    let (v4, v6) = tokio::join!(upstream.ask(&ask_v4), upstream.ask(&ask_v6));
-    let mut addresses = Vec::new();
-    for reply in [v4, v6].iter().flatten() {
-        let message = &reply.message[..];
-        let (Ok(header), Ok(question)) = (Header::parse(message), Question::parse(message)) else { continue };
-        for record in Records::new(message, question.end, header.counts[1].into()).flatten() {
-            let data = &message[record.data];
-            match record.rtype {
-                qtype::A => addresses.extend(<[u8; 4]>::try_from(data).map(IpAddr::from)),
-                qtype::AAAA => addresses.extend(<[u8; 16]>::try_from(data).map(IpAddr::from)),
-                _ => {}
-            }
-        }
-    }
-    addresses.truncate(8);
-    if addresses.is_empty() { Err(format!("no DNS server knows an address of {name}")) } else { Ok(addresses) }
+    net::exchange(stream, request.body(String::new()).map_err(|_| "the address is wrong")?).await
 }
 
 async fn copy(body: &mut hyper::body::Incoming, limit: u64, out: &mut impl Write) -> Result<(), String> {

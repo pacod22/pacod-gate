@@ -5,121 +5,15 @@ mod common;
 #[path = "../../resolver/tests/signed/mod.rs"]
 mod signed;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::UdpSocket;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::role::{BLOCKED, CONTROL, OPEN, Role, SERVER, ask, client, dns, query, receive};
 use common::{World, answer, text};
-
-/// A role that runs until the end of the test.
-struct Role {
-    child: Child,
-    lines: std::sync::mpsc::Receiver<String>,
-}
-
-impl Role {
-    fn start(world: &World, args: &[&str]) -> Role {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pacod-gate"))
-            .args(args)
-            .arg("--state")
-            .arg(world.place.join("state"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the program starts");
-        let (sender, lines) = std::sync::mpsc::channel();
-        let (stdout, stderr) = (child.stdout.take().expect("a pipe"), child.stderr.take().expect("a pipe"));
-        let read = |from: Box<dyn Read + Send>, sender: std::sync::mpsc::Sender<String>| {
-            std::thread::spawn(move || {
-                BufReader::new(from).lines().map_while(Result::ok).try_for_each(|line| sender.send(line))
-            })
-        };
-        read(Box::new(stdout), sender.clone());
-        read(Box::new(stderr), sender);
-        Role { child, lines }
-    }
-
-    /// The first line that contains this text.
-    fn wait_for(&self, text: &str) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
-        let mut seen = Vec::new();
-        while let Ok(line) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            if line.contains(text) {
-                return line;
-            }
-            seen.push(line);
-        }
-        panic!("{text:?} is missing in {seen:?}");
-    }
-
-    fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Role {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// Starts `dns` and returns its address too.
-fn dns(world: &World) -> (Role, String) {
-    let role = Role::start(world, &["dns"]);
-    let line = role.wait_for("listening on");
-    let address = line.rsplit(' ').next().expect("an address").to_string();
-    (role, address)
-}
-
-fn query(labels: &[&[u8]]) -> Vec<u8> {
-    let mut query = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0".to_vec();
-    for label in labels {
-        query.push(label.len() as u8);
-        query.extend(*label);
-    }
-    query.extend(b"\0\0\x01\0\x01");
-    query
-}
-
-fn client(address: &str) -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a socket");
-    socket.set_read_timeout(Some(Duration::from_secs(5))).expect("set");
-    socket.connect(address).expect("connected");
-    socket
-}
-
-/// Waits for an answer. In an emulator, the end of a process of another test interrupts the call.
-fn receive(socket: &UdpSocket, reply: &mut [u8]) -> std::io::Result<usize> {
-    loop {
-        match socket.recv(reply) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
-}
-
-/// The last four bytes of the answer, which are the address.
-fn ask(address: &str, name: &str) -> [u8; 4] {
-    let socket = client(address);
-    let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
-    socket.send(&query(&labels)).expect("sent");
-    let mut reply = [0; 600];
-    let length = receive(&socket, &mut reply).expect("an answer");
-    *reply[..length].last_chunk().expect("four bytes")
-}
-
-/// Only Linux can protect a process, and an emulator cannot. Whether the protection works is tested in
-/// `sandbox.rs`.
-const CONTROL: &[&str] = &["control", "--allow-missing-protection"];
-const BLOCKED: [u8; 4] = [0; 4];
-const OPEN: [u8; 4] = [127, 0, 0, 1];
-/// The DNS servers of these tests have no signatures.
-const SERVER: &str = "[server]\nlisten = [\"127.0.0.1:0\"]\ndnssec = false\n";
 
 fn http(world: &World, request: &str) -> String {
     let mut stream = UnixStream::connect(world.store().api_socket()).expect("connected");

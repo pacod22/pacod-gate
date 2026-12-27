@@ -33,6 +33,8 @@ pub struct Config {
     pub record: Vec<Record>,
     /// Redirections by domain.
     pub redirect: Vec<Redirect>,
+    /// Who is told about problems.
+    pub receiver: Vec<Receiver>,
 }
 
 /// `[server]`
@@ -174,7 +176,7 @@ impl Default for Updates {
 }
 
 /// `[[upstream]]`
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     /// For example `tls://9.9.9.9`, `https://9.9.9.9/dns-query`, `quic://9.9.9.9` or `udp://9.9.9.9`.
@@ -228,6 +230,8 @@ pub struct List {
     /// The provider is in the own network. Otherwise such an address is refused.
     #[serde(default)]
     pub private: bool,
+    /// `notice`, `warning` or `error`: also tells the receivers when a client asks for a name on it.
+    pub alert: Option<String>,
 }
 
 /// `[[rule]]`
@@ -301,6 +305,30 @@ pub struct Redirect {
     pub groups: Option<Vec<String>>,
 }
 
+/// `[[receiver]]`: a syslog server or a webhook.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receiver {
+    /// Its name in messages.
+    pub name: String,
+    /// `udp://`, `tcp://` or `tls://` with host and port for syslog, `https://` for a webhook.
+    pub url: Option<String>,
+    /// A file with the address of a webhook, because such an address often is a secret.
+    pub url_file: Option<std::path::PathBuf>,
+    /// A file with the token that a webhook asks for.
+    pub token_file: Option<std::path::PathBuf>,
+    /// The certificate authorities of the receiver, as PEM text. They replace those of the system.
+    pub ca: Option<String>,
+    /// The receiver is in the own network. Otherwise such an address is refused.
+    #[serde(default)]
+    pub private: bool,
+    /// The least important messages it gets: `notice`, `warning` (default) or `error`.
+    pub level: Option<String>,
+    /// It also gets the query log; only syslog.
+    #[serde(default)]
+    pub queries: bool,
+}
+
 impl Config {
     /// Reads a file and checks everything that can be checked without the lists.
     pub fn parse(text: &str) -> Result<Config, Problem> {
@@ -321,6 +349,7 @@ impl Config {
         config.settings()?;
         config.schedule()?;
         config.protected()?;
+        config.receivers()?;
         Ok(config)
     }
 }

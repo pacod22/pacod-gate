@@ -170,8 +170,32 @@ pub struct Status {
     pub lists: Vec<ListStatus>,
     /// The last attempts to load lists.
     pub updates: Attempts,
+    /// The receivers of alerts, once `control` has used them.
+    pub receivers: Vec<ReceiverState>,
     /// What needs attention.
     pub messages: Vec<String>,
+}
+
+/// How a receiver of alerts is doing.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReceiverState {
+    /// Its name.
+    pub name: String,
+    /// Why the last attempt failed.
+    pub problem: Option<String>,
+    /// Alerts that are not sent yet.
+    pub waiting: usize,
+    /// Alerts that were dropped, because too many were waiting.
+    pub lost: u64,
+}
+
+/// What came of a test message.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Tested {
+    /// The name of the receiver.
+    pub name: String,
+    /// Why it did not get the message.
+    pub problem: Option<String>,
 }
 
 /// A subscribed list.

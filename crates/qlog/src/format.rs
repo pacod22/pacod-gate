@@ -220,35 +220,50 @@ impl<F: Read + Seek> Reader<F> {
     pub fn read(&mut self, mut found: impl FnMut(Record) -> bool) -> io::Result<()> {
         self.file.seek(io::SeekFrom::Start(self.position))?;
         let mut content = Vec::new();
-        loop {
-            let mut head = [0; 8];
-            if self.file.read_exact(&mut head).is_err() {
-                return Ok(());
-            }
-            let [a, b, c, d, sum @ ..] = head;
-            let length = u32::from_le_bytes([a, b, c, d]) as usize;
-            if length > MAX_BLOCK {
-                return Ok(());
-            }
-            content.clear();
-            let read = self.file.by_ref().take(length as u64).read_to_end(&mut content)?;
-            if read != length || !cfg!(fuzzing) && checksum(&content) != u32::from_le_bytes(sum) {
-                return Ok(());
-            }
-            self.position += 8 + length as u64;
-            let mut parts = Parts(&content);
-            while !parts.0.is_empty() {
-                match self.part(&mut parts) {
-                    None => return Ok(()),
-                    Some(Some(record)) => {
-                        if !found(record) {
-                            return Ok(());
-                        }
+        while self.next_block(&mut content, &mut found)? {}
+        Ok(())
+    }
+
+    /// Calls `found` for each query of the next block only. Returns false if there is none yet, or if
+    /// it is damaged. For whoever cannot take a whole file at once.
+    pub fn read_block(&mut self, mut found: impl FnMut(Record)) -> io::Result<bool> {
+        self.file.seek(io::SeekFrom::Start(self.position))?;
+        self.next_block(&mut Vec::new(), &mut |record| {
+            found(record);
+            true
+        })
+    }
+
+    /// Returns whether to go on.
+    fn next_block(&mut self, content: &mut Vec<u8>, found: &mut impl FnMut(Record) -> bool) -> io::Result<bool> {
+        let mut head = [0; 8];
+        if self.file.read_exact(&mut head).is_err() {
+            return Ok(false);
+        }
+        let [a, b, c, d, sum @ ..] = head;
+        let length = u32::from_le_bytes([a, b, c, d]) as usize;
+        if length > MAX_BLOCK {
+            return Ok(false);
+        }
+        content.clear();
+        let read = self.file.by_ref().take(length as u64).read_to_end(content)?;
+        if read != length || !cfg!(fuzzing) && checksum(content) != u32::from_le_bytes(sum) {
+            return Ok(false);
+        }
+        self.position += 8 + length as u64;
+        let mut parts = Parts(content);
+        while !parts.0.is_empty() {
+            match self.part(&mut parts) {
+                None => return Ok(false),
+                Some(Some(record)) => {
+                    if !found(record) {
+                        return Ok(false);
                     }
-                    Some(None) => {}
                 }
+                Some(None) => {}
             }
         }
+        Ok(true)
     }
 
     /// Queries so far that were not stored one by one.

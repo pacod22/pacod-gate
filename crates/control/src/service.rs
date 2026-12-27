@@ -4,23 +4,30 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use pacod_gate_config::{Config, type_name};
+use pacod_gate_config::{Config, Severity, type_name};
 use pacod_gate_qlog::{Reader, Record, files};
 use serde::Serialize;
 
-use crate::answers::{Failure, Line, ListStatus, Reason, Status};
+use crate::alert::Condition;
+use crate::answers::{Failure, Line, ListStatus, Reason, ReceiverState, Status};
 use crate::call::{Call, Search};
 use crate::link::{LinkError, Request, State, Top, UpstreamState};
 use crate::store::{Error, Store};
-use crate::update::Updater;
+use crate::update::{Attempts, Updater};
 
 /// How often a live view looks for new queries.
 const LOOK: Duration = Duration::from_secs(1);
 /// Configurations that are remembered while log lines are named.
 const REMEMBERED: usize = 16;
+
+/// Seconds for which a failure of an upstream server counts as recent.
+const RECENT: u64 = 60;
+/// The kind of a problem with a receiver of alerts.
+pub(crate) const RECEIVER: &str = "receiver";
 
 /// Takes a part of an answer. Returns false when nobody wants more.
 pub type Out<'a> = &'a mut dyn FnMut(Vec<u8>) -> bool;
@@ -31,6 +38,8 @@ pub struct Service {
     store: Store,
     program: PathBuf,
     unprotected: Vec<String>,
+    /// How the receivers of alerts are doing.
+    pub(crate) receivers: Mutex<Vec<ReceiverState>>,
 }
 
 impl From<Error> for Failure {
@@ -59,12 +68,17 @@ impl From<LinkError> for Failure {
 impl Service {
     /// `program` is this program; it is started again to load lists.
     pub fn new(store: Store, program: PathBuf) -> Service {
-        Service { store, program, unprotected: Vec::new() }
+        Service { store, program, unprotected: Vec::new(), receivers: Mutex::default() }
     }
 
     /// Notes which protections the process of this service lacks, for `status`.
     pub fn lacks(self, unprotected: Vec<String>) -> Service {
         Service { unprotected, ..self }
+    }
+
+    /// This program.
+    pub(crate) fn program(&self) -> &Path {
+        &self.program
     }
 
     /// The store behind it.
@@ -95,6 +109,7 @@ impl Service {
             Call::Pause { group, minutes } => json(&link.ask::<Vec<String>>(&Request::Pause { group, minutes })?, out),
             Call::Queries(search) => self.queries(&search, out),
             Call::Status => json(&self.status()?, out),
+            Call::TestAlert => json(&self.test_alert()?, out),
             Call::Statistics { count } => json(&link.ask::<Top>(&Request::Top { count })?, out),
             Call::Metrics => {
                 out(self.metrics()?.into_bytes());
@@ -103,16 +118,79 @@ impl Service {
         }
     }
 
-    fn status(&self) -> Result<Status, Failure> {
-        let mut messages = Vec::new();
-        let version = self.store.active()?;
-        let dns: Option<State> = match self.store.link().ask(&Request::State) {
-            Ok(state) => Some(state),
-            Err(error) => {
-                messages.push(error.to_string());
-                None
-            }
+    /// Everything that is wrong or unusual at the moment. With `past`, also upstream servers that
+    /// failed a moment ago: the failure may be over before anybody looks.
+    pub(crate) fn conditions(
+        &self,
+        dns: &Result<State, LinkError>,
+        version: Option<u64>,
+        updates: &Attempts,
+        past: bool,
+    ) -> Vec<Condition> {
+        use Severity::{Error, Notice, Warning};
+        let mut found = Vec::new();
+        let mut add = |kind, subject: &str, level, from_dns, text: String| {
+            found.push(Condition { kind, subject: subject.into(), level, text, from_dns });
         };
+        match dns {
+            Err(error) => add("dns-stopped", "", Error, false, error.to_string()),
+            Ok(dns) => {
+                if Some(dns.version) != version {
+                    let text = format!("the DNS process still uses version {}", dns.version);
+                    add("dns-version", "", Warning, true, text);
+                }
+                for what in &dns.restart {
+                    add("restart", what, Notice, true, format!("{what} is used only after a restart of dns"));
+                }
+                for what in &dns.unprotected {
+                    add("dns-unprotected", what, Warning, true, format!("dns runs without {what}"));
+                }
+                for server in &dns.upstream {
+                    let recent = past && server.since.is_some_and(|since| since < RECENT);
+                    if !server.works || recent {
+                        let problem = server.problem.as_deref().unwrap_or("it does not work");
+                        let text = format!("upstream server {}: {problem}", server.server);
+                        add("upstream", &server.server, Warning, true, text);
+                    }
+                }
+                if dns.dnssec && dns.unproven && dns.bogus > 0 {
+                    let text = "DNSSEC: no signature could be verified yet; the clock is wrong, or the upstream \
+                                servers do not deliver signatures (server.dnssec)";
+                    add("dnssec", "", Error, true, text.into());
+                }
+                if let Some(problem) = &dns.certificate {
+                    let text = format!("the certificate for encrypted DNS cannot be used: {problem}");
+                    add("certificate", "", Error, true, text);
+                }
+                if dns.failing {
+                    add("query-log", "", Error, true, "the query log cannot be written".into());
+                }
+                for (group, left) in &dns.paused {
+                    let text = format!("nothing is blocked for group {group}, {} min left", left.div_ceil(60));
+                    add("paused", group, Notice, true, text);
+                }
+            }
+        }
+        for what in &self.unprotected {
+            add("control-unprotected", what, Warning, false, format!("control runs without {what}"));
+        }
+        if updates.failures > 0 {
+            let text = format!("the last {} attempts to load all lists have failed", updates.failures);
+            add("lists", "", Warning, false, text);
+        }
+        for receiver in self.receivers.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            if let Some(problem) = &receiver.problem {
+                let text = format!("receiver {}: {problem}", receiver.name);
+                add(RECEIVER, &receiver.name, Warning, false, text);
+            }
+        }
+        found
+    }
+
+    fn status(&self) -> Result<Status, Failure> {
+        let version = self.store.active()?;
+        let dns = self.store.link().ask::<State>(&Request::State);
+        let mut messages: Vec<String> = Vec::new();
         let mut lists = Vec::new();
         if version.is_some() {
             let (config, _) = self.store.load()?;
@@ -123,41 +201,10 @@ impl Service {
         } else {
             messages.push("there is no configuration yet".into());
         }
-        if let Some(dns) = &dns {
-            if Some(dns.version) != version {
-                messages.push(format!("the DNS process still uses version {}", dns.version));
-            }
-            messages.extend(dns.restart.iter().map(|what| format!("{what} is used only after a restart of dns")));
-            messages.extend(dns.unprotected.iter().map(|what| format!("dns runs without {what}")));
-            for server in dns.upstream.iter().filter(|server| !server.works) {
-                let problem = server.problem.as_deref().unwrap_or("it does not work");
-                messages.push(format!("upstream server {}: {problem}", server.server));
-            }
-            if dns.dnssec && dns.unproven && dns.bogus > 0 {
-                messages.push(
-                    "DNSSEC: no signature could be verified yet; the clock is wrong, or the upstream servers do not \
-                     deliver signatures (server.dnssec)"
-                        .into(),
-                );
-            }
-            if let Some(problem) = &dns.certificate {
-                messages.push(format!("the certificate for encrypted DNS cannot be used: {problem}"));
-            }
-            if dns.failing {
-                messages.push("the query log cannot be written".into());
-            }
-            let paused = dns.paused.iter();
-            messages.extend(
-                paused.map(|(group, left)| {
-                    format!("nothing is blocked for group {group}, {} min left", left.div_ceil(60))
-                }),
-            );
-        }
-        messages.extend(self.unprotected.iter().map(|what| format!("control runs without {what}")));
         let updates = self.updater().attempts();
-        if updates.failures > 0 {
-            messages.push(format!("the last {} attempts to load all lists have failed", updates.failures));
-        }
+        messages.extend(self.conditions(&dns, version, &updates, false).into_iter().map(|condition| condition.text));
+        let receivers = self.receivers.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let dns = dns.ok();
         Ok(Status {
             program: env!("CARGO_PKG_VERSION").into(),
             version,
@@ -165,6 +212,7 @@ impl Service {
             dns,
             lists,
             updates,
+            receivers,
             messages,
         })
     }
@@ -217,6 +265,12 @@ impl Service {
             "Failed updates since the last success.",
             &one(status.updates.failures.into()),
         );
+        let label = |receiver: &ReceiverState| format!("{{receiver=\"{}\"}}", receiver.name);
+        let up = |receiver: &ReceiverState| (label(receiver), u8::from(receiver.problem.is_none()).to_string());
+        let up: Vec<_> = status.receivers.iter().map(up).collect();
+        metric("receiver_up", "gauge", "Whether the last alert reached the receiver.", &up);
+        let lost: Vec<_> = status.receivers.iter().map(|one| (label(one), one.lost.to_string())).collect();
+        metric("receiver_lost_total", "counter", "Alerts that the receiver never got.", &lost);
         Ok(text)
     }
 
@@ -259,7 +313,7 @@ impl Service {
             found = here;
             last.get_or_insert((path, reader));
         }
-        let mut names = Names { store: &self.store, known: HashMap::new() };
+        let mut names = Names::new(&self.store);
         // Also without a line: the reader should know that the search is running.
         if !out(names.lines(found)) || !search.follow {
             return Ok(());
@@ -320,20 +374,29 @@ fn matches(search: &Search, record: &Record) -> bool {
 }
 
 /// Names the causes of log lines with the configuration that was active at that moment.
-struct Names<'a> {
+pub(crate) struct Names<'a> {
     store: &'a Store,
     known: HashMap<u64, Option<Config>>,
 }
 
 impl Names<'_> {
+    pub(crate) fn new(store: &Store) -> Names<'_> {
+        Names { store, known: HashMap::new() }
+    }
+
+    /// The entry of the configuration that led to an answer.
+    pub(crate) fn reason(&mut self, record: &Record) -> Reason {
+        if self.known.len() >= REMEMBERED && !self.known.contains_key(&record.version) {
+            self.known.clear();
+        }
+        let load = || self.store.version(record.version).ok().map(|(config, _)| config);
+        let config = self.known.entry(record.version).or_insert_with(load);
+        Reason::new(record.cause, config.as_ref())
+    }
+
     fn lines(&mut self, records: impl IntoIterator<Item = Record>) -> Vec<u8> {
         let mut text = Vec::new();
         for record in records {
-            if self.known.len() >= REMEMBERED && !self.known.contains_key(&record.version) {
-                self.known.clear();
-            }
-            let load = || self.store.version(record.version).ok().map(|(config, _)| config);
-            let config = self.known.entry(record.version).or_insert_with(load);
             let line = Line {
                 time: record.time,
                 client: record.client.map(|client| client.to_string()),
@@ -341,7 +404,7 @@ impl Names<'_> {
                 qtype: type_name(record.qtype),
                 status: record.status.word().into(),
                 code: record.rcode,
-                reason: Reason::new(record.cause, config.as_ref()),
+                reason: self.reason(&record),
                 micros: record.micros,
             };
             // A line of numbers and texts can always be written.

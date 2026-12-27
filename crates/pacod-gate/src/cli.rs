@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
     Activated, Applied, Call, Checked, Explained, Failure, Line, MAX_LINES, MAX_PAUSE, Outcome, RolledBack, Search,
-    Service, Status, Store, Updated, is_running, printable, request,
+    Service, Status, Store, Tested, Updated, date, is_running, printable, request,
 };
 use pacod_gate_qlog as qlog;
 use pacod_gate_sys::{clock, user};
@@ -38,6 +38,7 @@ impl Command {
             ("update", []) => Command::Call(Call::Update { confirm: false }),
             ("update", ["--confirm"]) => Command::Call(Call::Update { confirm: true }),
             ("status", []) => Command::Call(Call::Status),
+            ("test-alert", []) => Command::Call(Call::TestAlert),
             ("pause", [minutes, options @ ..]) => {
                 let mut options = Options::parse(options, &[])?;
                 let minutes = minutes.parse().ok().filter(|minutes| *minutes <= MAX_PAUSE)?;
@@ -192,6 +193,22 @@ fn show(service: &Service, call: &Call) -> Finished {
             let back: RolledBack = ask(service, call, Vec::new())?;
             tell_restart(back.dns.as_ref());
             say(&format!("version {} is active\n", back.version))
+        }
+        Call::TestAlert => {
+            let tested: Vec<Tested> = ask(service, call, Vec::new())?;
+            if tested.is_empty() {
+                return Err("there is no [[receiver]] in the configuration".into());
+            }
+            for Tested { name, problem } in &tested {
+                let result = problem.as_deref().map_or_else(|| "sent".to_string(), printable);
+                say(&format!("receiver {name}: {result}\n"))?;
+            }
+            let failed = tested.iter().filter(|tested| tested.problem.is_some()).count();
+            if failed > 0 {
+                Err(format!("{failed} of {} receivers did not get it", tested.len()).into())
+            } else {
+                Ok(())
+            }
         }
         Call::Update { .. } => {
             let updated: Updated = ask(service, call, Vec::new())?;
@@ -411,17 +428,7 @@ fn show_line(line: &Line) -> String {
 /// A moment in seconds since 1970, as local time.
 fn time(moment: i64) -> String {
     let local = moment.saturating_add(clock::offset(moment));
-    let (days, seconds) = (local.div_euclid(86_400), local.rem_euclid(86_400));
-    // Days are counted from 1 March of the year 0, so that the leap day is the last day of a year.
-    let days = days + 719_468;
-    let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
-    let day = day - (365 * year + year / 4 - year / 100);
-    let month = (5 * day + 2) / 153;
-    let day = day - (153 * month + 2) / 5 + 1;
-    let month = if month < 10 { month + 3 } else { month - 9 };
-    let year = year + era * 400 + i64::from(month <= 2);
-    let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let [year, month, day, hour, minute, second] = date(local);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 

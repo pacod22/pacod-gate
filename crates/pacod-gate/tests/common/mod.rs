@@ -1,6 +1,8 @@
 //! A DNS server, a web server with lists, and the program.
 #![allow(dead_code, reason = "not every test program uses everything")]
 
+pub mod role;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -74,7 +76,7 @@ impl World {
                     let connection = rustls::ServerConnection::new(tls).expect("a connection");
                     let mut stream = rustls::StreamOwned::new(connection, stream);
                     let (mut request, mut buffer) = (Vec::new(), [0; 1000]);
-                    while !request.ends_with(b"\r\n\r\n") {
+                    while !is_complete(&request) {
                         match stream.read(&mut buffer) {
                             Ok(length @ 1..) => request.extend(&buffer[..length]),
                             // A client that does not trust the certificate.
@@ -184,6 +186,14 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.place);
     }
+}
+
+/// Whether a request is there, with its body if it has one.
+fn is_complete(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request).to_ascii_lowercase();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+    let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap_or("0");
+    body.len() >= length.parse().expect("a number")
 }
 
 /// Knows one address for every name.

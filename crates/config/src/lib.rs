@@ -4,6 +4,7 @@
 mod check;
 mod compile;
 mod protect;
+mod receiver;
 mod schedule;
 mod schema;
 mod text;
@@ -11,8 +12,9 @@ mod text;
 pub use check::contains_secret;
 pub use compile::Settings;
 pub use protect::Protected;
+pub use receiver::{Checked as CheckedReceiver, Severity, Transport, webhook};
 pub use schedule::Schedule;
-pub use schema::{Config, Group, List, Log, Record, Redirect, Rule, Server, Updates, Upstream, Zone};
+pub use schema::{Config, Group, List, Log, Receiver, Record, Redirect, Rule, Server, Updates, Upstream, Zone};
 pub use text::{Network, query_type, type_name};
 
 use std::fmt;
