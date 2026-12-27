@@ -4,6 +4,7 @@
 mod backup;
 mod cli;
 mod dhcp;
+mod dhcp6;
 mod firewall;
 mod import;
 mod leases;

@@ -67,6 +67,7 @@ router = "192.168.1.1"
 known_only = false             # true: only devices with a fixed address get one
 domain = "home.arpa"           # where devices search for short names
 ntp = ["192.168.1.1"]          # time servers
+ipv6 = true                    # the DNS server over IPv6 too; see below
 option = [{ number = 66, text = "boot.home.arpa" }]   # others by number: text, addresses or hex
 
 [[dhcp.fixed]]                 # always the same address, also outside of the range
@@ -76,6 +77,14 @@ name = "printer"
 ```
 
 `pacod-gate leases` shows which device has which address.
+
+With `ipv6 = true`, devices hear the DNS server and the domain over IPv6 too, by router advertisements and DHCPv6. They form their own addresses from the networks (/64) that the interface itself has, and follow within seconds if the provider changes them. This needs `[::]:53` in `server.listen`, and `fe80::/10` in `server.clients` if that list is not empty. Three things to know:
+
+- **Switch off the DNS server in the IPv6 settings of the router.** Otherwise devices use both, and this machine cannot prevent it.
+- This machine never offers itself as a router. The router still has to announce itself.
+- After switching it off, some devices keep the DNS server for up to 30 minutes.
+
+If `dns` is set, it needs IPv4 and IPv6 addresses.
 
 ## Access from the network
 

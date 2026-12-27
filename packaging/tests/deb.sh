@@ -2,7 +2,7 @@
 # Installation, update, removal and purge from a signed package source, with systemd.
 # Runs as root on a machine that is thrown away and was started with systemd.
 #
-# Usage: deb.sh <program>
+# Usage: deb.sh <program>, with NO_DHCP=1 where nobody may start a DHCP server
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/common.sh"
@@ -10,7 +10,7 @@ program=$(realpath "$1")
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1798329600}" DEBIAN_FRONTEND=noninteractive
 [ -d /run/systemd/system ] || fail "systemd is not running"
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends build-essential debhelper apt-utils gnupg openssl bind9-dnsutils nftables > /dev/null
+apt-get install -y -qq --no-install-recommends build-essential debhelper apt-utils gnupg openssl bind9-dnsutils iproute2 nftables > /dev/null
 ask() { dig +short +time=1 +tries=1 @127.0.0.1 "$1" A; }
 
 keys=$(mktemp -d); source=$(mktemp -d); chmod 755 "$source"
@@ -80,6 +80,7 @@ for process in $before; do case " $after" in *" $process "*) fail "an old proces
 check_updated "$before" "$after"
 systemctl is-active --quiet pacod-gate-dhcp || fail "the DHCP server does not run after the update"
 if systemctl is-enabled --quiet pacod-gate-dhcp; then fail "the update has enabled the DHCP server"; fi
+[ -n "${NO_DHCP:-}" ] || sh "$here/dhcp-service.sh"
 
 echo "== removal keeps the data, purge deletes it"
 apt-get remove -y -qq pacod-gate > /dev/null 2>&1

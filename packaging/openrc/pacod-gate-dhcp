@@ -6,7 +6,7 @@ supervisor="supervise-daemon"
 command="/usr/bin/pacod-gate"
 command_args="dhcp"
 command_user="pacod-gate-dhcp:pacod-gate"
-# Port 67, and packets to devices that have no address yet.
+# Ports 67 and 547, packets to devices that have no address yet, and router advertisements.
 capabilities="^cap_net_bind_service,^cap_net_raw"
 no_new_privs="yes"
 umask="0027"

@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use pacod_gate_config::{DhcpDevice, FixedAddress, Range};
 use pacod_gate_control::{
-    Access, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, MAX_LEASES, MAX_REQUEST, RangeState, Store, listen, now,
+    Access, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, MAX_LEASES, MAX_REQUEST, RangeIpv6, RangeState, Store,
+    listen, now,
 };
 use pacod_gate_dhcp::{Action, Client, Fixed, Kind, MAX_MESSAGE, Mac, Message, Server, Settings, Target, frame};
+use pacod_gate_sys::ipv6::Addresses;
 use pacod_gate_sys::packet::{Content, Interface, Interfaces, Sender, arp, receiver};
 use pacod_gate_sys::sandbox::{self, Calls, Rights};
 use pacod_gate_sys::signal::End;
@@ -23,6 +25,7 @@ use tokio::task::LocalSet;
 use tokio::time::timeout;
 
 use crate::Finished;
+use crate::dhcp6::{Six, Sockets};
 use crate::leases::Leases;
 
 /// How often the process looks for a new version and at the interfaces.
@@ -50,6 +53,8 @@ struct Port {
     questions: RefCell<HashMap<Ipv4Addr, oneshot::Sender<Mac>>>,
     /// Missing while there is nothing to give, or nobody to give it to.
     server: RefCell<Option<Server>>,
+    /// The part for IPv6, or why there is none. Missing if nobody wanted it at the start.
+    six: Option<Result<Six, String>>,
 }
 
 /// The time, without jumps. Many small machines do not know the time when they start.
@@ -73,6 +78,8 @@ struct Role {
     queue: RefCell<Vec<(usize, Action)>>,
     work: Notify,
     interfaces: Interfaces,
+    /// Missing if the system does not allow the question.
+    addresses: RefCell<Option<Addresses>>,
     sender: Sender,
     ports: Vec<Port>,
     start: Instant,
@@ -88,6 +95,7 @@ pub fn run(store: Store) -> Finished {
     let (version, ranges) = wait(&store)?;
     let interfaces = Interfaces::open()?;
     let listener = listen(&store.dhcp_socket(), Access::Group)?;
+    let addresses = Addresses::open();
     let mut sockets = Vec::new();
     for range in &ranges {
         // One that is missing now is no reason to leave the others without addresses.
@@ -95,7 +103,12 @@ pub fn run(store: Store) -> Finished {
             let wrong = |error| format!("{}: port {}: {error}", range.interface, frame::SERVER_PORT);
             let socket = receiver(&range.interface, frame::SERVER_PORT).map_err(wrong)?;
             let arp = arp(interface.index).map_err(|error| format!("{}: ARP: {error}", range.interface))?;
-            sockets.push((range.interface.clone(), interface, socket, arp));
+            // A system can be without IPv6.
+            let open = || match &addresses {
+                Ok(_) => Sockets::open(&range.interface, interface.index).map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            sockets.push((range.interface.clone(), interface, socket, arp, range.ipv6.then(open)));
         }
     }
     let sender = Sender::open()?;
@@ -123,7 +136,8 @@ pub fn run(store: Store) -> Finished {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     LocalSet::new().block_on(&runtime, async move {
         let mut ports = Vec::new();
-        for (name, interface, receiver, arp) in sockets {
+        for (name, interface, receiver, arp, six) in sockets {
+            let ready = |sockets| Six::new(sockets, interface.index).map_err(|error| error.to_string());
             ports.push(Port {
                 name,
                 index: interface.index,
@@ -132,6 +146,7 @@ pub fn run(store: Store) -> Finished {
                 arp: UdpSocket::from_std(arp)?,
                 questions: RefCell::default(),
                 server: RefCell::default(),
+                six: six.map(|sockets| sockets.and_then(ready)),
             });
         }
         let role = Rc::new(Role {
@@ -141,6 +156,7 @@ pub fn run(store: Store) -> Finished {
             queue: RefCell::default(),
             work: Notify::new(),
             interfaces,
+            addresses: RefCell::new(addresses.ok()),
             sender,
             ports,
             start: Instant::now(),
@@ -156,6 +172,19 @@ pub fn run(store: Store) -> Finished {
             let (serving, listening) = (role.clone(), role.clone());
             tokio::task::spawn_local(async move { serving.serve(number).await });
             tokio::task::spawn_local(async move { listening.ports[number].listen().await });
+            if role.ports[number].six().is_some() {
+                let (telling, answering) = (role.clone(), role.clone());
+                tokio::task::spawn_local(async move {
+                    if let Some(six) = telling.ports[number].six() {
+                        six.advertise().await;
+                    }
+                });
+                tokio::task::spawn_local(async move {
+                    if let Some(six) = answering.ports[number].six() {
+                        six.answer().await;
+                    }
+                });
+            }
         }
         listener.set_nonblocking(true)?;
         let listener = UnixListener::from_std(listener)?;
@@ -245,6 +274,9 @@ impl Role {
                 if let Some(server) = &mut *port.server.borrow_mut() {
                     server.shift(by);
                 }
+                if let Some(six) = port.six() {
+                    six.shift(by);
+                }
             }
         }
         let has_more = leases.look();
@@ -262,8 +294,14 @@ impl Role {
         let ranges = self.ranges.borrow();
         let mut problems = Vec::new();
         for port in &self.ports {
-            if !ranges.iter().any(|range| range.interface == port.name) {
+            let range = ranges.iter().find(|range| range.interface == port.name);
+            if range.is_none() {
                 port.server.replace(None);
+            }
+            if let Some(six) = port.six()
+                && range.is_none_or(|range| !range.ipv6)
+            {
+                six.stop();
             }
         }
         for range in ranges.iter() {
@@ -274,6 +312,15 @@ impl Role {
                 (Err(error), _) => Err(error.to_string()),
                 (Ok(interface), Some(port)) if port.index == interface.index => {
                     port.mac.set(interface.mac);
+                    if range.ipv6 {
+                        let mut addresses = self.addresses.borrow_mut();
+                        match (&port.six, addresses.as_mut().map(|all| all.of(port.index))) {
+                            (None, _) => return Err(format!("starts again, for IPv6 on {name}").into()),
+                            (Some(Ok(six)), Some(Ok(all))) => six.settle(range, interface.mac, &all, self.clock.now()),
+                            // Next time, if the addresses are just changing.
+                            _ => {}
+                        }
+                    }
                     port.settle(settings(range, &interface), &self.leases, has_more).map_err(String::from)
                 }
                 (Ok(_), _) => return Err(format!("starts again, because interface {name} is new").into()),
@@ -439,6 +486,10 @@ impl Role {
                 leased: server.map_or(0, |server| server.used(now)),
                 size: server.map_or(0, Server::size),
                 limited: server.is_some_and(|server| server.is_limited(now)),
+                ipv6: port.and_then(|port| port.six.as_ref()).filter(|_| range.ipv6).map(|six| match six {
+                    Ok(six) => six.state(),
+                    Err(what) => RangeIpv6 { problem: Some(what.clone()), ..RangeIpv6::default() },
+                }),
             }
         };
         DhcpState {
@@ -490,6 +541,10 @@ impl Role {
 }
 
 impl Port {
+    fn six(&self) -> Option<&Six> {
+        self.six.as_ref()?.as_ref().ok()
+    }
+
     /// Tells those who have asked that somebody has their address.
     async fn listen(&self) {
         let mut buffer = [0; frame::ARP];

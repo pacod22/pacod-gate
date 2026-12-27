@@ -48,7 +48,7 @@ pub use fetch::Marks;
 pub use host::Host;
 pub use link::{
     Access, Activated, DhcpLease, DhcpLeases, DhcpRequest, DhcpState, Link, LinkError, MAX_LEASES, MAX_PAUSE,
-    MAX_REQUEST, RangeState, Request, State, Top, UpstreamState, is_running, listen,
+    MAX_REQUEST, RangeIpv6, RangeState, Request, State, Top, UpstreamState, is_running, listen,
 };
 pub use login::{Account, AppPassword, Caller, NewAppPassword, Role};
 #[cfg(fuzzing)]

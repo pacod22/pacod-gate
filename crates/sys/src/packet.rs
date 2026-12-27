@@ -109,7 +109,7 @@ mod system {
 }
 
 #[cfg(target_os = "linux")]
-mod system {
+pub(crate) mod system {
     use std::mem::{size_of, zeroed};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr;
@@ -158,13 +158,9 @@ mod system {
     }
 
     pub(super) fn receiver(interface: &str, port: u16) -> io::Result<UdpSocket> {
-        let fd = socket(libc::AF_INET, libc::SOCK_DGRAM)?;
+        let fd = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
         let raw = fd.as_raw_fd();
-        // SAFETY: the pointer and the length belong to `interface`, which lives during the call.
-        check(unsafe {
-            let (name, length) = (interface.as_ptr().cast(), interface.len() as libc::socklen_t);
-            libc::setsockopt(raw, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, name, length)
-        })?;
+        bind_to_device(&fd, interface)?;
         // One socket for each interface.
         let on: libc::c_int = 1;
         // SAFETY: `on` lives during the call and has the size given.
@@ -184,9 +180,19 @@ mod system {
         Ok(fd.into())
     }
 
+    /// The socket receives and sends only on this interface.
+    pub(crate) fn bind_to_device(fd: &OwnedFd, interface: &str) -> io::Result<()> {
+        // SAFETY: the pointer and the length belong to `interface`, which lives during the call.
+        check(unsafe {
+            let (name, length) = (interface.as_ptr().cast(), interface.len() as libc::socklen_t);
+            libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, name, length)
+        })
+        .map(drop)
+    }
+
     pub(super) fn arp(interface: u32) -> io::Result<UdpSocket> {
         // Without a protocol, nothing arrives before the socket belongs to the interface.
-        let fd = socket(libc::AF_PACKET, libc::SOCK_DGRAM)?;
+        let fd = socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0)?;
         let address = place(interface, Content::Arp);
         // SAFETY: `address` lives during the call and has the size given.
         check(unsafe {
@@ -212,12 +218,12 @@ mod system {
 
     pub(super) fn open() -> io::Result<OwnedFd> {
         // Without a protocol, it receives nothing.
-        socket(libc::AF_PACKET, libc::SOCK_DGRAM)
+        socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0)
     }
 
-    fn socket(family: libc::c_int, kind: libc::c_int) -> io::Result<OwnedFd> {
+    pub(crate) fn socket(family: libc::c_int, kind: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: no pointers are passed.
-        let fd = check(unsafe { libc::socket(family, kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) })?;
+        let fd = check(unsafe { libc::socket(family, kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, protocol) })?;
         // SAFETY: `fd` was just opened and belongs to nobody else.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
@@ -235,7 +241,7 @@ mod system {
         if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
-    fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    pub(crate) fn check(result: libc::c_int) -> io::Result<libc::c_int> {
         if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
     }
 }

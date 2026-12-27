@@ -71,26 +71,33 @@ impl Neighbours {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use std::fs::File;
     use std::io::{self, Read, Write};
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv6Addr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     use super::{InterfaceName, Mac};
+    use crate::ipv6::Address;
 
     const HEADER: usize = 16;
     /// `struct ndmsg` and `struct rtmsg` have the same size.
     const BODY: usize = 12;
+    /// `struct ifaddrmsg`.
+    const ADDRESS: usize = 8;
+    /// Most parts of an answer with addresses, and the size of the buffer for one. The kernel never sends
+    /// larger ones.
+    const PARTS: usize = 256;
+    const PART: usize = 32 << 10;
 
     #[derive(Debug)]
-    pub(super) struct Netlink {
+    pub(crate) struct Netlink {
         socket: File,
         sequence: u32,
     }
 
     impl Netlink {
-        pub(super) fn open() -> io::Result<Netlink> {
+        pub(crate) fn open() -> io::Result<Netlink> {
             let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
             // SAFETY: no pointers are passed.
             let fd = unsafe { libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_ROUTE) };
@@ -136,6 +143,42 @@ mod linux {
             let result =
                 unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::SIOCGIFNAME as libc::Ioctl, &raw mut request) };
             (result == 0).then(|| request.ifr_name.map(|byte| byte.to_ne_bytes()[0]))
+        }
+
+        /// The IPv6 addresses of an interface that can be used.
+        pub(crate) fn addresses(&mut self, interface: u32) -> io::Result<Vec<Address>> {
+            self.sequence = self.sequence.wrapping_add(1);
+            let mut message = [0; HEADER + ADDRESS];
+            message[..4].copy_from_slice(&((HEADER + ADDRESS) as u32).to_ne_bytes());
+            message[4..6].copy_from_slice(&libc::RTM_GETADDR.to_ne_bytes());
+            message[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
+            message[8..12].copy_from_slice(&self.sequence.to_ne_bytes());
+            message[HEADER] = libc::AF_INET6 as u8;
+            self.socket.write_all(&message)?;
+            let mut found = Vec::new();
+            let mut buffer = vec![0; PART];
+            for _ in 0..PARTS {
+                let length = self.socket.read(&mut buffer)?;
+                let mut rest = &buffer[..length];
+                while let Some(size) = u32_at(rest, 0).map(|size| size as usize) {
+                    let Some(one) = rest.get(..size).filter(|one| one.len() >= HEADER) else { break };
+                    rest = rest.get(size.next_multiple_of(4)..).unwrap_or_default();
+                    // What is left of an earlier question is skipped.
+                    if u32_at(one, 8) != Some(self.sequence) {
+                        continue;
+                    }
+                    // The addresses have changed meanwhile, and some could be missing.
+                    if u16_at(one, 6).is_some_and(|flags| flags & libc::NLM_F_DUMP_INTR as u16 != 0) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    match u16_at(one, 4).map(libc::c_int::from) {
+                        Some(libc::NLMSG_DONE) => return Ok(found),
+                        Some(libc::NLMSG_ERROR) => return Err(io::Error::other("the kernel refuses the question")),
+                        _ => found.extend(address(&one[HEADER..], interface)),
+                    }
+                }
+            }
+            Err(io::Error::other("the answer of the kernel has no end"))
         }
 
         /// Asks one question. The kernel has answered by the time the question is written.
@@ -189,9 +232,39 @@ mod linux {
         bytes.get(at..)?.first_chunk().map(|bytes| u16::from_ne_bytes(*bytes))
     }
 
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        bytes.get(at..)?.first_chunk().map(|bytes| u32::from_ne_bytes(*bytes))
+    }
+
+    /// One entry of the answer, if it belongs to the interface and can be used.
+    fn address(entry: &[u8], interface: u32) -> Option<Address> {
+        const UNUSABLE: u32 = libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED | libc::IFA_F_TEMPORARY;
+        if u32_at(entry, 4)? != interface || *entry.first()? != libc::AF_INET6 as u8 {
+            return None;
+        }
+        let of = |wanted| attribute_after(entry, ADDRESS, wanted);
+        let flags = of(libc::IFA_FLAGS).and_then(|flags| u32_at(flags, 0)).unwrap_or(u32::from(entry[2]));
+        if flags & UNUSABLE != 0 {
+            return None;
+        }
+        // With another end of a connection, `LOCAL` is the own address.
+        let octets: [u8; 16] = of(libc::IFA_LOCAL).or_else(|| of(libc::IFA_ADDRESS))?.try_into().ok()?;
+        let times = of(libc::IFA_CACHEINFO)?;
+        Some(Address {
+            address: Ipv6Addr::from(octets),
+            prefix: entry[1],
+            preferred: u32_at(times, 0)?,
+            valid: u32_at(times, 4)?,
+        })
+    }
+
     /// The content of an attribute after the body.
     fn attribute(answer: &[u8], wanted: u16) -> Option<&[u8]> {
-        let mut rest = answer.get(BODY..)?;
+        attribute_after(answer, BODY, wanted)
+    }
+
+    fn attribute_after(answer: &[u8], body: usize, wanted: u16) -> Option<&[u8]> {
+        let mut rest = answer.get(body..)?;
         loop {
             let length = usize::from(u16_at(rest, 0)?);
             if length < 4 {

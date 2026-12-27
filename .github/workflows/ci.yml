@@ -87,6 +87,10 @@ jobs:
           docker run --rm --network none --security-opt apparmor=unconfined \
             --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add NET_BROADCAST --cap-add BPF \
             -e CLIENTS=4 -v "$PWD:/src:ro" dhcp-clients sh /src/packaging/tests/dhcp.sh "/src/dist/pacod-gate-$TARGET"
+          docker run --rm --network none --security-opt apparmor=unconfined \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add NET_BROADCAST --cap-add BPF \
+            -v "$PWD:/src:ro" dhcp-clients sh /src/packaging/tests/dhcp6.sh "/src/dist/pacod-gate-$TARGET"
       - name: A power cut loses no lease
         run: docker run --rm -v "$PWD:/src:ro" alpine:3.22 sh /src/packaging/tests/power-cut.sh "/src/dist/pacod-gate-$TARGET"
       - name: Package for Debian and Ubuntu, with systemd on this machine

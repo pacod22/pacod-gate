@@ -1,10 +1,10 @@
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::Deserialize;
 
 use crate::bypass::is_interface;
-use crate::text::{mac, name};
+use crate::text::{Network, mac, name};
 use crate::{Config, Problem};
 
 /// Most entries `[[dhcp]]`.
@@ -43,8 +43,11 @@ pub struct Dhcp {
     /// which this is the only DHCP server.
     #[serde(default)]
     pub rapid_commit: bool,
+    /// Tells devices the DNS server over IPv6 too, and from which prefixes they form their own addresses.
+    #[serde(default)]
+    pub ipv6: bool,
     /// DNS servers for the devices. Without them: this machine.
-    pub dns: Option<Vec<Ipv4Addr>>,
+    pub dns: Option<Vec<IpAddr>>,
     /// The domain in which devices search for short names.
     pub domain: Option<String>,
     /// Time servers.
@@ -107,8 +110,12 @@ pub struct Range {
     pub known_only: bool,
     /// Addresses with one question instead of two.
     pub rapid_commit: bool,
+    /// Settings over IPv6.
+    pub ipv6: bool,
     /// DNS servers, or `None` for this machine.
     pub dns: Option<Vec<Ipv4Addr>>,
+    /// The same for IPv6.
+    pub dns6: Option<Vec<Ipv6Addr>>,
     /// The domain.
     pub domain: Option<String>,
     /// Further options, with their bytes.
@@ -179,8 +186,29 @@ impl Config {
                 .filter(|lease| (120..=LONGEST).contains(lease))
                 .ok_or_else(|| wrong("lease must be between 2 minutes and a year, such as 30m, 24h or 7d"))?;
             let is_device = |address: &Ipv4Addr| !address.is_unspecified() && !address.is_multicast();
-            if entry.dns.iter().chain([&entry.ntp]).any(|all| all.len() > MAX_SERVERS || !all.iter().all(is_device)) {
+            let is_device6 =
+                |address: &Ipv6Addr| !address.is_unspecified() && !address.is_multicast() && !address.is_loopback();
+            let (mut dns, mut dns6) = (Vec::new(), Vec::new());
+            for address in entry.dns.iter().flatten() {
+                match address {
+                    IpAddr::V4(address) => dns.push(*address),
+                    IpAddr::V6(address) => dns6.push(*address),
+                }
+            }
+            if [&dns, &entry.ntp].into_iter().any(|all| all.len() > MAX_SERVERS || !all.iter().all(is_device))
+                || dns6.len() > MAX_SERVERS
+                || !dns6.iter().all(is_device6)
+            {
                 return Err(wrong("dns and ntp are lists with at most 8 addresses of servers"));
+            }
+            if entry.dns.is_some() && dns6.is_empty() == entry.ipv6 && !(dns.is_empty() && dns6.is_empty()) {
+                return Err(wrong("dns needs IPv6 addresses if ipv6 = true, and only then"));
+            }
+            if entry.dns.is_some() && dns.is_empty() && !dns6.is_empty() {
+                return Err(wrong("dns needs an IPv4 address too"));
+            }
+            if entry.ipv6 && entry.dns.is_none() {
+                self.answers_link_local().map_err(wrong)?;
             }
             let domain = entry.domain.as_deref().map(|domain| match name(domain) {
                 Ok(name) if name.to_string() != "." => Ok(name.to_string().to_ascii_lowercase()),
@@ -215,13 +243,38 @@ impl Config {
                 lease,
                 known_only: entry.known_only,
                 rapid_commit: entry.rapid_commit,
-                dns: entry.dns.clone(),
+                ipv6: entry.ipv6,
+                dns: entry.dns.is_some().then_some(dns),
+                dns6: entry.dns.is_some().then_some(dns6),
                 domain: domain.transpose()?,
                 options,
                 fixed: entry.fixed(number)?,
             });
         }
         Ok(found)
+    }
+
+    /// Over IPv6, devices are told the link-local address of this machine, because it stays the same if the
+    /// provider changes the others. They also ask from such an address.
+    fn answers_link_local(&self) -> Result<(), &'static str> {
+        let all = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 53));
+        if !self.server.listen.contains(&all) {
+            return Err("ipv6 needs [::]:53 in server.listen, or own addresses in dns");
+        }
+        // Other mistakes in the list are found elsewhere.
+        let mut clients = self.server.clients.iter().filter_map(|text| text.parse::<Network>().ok());
+        let has_all = |network: Network| match network.address {
+            IpAddr::V6(address) => {
+                let link = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0).to_bits();
+                let differ = (address.to_bits() ^ link).leading_zeros();
+                network.prefix <= 10 && differ >= u32::from(network.prefix)
+            }
+            IpAddr::V4(_) => false,
+        };
+        if !self.server.clients.is_empty() && !clients.any(has_all) {
+            return Err("ipv6 needs fe80::/10 in server.clients: devices ask from such addresses");
+        }
+        Ok(())
     }
 }
 
@@ -348,6 +401,39 @@ mod tests {
             ([&good[..], &entry("eth1", "192.168.1.199", "192.168.1.200", "")].concat(), "same addresses"),
         ] {
             let problem = read(&text).expect_err(what).to_string();
+            assert!(problem.contains(what), "{what}: {problem}");
+        }
+    }
+
+    #[test]
+    fn ipv6() {
+        let read = |server: &str, more: &str| {
+            let upstream = "[[upstream]]\nurl = \"udp://192.0.2.53\"";
+            let dhcp = "[[dhcp]]\ninterface = \"eth0\"\nrange = [\"192.0.2.10\", \"192.0.2.20\"]";
+            Config::parse(&format!("[server]\n{server}\n{upstream}\n{dhcp}\n{more}"))?.dhcp()
+        };
+        let range = |server: &str, more: &str| read(server, more).expect("right").remove(0);
+        assert!(!range("", "").ipv6);
+        let own = range("", "ipv6 = true");
+        assert_eq!((own.ipv6, own.dns, own.dns6), (true, None, None));
+        for clients in ["fe80::/10", "::/0", "192.0.2.0/24\", \"fe80::/9"] {
+            assert!(range(&format!("clients = [\"{clients}\"]"), "ipv6 = true").ipv6, "{clients}");
+        }
+        let both = "ipv6 = true\ndns = [\"192.0.2.1\", \"fd00::1\"]";
+        let other = range("listen = [\"192.0.2.1:53\"]\nclients = [\"192.0.2.0/24\"]", both);
+        let expected = (Some(vec![[192, 0, 2, 1].into()]), Some(vec!["fd00::1".parse().expect("an address")]));
+        assert_eq!((other.dns, other.dns6), expected);
+        for (server, more, what) in [
+            ("listen = [\"0.0.0.0:53\"]", "ipv6 = true", "[::]:53"),
+            ("listen = [\"[::]:5353\"]", "ipv6 = true", "[::]:53"),
+            ("clients = [\"192.0.2.0/24\"]", "ipv6 = true", "fe80::/10"),
+            ("clients = [\"fe80::/64\"]", "ipv6 = true", "fe80::/10"),
+            ("", "ipv6 = true\ndns = [\"192.0.2.1\"]", "needs IPv6 addresses"),
+            ("", "dns = [\"192.0.2.1\", \"fd00::1\"]", "only then"),
+            ("", "ipv6 = true\ndns = [\"fd00::1\"]", "IPv4 address too"),
+            ("", "ipv6 = true\ndns = [\"192.0.2.1\", \"ff02::1\"]", "dns and ntp"),
+        ] {
+            let problem = read(server, more).expect_err(what).to_string();
             assert!(problem.contains(what), "{what}: {problem}");
         }
     }

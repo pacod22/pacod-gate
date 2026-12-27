@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use pacod_gate_config::{MAX_CONFIG, query_type};
 use pacod_gate_control::{
@@ -625,6 +625,14 @@ fn show_status(status: &Status) -> String {
         text += &format!("dhcp: running for {} s\n", dhcp.uptime);
         for range in &dhcp.ranges {
             text += &format!("  {}: {} of {} addresses in use\n", range.interface, range.leased, range.size);
+            if let Some(told) = range.ipv6.as_ref().filter(|told| told.problem.is_none()) {
+                let list = |all: &[Ipv6Addr], end: &str| match all {
+                    [] => "none".into(),
+                    all => all.iter().map(|one| format!("{one}{end}")).collect::<Vec<_>>().join(", "),
+                };
+                let (dns, prefixes) = (list(&told.dns, ""), list(&told.prefixes, "/64"));
+                text += &format!("    IPv6: DNS server {dns}; networks {prefixes}\n");
+            }
         }
     }
     for list in &status.lists {

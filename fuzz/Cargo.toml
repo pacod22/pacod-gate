@@ -136,3 +136,10 @@ path = "fuzz_targets/dhcp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dhcp6"
+path = "fuzz_targets/dhcp6.rs"
+test = false
+doc = false
+bench = false

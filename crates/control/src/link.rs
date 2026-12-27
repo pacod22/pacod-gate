@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -108,6 +108,19 @@ pub struct RangeState {
     pub size: u32,
     /// More new devices came in the last minute than get an address.
     pub limited: bool,
+    /// What devices are told over IPv6, if they are.
+    pub ipv6: Option<RangeIpv6>,
+}
+
+/// The settings that devices get over IPv6. They form their addresses themselves.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RangeIpv6 {
+    /// Why devices are told nothing.
+    pub problem: Option<String>,
+    /// The DNS servers.
+    pub dns: Vec<Ipv6Addr>,
+    /// The networks from which devices form their addresses, without those that are gone.
+    pub prefixes: Vec<Ipv6Addr>,
 }
 
 /// The addresses that belong to devices.

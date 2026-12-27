@@ -754,6 +754,11 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
         let text = format!("no addresses on {}: {}", range.interface, range.problem.as_ref()?);
         Some(condition("dhcp", &range.interface, Severity::Error, text))
     };
+    let wrong6 = |range: &RangeState| {
+        let what = range.ipv6.as_ref()?.problem.as_ref()?;
+        let text = format!("no settings over IPv6 on {}: {what}", range.interface);
+        Some(condition("dhcp-ipv6", &range.interface, Severity::Warning, text))
+    };
     let full = |range: &RangeState| {
         let RangeState { interface, leased, size, .. } = range;
         let level = match range {
@@ -780,6 +785,7 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
         .map(lacks)
         .chain(storage)
         .chain(ranges().filter_map(wrong))
+        .chain(ranges().filter_map(wrong6))
         .chain(ranges().filter_map(full))
         .chain(ranges().filter_map(flood))
         .collect()
