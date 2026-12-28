@@ -1,0 +1,15 @@
+# Only what the build of the program needs.
+*
+!.cargo
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!crates
+!xtask
+!ui/dist
+!packaging
+**/.env
+**/target
+**/node_modules
+packaging/dist

@@ -1,0 +1,11 @@
+# pacod-gate from this repository: builds the image and starts one container for each process.
+#
+#   docker compose up -d --build
+#   docker compose run --rm -T control apply - < config.toml
+#
+# "make help" shows the same as short commands. With a released image, only
+# packaging/container/compose.yaml is needed.
+name: pacod-gate
+include:
+  - path: [packaging/container/compose.yaml, packaging/container/source.yaml]
+    project_directory: packaging/container

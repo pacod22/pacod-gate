@@ -6,3 +6,4 @@
 .idea/
 node_modules/
 /packaging/dist/
+/config.toml

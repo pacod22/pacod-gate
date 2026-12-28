@@ -127,6 +127,26 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  compose:
+    name: Docker Compose, built from source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make compose-test
+      # The way for a server, with the network of this machine. Port 53 belongs to its own resolver.
+      - name: The commands of the README
+        run: |
+          if make apply; then exit 1; fi
+          sed -i 's/^listen = .*/listen = ["127.0.0.1:5399"]/' config.toml
+          make apply
+          make up
+          for _ in $(seq 40); do make status | grep 'dns: running' && break; sleep 0.5; done
+          make status | grep 'dns: running'
+          make down
+
   ui:
     name: Web UI in a browser
     runs-on: ubuntu-24.04
@@ -152,7 +172,7 @@ jobs:
   sign:
     name: Sign and verify
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check, build, ui]
+    needs: [check, build, compose, ui]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

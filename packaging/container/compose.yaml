@@ -3,9 +3,12 @@
 # With the network of the host, pacod-gate sees the hardware addresses of the devices, which groups
 # with "mac:" need. Port 53 of the host must be free. First configuration:
 #   docker compose run --rm -T control apply - < config.toml
+# Files with secrets (token_file, secret_file, ca_file and others) are in a directory of the host, which
+# the containers see as /etc/pacod-gate. Without this variable, it is an empty volume:
+#   echo PACOD_GATE_ETC=/etc/pacod-gate >> .env
 services:
   control:
-    image: ghcr.io/pacod22/pacod-gate:latest
+    image: ${PACOD_GATE_IMAGE:-ghcr.io/pacod22/pacod-gate:latest}
     command: [control]
     user: "5300:5300"
     network_mode: host
@@ -14,9 +17,9 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    volumes: ["state:/var/lib/pacod-gate"]
+    volumes: ["state:/var/lib/pacod-gate", "${PACOD_GATE_ETC:-etc}:/etc/pacod-gate:ro"]
   dns:
-    image: ghcr.io/pacod22/pacod-gate:latest
+    image: ${PACOD_GATE_IMAGE:-ghcr.io/pacod22/pacod-gate:latest}
     # A second copy of the program with the right to open port 53. "no-new-privileges" would take
     # this right away; the program sets it itself after the start.
     entrypoint: [/usr/bin/pacod-gate-dns]
@@ -27,12 +30,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
-    volumes: ["state:/var/lib/pacod-gate"]
+    volumes: ["state:/var/lib/pacod-gate", "${PACOD_GATE_ETC:-etc}:/etc/pacod-gate:ro"]
   # Gives addresses to devices. Only with: docker compose --profile dhcp up -d
   # Two DHCP servers in one network disturb each other.
   dhcp:
     profiles: [dhcp]
-    image: ghcr.io/pacod22/pacod-gate:latest
+    image: ${PACOD_GATE_IMAGE:-ghcr.io/pacod22/pacod-gate:latest}
     # A third copy with the rights for port 67 and for packets to devices without an address.
     entrypoint: [/usr/bin/pacod-gate-dhcp]
     command: [dhcp]
@@ -42,12 +45,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE, NET_RAW]
-    volumes: ["state:/var/lib/pacod-gate"]
+    volumes: ["state:/var/lib/pacod-gate", "${PACOD_GATE_ETC:-etc}:/etc/pacod-gate:ro"]
   # Decides about whole addresses, for the hosts with a [[url_rule]]. It needs an address of its own, because
   # the web UI and encrypted DNS use port 443 too. Only with: docker compose --profile gateway up -d
   gateway:
     profiles: [gateway]
-    image: ghcr.io/pacod22/pacod-gate:latest
+    image: ${PACOD_GATE_IMAGE:-ghcr.io/pacod22/pacod-gate:latest}
     # The copy that may open port 443.
     entrypoint: [/usr/bin/pacod-gate-dns]
     command: [gateway]
@@ -57,6 +60,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
-    volumes: ["state:/var/lib/pacod-gate"]
+    volumes: ["state:/var/lib/pacod-gate", "${PACOD_GATE_ETC:-etc}:/etc/pacod-gate:ro"]
 volumes:
   state:
+  etc:

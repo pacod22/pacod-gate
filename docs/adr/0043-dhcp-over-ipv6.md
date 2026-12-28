@@ -20,7 +20,7 @@
 ## Limits
 
 - **Prefixes that are gone are not remembered over a new start of this process.** RFC 9096 recommends to store them. Without that, a device prefers an old prefix for at most 45 minutes more, if the provider changes it while this process does not run. The router normally withdraws it too.
-- If the router announces a DNS server of its own, devices use both. This machine cannot prevent that; packaging/README.md says it.
+- If the router announces a DNS server of its own, devices use both. This machine cannot prevent that; docs/manual.md says it.
 - What a device has learned over DHCPv6 cannot be taken back. It asks again after 30 minutes.
 - Time servers are sent only over IPv4.
 - Not tested with Windows, macOS, iOS and Android, which needs real devices.

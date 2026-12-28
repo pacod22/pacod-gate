@@ -1,0 +1,11 @@
+# Addition for trying pacod-gate on a computer: a network of its own instead of the one of the host,
+# and ports that only this computer reaches. "make try" uses it. Groups by hardware address, DHCP and the
+# URL gateway need the network of the host, so they do not work here.
+services:
+  control:
+    network_mode: !reset null
+    # The same port on both sides: the API refuses requests for another one.
+    ports: ["127.0.0.1:${TRY_WEB:-8443}:${TRY_WEB:-8443}"]
+  dns:
+    network_mode: !reset null
+    ports: ["127.0.0.1:${TRY_DNS:-15353}:53/udp", "127.0.0.1:${TRY_DNS:-15353}:53/tcp"]

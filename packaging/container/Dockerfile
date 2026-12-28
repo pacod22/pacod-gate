@@ -1,9 +1,13 @@
 # One image for all processes. compose.yaml starts one container for each.
 # Built from packaging/ with the finished program as packaging/dist/pacod-gate-<architecture>.
-FROM alpine:3.22 AS files
+# ../../compose.yaml puts a program built from source in the place of this first stage.
+FROM scratch AS program
 ARG TARGETARCH
+COPY dist/pacod-gate-${TARGETARCH} /pacod-gate
+
+FROM alpine:3.22 AS files
 RUN apk add --no-cache libcap-setcap
-COPY dist/pacod-gate-${TARGETARCH} /new/usr/bin/pacod-gate
+COPY --from=program /pacod-gate /new/usr/bin/pacod-gate
 COPY systemd/pacod-gate.tmpfiles /tmpfiles
 # Numbers that never change, because volumes contain them.
 RUN set -e; chmod 0755 /new/usr/bin/pacod-gate; \

@@ -1,0 +1,22 @@
+# Configuration of "make try".
+[server]
+listen = ["0.0.0.0:53"]
+api = ["0.0.0.0:8443"]
+api_names = ["localhost"]
+
+[[upstream]]
+url = "tls://9.9.9.9"
+name = "dns.quad9.net"
+
+[[upstream]]
+url = "tls://149.112.112.112"
+name = "dns.quad9.net"
+
+[[rule]]
+match = "blocked.example"
+action = "block"
+
+[[record]]
+name = "gate.home.arpa"
+type = "A"
+data = "192.0.2.7"

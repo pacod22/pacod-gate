@@ -1,0 +1,20 @@
+# Addition to compose.yaml: builds the image from this repository. ../../compose.yaml uses both.
+services:
+  # Only a step of the build, never started.
+  program:
+    profiles: [build]
+    image: pacod-gate-program:local
+    network_mode: none
+    build:
+      context: ../..
+      dockerfile: packaging/container/Dockerfile.program
+      args: { JOBS: "${JOBS:-0}" }
+  control:
+    image: ${PACOD_GATE_IMAGE:-pacod-gate:local}
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+      additional_contexts: { program: "service:program" }
+  dns: { image: "${PACOD_GATE_IMAGE:-pacod-gate:local}", pull_policy: never }
+  dhcp: { image: "${PACOD_GATE_IMAGE:-pacod-gate:local}", pull_policy: never }
+  gateway: { image: "${PACOD_GATE_IMAGE:-pacod-gate:local}", pull_policy: never }
