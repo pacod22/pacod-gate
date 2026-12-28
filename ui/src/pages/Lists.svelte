@@ -27,8 +27,8 @@
 		busy = true;
 		await attempt(async () => {
 			results = await post('/v1/lists/update', { parameters: { confirm: confirm || null } });
-			if (results.applied) tell(`Version ${results.applied.version} is active.`);
 			if (may('administrator')) await loadConfig();
+			if (results.applied) tell(`Version ${results.applied.version} is active.`);
 			await load();
 		});
 		busy = false;

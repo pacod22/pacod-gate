@@ -121,15 +121,28 @@ export const follows = () => !!app.config?.settings.follow;
 export const entries = (table) => app.config?.settings[table] ?? [];
 export const groupNames = () => [...new Set(['default', ...entries('group').map((group) => group.name)])];
 
+/** Work that ends with another version, and gives the message about it. Whoever reads that may start the next change
+ * at once, so the page must have the new version before: from the old one, the change would be refused. */
+async function activate(work) {
+	let message;
+	try {
+		message = await work();
+	} finally {
+		try {
+			await loadConfig();
+		} finally {
+			if (message) tell(...message);
+		}
+	}
+}
+
 /** Makes a text the active configuration, if nobody else was faster. */
 export async function apply(text, base) {
-	try {
+	await activate(async () => {
 		const { version, checked } = await (await call('PUT', '/v1/config', { parameters: { base }, body: text })).json();
 		const warnings = checked.warnings.map(({ place, what }) => clean(place ? `${place}: ${what}` : what));
-		tell([`Version ${version} is active.`, ...warnings].join(' '), { undo: version > 1 ? version : null });
-	} finally {
-		await loadConfig();
-	}
+		return [[`Version ${version} is active.`, ...warnings].join(' '), { undo: version > 1 ? version : null }];
+	});
 }
 /** Carries out changes, which count from the configuration that is shown. */
 export async function change(changes) {
@@ -144,12 +157,10 @@ export async function change(changes) {
 }
 /** With `from`, only this version is taken back, and not that of somebody else. */
 export async function rollback(from) {
-	try {
+	await activate(async () => {
 		const { version } = await post('/v1/config/rollback', { parameters: { from } });
-		tell(`Version ${version} is active again.`);
-	} finally {
-		await loadConfig();
-	}
+		return [`Version ${version} is active again.`];
+	});
 }
 
 /** Allows or blocks exactly this name, and looks whether this was enough. */

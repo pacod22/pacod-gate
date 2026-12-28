@@ -390,6 +390,32 @@ test('the page for web addresses has rules, the certificate, suggestions and the
 	assert.deepEqual(admin.problems, []);
 });
 
+test('whoever reads that a change is active can make the next one at once', async () => {
+	// The new state comes late. The next change must not start from the old one.
+	await admin.run(`{
+		window.fetchNow = window.fetch;
+		window.fetch = async (path, options) => {
+			const answer = await window.fetchNow(path, options);
+			if (path === '/v1/settings') await new Promise((done) => setTimeout(done, 500));
+			return answer;
+		};
+	}`);
+	// On another page each time, because a button waits for its own change.
+	for (const hosts of ['one.example', '']) {
+		await admin.open('urls', 'Web addresses');
+		await admin.fill('Hosts that are never inspected', hosts);
+		await admin.click('Save', '.card button');
+		await admin.done();
+		await admin.open('groups', 'Groups and devices');
+		await admin.run(`[...document.querySelectorAll('tr')].find((row) => row.textContent.includes('guests')).querySelector('.actions button').click()`);
+		await admin.run(`[...document.querySelectorAll('dialog label')].find((label) => label.textContent.includes('URL inspection')).querySelector('input').click()`);
+		await admin.click('Save', 'dialog button');
+		await admin.done();
+	}
+	await admin.run('window.fetch = window.fetchNow');
+	assert.deepEqual(admin.problems, []);
+});
+
 test('an instance that follows another one shows the policy and changes nothing of it', async () => {
 	const settings = async () => await admin.run(`fetch('/v1/settings').then((answer) => answer.json())`);
 	const { text: before } = await settings();
