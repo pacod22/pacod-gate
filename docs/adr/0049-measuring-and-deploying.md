@@ -25,3 +25,10 @@
 - `make try` uses a network of its own and ports that only the computer itself reaches. The API refuses requests for another port than its own, so the port is the same inside and outside.
 - The `Makefile` only shortens commands. CI and tests do not depend on it, apart from the job that tests it.
 - Files with secrets come from a directory that is named in `PACOD_GATE_ETC`. Without it, `/etc/pacod-gate` is an empty volume, so nothing on the machine is touched.
+
+## What the first runs of CI have changed
+
+- **Tests on Linux use the musl target**, as a release does. The sandbox of `control` starts only its own program. If that is linked dynamically, it also needs the loader of the system, and its helpers for alerts and single sign-on cannot start. More rights only for tests would be wrong.
+- Compose 2.38, which is on many machines, does not find a build service that has a profile. It has none now, and no container instead.
+- CI shows the place in the source where fuzzing has found something, but not the input, because the repository is public.
+- The repository on GitHub uses SHA-256 for its objects. The first 52 commits were made with SHA-1 and converted before the first push, with the same content, authors and dates.

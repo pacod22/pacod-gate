@@ -36,7 +36,11 @@ fuzz_target!(|text: &str| {
         for path in paths {
             if let Ok(call) = Call::parse(method, &format!("{path}{text}")) {
                 let (method, address) = call.address();
-                assert_eq!(Call::parse(method, &address), Ok(call));
+                // Written out, special characters take three times the room. Only then it can be too long.
+                match Call::parse(method, &address) {
+                    Err(failure) if address.len() > 4096 => assert_eq!(failure.status, 414),
+                    again => assert_eq!(again, Ok(call)),
+                }
             }
         }
     }

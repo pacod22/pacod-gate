@@ -669,6 +669,13 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_becomes_too_long_is_refused() {
+        let call = Call::parse("DELETE", &format!("/v1/users?name={}", "!".repeat(3000))).expect("short enough");
+        let (method, address) = call.address();
+        assert_eq!(Call::parse(method, &address).map_err(|failure| failure.status), Err(414));
+    }
+
+    #[test]
     fn wrong_calls_are_refused() {
         for (method, address, status) in [
             ("GET", "/", 404),
