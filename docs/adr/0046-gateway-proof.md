@@ -38,6 +38,31 @@ The first number of each browser contains its start. About 40 ms of every reques
 3. The real record must not be passed on. With keys for Encrypted Client Hello, the gateway first sees a public name. It worked here only because the test had a certificate for that name.
 4. The limits in the intermediate certificate are effective in both browsers, so they are a real protection if the key of the gateway is stolen.
 
+## Again, with the finished gateway
+
+28 December 2026, Chromium 156 and Firefox 153 ESR, arm64. This time with `pacod-gate dns` and `pacod-gate gateway` in one closed container, and with the certificates of `pacod-gate ca new` and `pacod-gate ca sign`. The test is now part of the repository: `packaging/tests/browsers.py`. The result is the same in both browsers, with plain DNS and with DNS over HTTPS:
+
+| Case | Result |
+| --- | --- |
+| Host with a rule, allowed | Page of the real server, through the gateway over HTTP/2 |
+| Path with a rule that blocks | 403; the server gets no request |
+| Path with a rule that redirects | The new address |
+| 50 MB through the gateway | Complete |
+| Host without a rule | Directly from the real server, with its own certificate |
+| Stolen key of the gateway, host with a rule | Accepted, as expected: this is the damage that remains |
+| Stolen key, another host | Refused |
+| Stolen key, IP address | Refused |
+| Stolen key, expired certificate | Refused |
+
+The two addresses that are refused with the stolen key are accepted with a certificate of the public authority. So the limits in the certificate are the reason. The test is not part of CI. To run it on Linux with a static program:
+
+```
+docker build -t browsers -f packaging/tests/browsers.Dockerfile packaging/tests
+docker run --rm --init --network none --cap-add NET_ADMIN --shm-size 1g \
+  -v "$PWD/packaging/tests:/t:ro" -v "$PWD/pacod-gate:/usr/bin/pacod-gate:ro" \
+  browsers python3 -I /t/browsers.py /usr/bin/pacod-gate
+```
+
 ## Open
 
 - Safari, iOS and Android: they need devices and a person who installs the certificate. **Without them, there is no release 0.3.**
