@@ -45,7 +45,7 @@ docker compose run --rm -T control apply - < config.toml
 docker compose up -d
 ```
 
-The first build takes some minutes. Configuration, log and keys are in the volume `pacod-gate_state`, which `make down` keeps. The web UI for the network, lists, DHCP, updates and everything else are in the [manual](docs/manual.md).
+The first build takes some minutes. Configuration, log and keys are in the volume `pacod-gate_state`, which `make down` keeps. The web UI for the network, lists, groups, DHCP, updates and everything else are in the [user manual](docs/manual.md).
 
 ## Develop
 
@@ -59,7 +59,8 @@ make ui-test        # every page of the web UI in a browser
 
 | Path | Content |
 | --- | --- |
-| [docs/manual.md](docs/manual.md) | How to install and use it |
+| [docs/manual.md](docs/manual.md) | User manual: install, configure and use it |
+| [docs/configuration.md](docs/configuration.md) | Reference of all settings |
 | [docs/adr](docs/adr) | Decisions, and every deviation from the plan (PLAN.md, which is not public) |
 | [docs/threat-model.md](docs/threat-model.md) | Attackers, measures and the tests for them |
 | [crates](crates) | The program |
