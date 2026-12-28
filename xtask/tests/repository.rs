@@ -98,11 +98,38 @@ fn an_unknown_task_or_target_is_wrong_usage() {
     }
 }
 
+/// The threats of the plan, section "Security design". The plan itself is not part of the repository.
+const THREATS: &[&str] = &[
+    "Memory errors",
+    "Malformed DNS, DHCP, HTTP or list input",
+    "Forged DNS answers",
+    "Use as an open resolver or for amplification",
+    "Break-in through one process",
+    "Theft of the gateway key",
+    "Gateway misused as a proxy",
+    "Weak checks behind the gateway",
+    "Manipulated list",
+    "Stolen or guessed login",
+    "Unnoticed changes",
+    "Supply chain",
+    "Privacy",
+    "Attack through DHCP",
+    "Exhausted address range",
+    "Stolen app password",
+    "Lost backup file",
+    "Internal names visible to guests",
+    "Misuse of firewall rights",
+    "Attack through an administrator’s browser",
+    "Hostile names in log and UI",
+    "Disguised requests at the gateway",
+    "Control process misused to reach internal systems",
+];
+
 /// Work package 0.5: every threat has a row, and the tests in it exist.
 #[test]
 fn the_threat_model_is_complete() {
     let read = |path: &str| fs::read_to_string(root().join(path)).unwrap_or_else(|error| panic!("{path}: {error}"));
-    let (plan, model) = (read("PLAN.md"), read("docs/threat-model.md"));
+    let model = read("docs/threat-model.md");
     let rows = |text: &str, title: &str| -> Vec<Vec<String>> {
         let part = text.split(&format!("## {title}\n")).nth(1).unwrap_or_else(|| panic!("no part {title}"));
         let lines = part.split("\n## ").next().unwrap_or_default().lines().filter(|line| line.starts_with('|'));
@@ -110,10 +137,14 @@ fn the_threat_model_is_complete() {
         lines.skip(2).map(cells).collect()
     };
     let known = rows(&model, "Threats, measures and tests");
-    let threats = rows(&plan, "Security design");
-    assert!(threats.len() > 20);
-    for threat in &threats {
-        assert!(known.iter().any(|row| row[0] == threat[0]), "{} is missing", threat[0]);
+    assert!(THREATS.len() > 20);
+    for threat in THREATS {
+        assert!(known.iter().any(|row| row[0] == *threat), "{threat} is missing");
+    }
+    // Where the plan is, the list above must be that of the plan.
+    if root().join("PLAN.md").exists() {
+        let plan = rows(&read("PLAN.md"), "Security design");
+        assert_eq!(plan.iter().map(|row| row[0].as_str()).collect::<Vec<_>>(), THREATS);
     }
     let mut count = 0;
     for row in &known {

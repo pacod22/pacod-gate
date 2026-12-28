@@ -7,3 +7,5 @@
 node_modules/
 /packaging/dist/
 /config.toml
+# The plan stays on the machine of the owner.
+/PLAN.md

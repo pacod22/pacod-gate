@@ -1,6 +1,6 @@
 # What is still open
 
-The functions of all phases of [PLAN.md](../PLAN.md) exist and have tests. A release needs more. No gate counts as passed before its row here is gone.
+The functions of all phases of the plan (PLAN.md, which is not part of this repository) exist and have tests. A release needs more. No gate counts as passed before its row here is gone.
 
 ## Needs the target device
 

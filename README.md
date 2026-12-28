@@ -60,8 +60,7 @@ make ui-test        # every page of the web UI in a browser
 | Path | Content |
 | --- | --- |
 | [docs/manual.md](docs/manual.md) | How to install and use it |
-| [PLAN.md](PLAN.md) | The specification, with phases and gates |
-| [docs/adr](docs/adr) | Decisions, and every deviation from the plan |
+| [docs/adr](docs/adr) | Decisions, and every deviation from the plan (PLAN.md, which is not public) |
 | [docs/threat-model.md](docs/threat-model.md) | Attackers, measures and the tests for them |
 | [crates](crates) | The program |
 | [ui](ui) | The web UI (Svelte) |

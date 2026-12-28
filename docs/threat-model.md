@@ -1,6 +1,6 @@
 # Threat model
 
-Work package 0.5. It belongs to the section "Security design" of [PLAN.md](../PLAN.md). A test in `xtask` checks that every threat of PLAN.md has a row here, and that every test named here exists.
+Work package 0.5. It belongs to the section "Security design" of the plan (PLAN.md, which is not part of this repository). A test in `xtask` checks that every threat of the plan has a row here, and that every test named here exists.
 
 ## What is protected
 
