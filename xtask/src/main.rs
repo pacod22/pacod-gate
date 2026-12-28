@@ -62,13 +62,13 @@ fn check() -> Result<(), String> {
 const NIGHTLY: &str = "nightly-2026-12-26";
 
 fn fuzz(target: &str, minutes: &str) -> Result<(), String> {
-    let seconds =
-        minutes.parse::<u32>().ok().filter(|&minutes| minutes > 0).and_then(|minutes| minutes.checked_mul(60));
-    let seconds = seconds.ok_or_else(|| format!("fuzz: {minutes:?} is not a number of minutes"))?;
-    let known = target.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+    let known = target.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
     if !known || !root().join(format!("fuzz/fuzz_targets/{target}.rs")).is_file() {
         return Err(format!("fuzz: there is no target {target:?} in fuzz/fuzz_targets"));
     }
+    let seconds =
+        minutes.parse::<u32>().ok().filter(|&minutes| minutes > 0).and_then(|minutes| minutes.checked_mul(60));
+    let seconds = seconds.ok_or_else(|| format!("fuzz: {minutes:?} is not a number of minutes"))?;
     // Through rustup, because the running cargo belongs to the pinned toolchain.
     run(Command::new("rustup").current_dir(root()).env_remove("RUSTUP_TOOLCHAIN").env_remove("CARGO").args([
         "run",

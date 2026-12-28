@@ -135,7 +135,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: make compose-test
+      - shell: bash
+        run: make compose-test 2>&1 | tee "$RUNNER_TEMP/said"
+      # The whole log needs an account. These lines are visible to everybody.
+      - name: Say why
+        if: failure()
+        run: if [ -f "$RUNNER_TEMP/said" ]; then grep -E 'FAILED|[Ee]rror|unknown' "$RUNNER_TEMP/said" | head -n 8 | sed 's/^/::error::/'; fi
       # The way for a server, with the network of this machine. Port 53 belongs to its own resolver.
       - name: The commands of the README
         run: |
@@ -167,7 +172,12 @@ jobs:
           sh ui/build/same.sh "$RUNNER_TEMP/committed" ui/dist
       - run: cargo build --locked --package pacod-gate
       - name: Every page with hostile names
-        run: npm test --prefix ui
+        shell: bash
+        run: npm test --prefix ui 2>&1 | tee "$RUNNER_TEMP/said"
+      # The whole log needs an account. These lines are visible to everybody.
+      - name: Say why
+        if: failure()
+        run: if [ -f "$RUNNER_TEMP/said" ]; then grep -E '✖|Error' "$RUNNER_TEMP/said" | head -n 8 | sed 's/^/::error::/'; fi
 
   sign:
     name: Sign and verify

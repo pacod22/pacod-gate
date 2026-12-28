@@ -141,6 +141,10 @@ fn ci_fuzzes_every_target() {
     let manifest = fs::read_to_string(root().join("fuzz/Cargo.toml")).expect("the manifest is there");
     for target in targets {
         assert!(manifest.contains(&format!("name = \"{target}\"")), "{target}");
+        // The task accepts its name, and refuses only the time.
+        let output = Command::new(env!("CARGO_BIN_EXE_xtask")).args(["fuzz", &target, "0"]).output();
+        let output = output.expect("xtask starts");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not a number of minutes"), "{target}");
     }
 }
 
