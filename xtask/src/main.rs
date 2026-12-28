@@ -46,14 +46,21 @@ fn main() -> ExitCode {
 }
 
 /// Every check that needs no network service, device or special right. Stops at the first failure.
+///
+/// On Linux with the target of a release: the sandbox of `control` lets it start only its own program, and a
+/// program that is not static also needs the loader of the system. The processes that it starts would fail.
 fn check() -> Result<(), String> {
+    let target = format!("--target={}-unknown-linux-musl", env::consts::ARCH);
+    let target = cfg!(target_os = "linux").then_some(&*target);
     for args in [
         &["fmt", "--all", "--check"][..],
         &["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
         &["test", "--workspace", "--locked"],
         &["deny", "--locked", "check"],
     ] {
-        run(cargo().args(args))?;
+        let (before, after) = args.split_at(args.iter().position(|arg| *arg == "--").unwrap_or(args.len()));
+        let target = target.filter(|_| matches!(args[0], "clippy" | "test"));
+        run(cargo().args(before).args(target).args(after))?;
     }
     Ok(())
 }

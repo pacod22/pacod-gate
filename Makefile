@@ -8,6 +8,12 @@ GATE = $(COMPOSE) exec control /usr/bin/pacod-gate
 FILES = packaging/container
 TRY = $(COMPOSE) -p pacod-gate-try -f $(FILES)/compose.yaml -f $(FILES)/source.yaml -f $(FILES)/try.yaml
 
+# On Linux, tests need the static program of a release: the sandbox starts no program that needs a loader.
+ifeq ($(shell uname -s),Linux)
+TARGET ?= $(shell uname -m)-unknown-linux-musl
+STATIC = --target $(TARGET)
+endif
+
 .DEFAULT_GOAL := help
 .PHONY: help build check test ui ui-test image up apply update admin status ps logs restart dhcp gateway down \
 	try try-admin try-down compose-test clean
@@ -15,21 +21,21 @@ TRY = $(COMPOSE) -p pacod-gate-try -f $(FILES)/compose.yaml -f $(FILES)/source.y
 help: ## Show these commands
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  make %-13s %s\n", $$1, $$2 }' $(firstword $(MAKEFILE_LIST))
 
-build: ## Build the program for this computer: target/release/pacod-gate
-	cargo build --release --locked --package pacod-gate
+build: ## Build the program for this computer, below target/
+	cargo build --release --locked --package pacod-gate $(STATIC)
 
 check: ## Format, clippy, all tests and the check of the dependencies
 	cargo xtask check
 
 test: ## Only the tests
-	cargo test --workspace --locked
+	cargo test --workspace --locked $(STATIC)
 
 ui: ## Build the web UI again (ui/dist belongs to the repository)
 	cd ui && npm ci --ignore-scripts && npm run build
 
 ui-test: ## Every page of the web UI in a browser
-	cargo build --locked --package pacod-gate
-	npm test --prefix ui
+	cargo build --locked --package pacod-gate $(STATIC)
+	PROGRAM=target/$(TARGET)/debug/pacod-gate npm test --prefix ui
 
 compose-test: ## Build and test the containers, with ports and data of their own
 	COMPOSE="$(COMPOSE)" sh packaging/tests/compose.sh

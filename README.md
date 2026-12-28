@@ -49,7 +49,7 @@ The first build takes some minutes. Configuration, log and keys are in the volum
 
 ## Develop
 
-Rust comes from `rust-toolchain.toml` through rustup; `cargo deny` is needed for the complete check.
+Rust comes from `rust-toolchain.toml` through rustup; `cargo deny` is needed for the complete check. On Linux, also install `musl-tools`: the tests need the static program of a release, because the sandbox starts no program that needs a loader. So use `make test` there instead of `cargo test`.
 
 ```sh
 make check          # format, clippy, tests, licences and advisories of the dependencies

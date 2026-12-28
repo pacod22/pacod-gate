@@ -35,6 +35,8 @@ jobs:
       - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+      - name: C compiler for ring
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
       - run: cargo xtask check
       - run: cargo audit
 
@@ -170,9 +172,14 @@ jobs:
           cp -r ui/dist "$RUNNER_TEMP/committed"
           (cd ui && npm ci --ignore-scripts && npm audit && npm run build)
           sh ui/build/same.sh "$RUNNER_TEMP/committed" ui/dist
-      - run: cargo build --locked --package pacod-gate
+      - name: The program, static as in a release
+        run: |
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+          cargo build --locked --package pacod-gate --target x86_64-unknown-linux-musl
       - name: Every page with hostile names
         shell: bash
+        env:
+          PROGRAM: target/x86_64-unknown-linux-musl/debug/pacod-gate
         run: npm test --prefix ui 2>&1 | tee "$RUNNER_TEMP/said"
       # The whole log needs an account. These lines are visible to everybody.
       - name: Say why
