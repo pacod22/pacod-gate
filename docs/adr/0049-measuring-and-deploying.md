@@ -31,4 +31,5 @@
 - **Tests on Linux use the musl target**, as a release does. The sandbox of `control` starts only its own program. If that is linked dynamically, it also needs the loader of the system, and its helpers for alerts and single sign-on cannot start. More rights only for tests would be wrong.
 - Compose 2.38, which is on many machines, does not find a build service that has a profile. It has none now, and no container instead.
 - CI shows the place in the source where fuzzing has found something, but not the input, because the repository is public.
+- **Fuzzing at night takes one hour for each target, five targets at once**, so about four hours together. PLAN.md wants all night. At first it was five hours for each of the 20 targets, all at once, which could take all jobs that the account may run at the same time. What a night has found out is kept for the next one, so the time adds up.
 - The repository on GitHub uses SHA-256 for its objects. The first 52 commits were made with SHA-1 and converted before the first push, with the same content, authors and dates.
