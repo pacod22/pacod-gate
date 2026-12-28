@@ -105,7 +105,17 @@ export async function provider(options) {
 	location.assign(url);
 }
 
-export const loadConfig = async () => (app.config = await get('/v1/settings'));
+/** Asks, and uses the answer unless somebody has asked again since: answers can overtake each other. */
+export function newest(ask, use) {
+	let last = 0;
+	return async () => {
+		const mine = ++last;
+		const answer = await ask();
+		if (mine === last) use(answer);
+	};
+}
+
+export const loadConfig = newest(() => get('/v1/settings'), (config) => (app.config = config));
 /** Whether the policy comes from another instance, so that it can only be changed there. */
 export const follows = () => !!app.config?.settings.follow;
 export const entries = (table) => app.config?.settings[table] ?? [];

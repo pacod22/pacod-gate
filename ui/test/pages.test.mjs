@@ -482,10 +482,28 @@ test('when a new login is needed, the page asks for it and goes on', async () =>
 });
 
 test('an app password is shown once and can be ended', async () => {
+	await admin.open('overview', 'Overview');
+	// The first answer comes last, after the list with the new one.
+	await admin.run(`{
+		const real = window.fetch;
+		window.fetch = async (path, options) => {
+			const answer = await real(path, options);
+			if (path === '/v1/apps' && !window.late) {
+				window.late = 'waiting';
+				await new Promise((done) => (window.release = done));
+				setTimeout(() => (window.late = 'over'), 200);
+			}
+			return answer;
+		};
+	}`);
 	await admin.open('users', 'Users');
+	await admin.until(`window.late === 'waiting'`);
 	await admin.fill('Program', 'home-assistant');
 	await admin.click('Create an app password');
 	await admin.shows('App password home-assistant');
+	await admin.until(`[...document.querySelectorAll('td')].some((node) => node.textContent === 'home-assistant')`);
+	await admin.run('window.release()');
+	await admin.until(`window.late === 'over'`);
 	const password = await admin.run(`document.querySelector('dialog .secret').textContent`);
 	assert.match(password, /^pgapp_[0-9a-f]{64}$/);
 	await admin.picture('app');

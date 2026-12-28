@@ -1,6 +1,6 @@
 <script>
 	import Entries from '../lib/Entries.svelte';
-	import { app, attempt, change, get, loadConfig, may, post, tell } from '../lib/state.svelte.js';
+	import { app, attempt, change, get, loadConfig, may, newest, post, tell } from '../lib/state.svelte.js';
 	import { clean, moment, number } from '../lib/text.js';
 
 	const DAYS = ['daily', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -10,7 +10,7 @@
 	let day = $state('');
 	let time = $state('');
 
-	const load = async () => (status = await get('/v1/status'));
+	const load = newest(() => get('/v1/status'), (now) => (status = now));
 	// Again after each change of the configuration.
 	$effect(() => {
 		void app.config?.base;

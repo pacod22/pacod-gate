@@ -1,6 +1,6 @@
 <script>
 	import Dialog from '../lib/Dialog.svelte';
-	import { app, attempt, call, get, post, tell } from '../lib/state.svelte.js';
+	import { app, attempt, call, get, newest, post, tell } from '../lib/state.svelte.js';
 	import { clean, moment } from '../lib/text.js';
 
 	const ROLES = ['viewer', 'operator', 'administrator'];
@@ -15,7 +15,7 @@
 	let days = $state(90);
 	let made = $state(null);
 	let ended = $state(null);
-	const load = async () => ([users, apps] = await Promise.all([get('/v1/users'), get('/v1/apps')]));
+	const load = newest(() => Promise.all([get('/v1/users'), get('/v1/apps')]), (both) => ([users, apps] = both));
 	attempt(load);
 
 	const invite = (user, as) => attempt(async () => {

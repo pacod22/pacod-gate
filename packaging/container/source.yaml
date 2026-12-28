@@ -1,8 +1,9 @@
 # Addition to compose.yaml: builds the image from this repository. ../../compose.yaml uses both.
 services:
-  # Only a step of the build, never started.
+  # Only a step of the build, never started. Not a profile: older versions of Compose, such as 2.38,
+  # would not find it then.
   program:
-    profiles: [build]
+    scale: 0
     image: pacod-gate-program:local
     network_mode: none
     build:
