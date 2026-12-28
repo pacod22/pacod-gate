@@ -439,7 +439,7 @@ impl Service {
 }
 
 /// Copies of lists that have taken the place of others.
-struct Swapped<'a> {
+pub(crate) struct Swapped<'a> {
     store: &'a Store,
     old: std::path::PathBuf,
     /// With the files that were not there before.
@@ -447,7 +447,8 @@ struct Swapped<'a> {
 }
 
 impl<'a> Swapped<'a> {
-    fn new(store: &'a Store, place: &Temporary, lists: &'a [(String, Copy)]) -> Result<Swapped<'a>, Error> {
+    /// The new ones are files in `place`, named by their position in `lists`.
+    pub(crate) fn new(store: &'a Store, place: &Temporary, lists: &'a [(String, Copy)]) -> Result<Swapped<'a>, Error> {
         let old = place.path().join("old");
         create_dir(&old)?;
         let mut swapped = Swapped { store, old, names: Vec::new() };
@@ -473,7 +474,7 @@ impl<'a> Swapped<'a> {
         self.files(name).into_iter().try_for_each(|(path, old)| may_miss(fs::rename(path, old)))
     }
 
-    fn undo(self) -> io::Result<()> {
+    pub(crate) fn undo(self) -> io::Result<()> {
         for (name, new) in &self.names {
             for ((path, old), is_new) in self.files(name).into_iter().zip(new) {
                 // Without a copy that was put aside, the one in place is the one of before.
@@ -500,6 +501,7 @@ fn missing(text: &str, store: &Store) -> Vec<String> {
         files.extend(receiver.url_file.clone());
         files.extend(receiver.token_file.clone());
     }
+    files.extend(config.follow.as_ref().map(|follow| follow.token_file.clone()));
     files.extend(config.oidc.as_ref().and_then(|oidc| oidc.secret_file.clone()));
     let encrypted = &config.encrypted;
     if [&encrypted.tls, &encrypted.https, &encrypted.quic].iter().any(|addresses| !addresses.is_empty()) {

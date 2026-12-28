@@ -33,7 +33,13 @@ fn count(world: &World) -> usize {
 fn changes(call: &Call) -> Option<Action> {
     match call {
         Call::Config | Call::Check | Call::Explain { .. } | Call::Queries(_) | Call::Findings => None,
-        Call::Devices | Call::Leases | Call::UrlHits { .. } | Call::DebugReport => None,
+        Call::Devices
+        | Call::Leases
+        | Call::UrlHits { .. }
+        | Call::Bundle
+        | Call::BundleList { .. }
+        | Call::BundleKey
+        | Call::DebugReport => None,
         Call::Backup => Some(Action::Backup),
         Call::Restore => Some(Action::Restore),
         Call::ImportLeases => Some(Action::Leases),
@@ -65,6 +71,7 @@ fn calls() -> Vec<Call> {
         Call::Devices,
         Call::Leases,
         Call::UrlHits { limit: 1 },
+        Call::BundleKey,
         Call::ImportLeases,
         Call::Users,
         Call::Audit { before: None, limit: 9, known: None },

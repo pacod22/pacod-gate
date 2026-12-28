@@ -69,7 +69,7 @@
 <p><small>A viewer sees the state and the log. An operator can also pause blocking and update lists. An administrator can do everything.</small></p>
 
 <h2>App passwords</h2>
-<p><small>For programs that use the API. They send it as <span class="mono">Authorization: Bearer …</span>. It never manages users, and may never do more than the user who has made it.</small></p>
+<p><small>For programs that use the API. They send it as <span class="mono">Authorization: Bearer …</span>. It never manages users, and may never do more than the user who has made it. The role instance is for another pacod-gate that follows this one: it gets the policy, and nothing else.</small></p>
 <div class="scroll"><table>
 	<thead><tr><th>Name</th><th>Role</th><th>Made by</th><th>Until</th><th></th></tr></thead>
 	<tbody>
@@ -85,7 +85,7 @@
 </table></div>
 <form class="bar card" onsubmit={(event) => { event.preventDefault(); make(); }}>
 	<label>Program <input required autocomplete="off" autocapitalize="none" spellcheck="false" bind:value={app_name} /></label>
-	<label>Its role <select bind:value={app_role}>{#each ROLES as one (one)}<option>{one}</option>{/each}</select></label>
+	<label>Its role <select bind:value={app_role}>{#each [...ROLES, 'instance'] as one (one)}<option>{one}</option>{/each}</select></label>
 	<label>Days <input required type="number" min="1" max="366" bind:value={days} /></label>
 	<button class="main">Create an app password</button>
 </form>

@@ -61,6 +61,7 @@ Work package 0.5. It belongs to the section "Security design" of [PLAN.md](../PL
 | Hostile names in log and UI | Device, Internet | 3.3, 6.4 | `control/src/answers.rs: hostile_text_is_shown_and_does_nothing`; `ui/test/pages.test.mjs` |
 | Disguised requests at the gateway | Device, Internet | 8.1, 8.3 | Addresses: `urlmatch/tests/rules.rs: tricks_do_not_help`, `urlmatch/tests/rules.rs: another_spelling_is_never_treated_better`; fuzz target `url`. Requests: `gateway/tests/proxy.rs: no_request_hides_in_another_one`, `gateway/tests/proxy.rs: tricks_with_addresses_fail_here_too`; fuzz target `http` |
 | Control process misused to reach internal systems | User | 3.2, 5.5 | `pacod-gate/tests/update.rs: only_trusted_public_servers_are_asked`, `pacod-gate/tests/alerts.rs: no_file_of_the_gateway_leaves_it_as_a_token` |
+| Forged, old or foreign policy for a follower | Internet, Holder | 9.1 | `pacod-gate/tests/bundle.rs: old_foreign_and_changed_bundles_are_refused`, `pacod-gate/tests/bundle.rs: only_instances_get_the_bundle_and_nothing_else`, `control/src/bundle.rs: only_the_right_key_opens_a_bundle_and_no_byte_can_change`; fuzz target `bundle` |
 
 ## Accepted limits
 

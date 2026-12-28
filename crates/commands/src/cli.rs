@@ -111,6 +111,7 @@ impl Command {
                 let qtype = options.read("--type", |text| query_type(&text.to_ascii_uppercase()))?.unwrap_or(1);
                 options.end(Call::Explain { name: Name::from_text(host(name)).ok()?.into(), qtype, client })?
             }
+            ("bundle", ["key"]) => Command::Call(Call::BundleKey),
             ("url-log", options) => {
                 let mut options = Options::parse(options, &[])?;
                 let limit = options.read("--limit", |text| text.parse().ok().filter(|limit| *limit <= MAX_HITS))?;
@@ -319,6 +320,7 @@ fn show(service: &Service, call: &Call) -> Finished {
             let found: DhcpLeases = ask(service, call, Vec::new())?;
             say(&show_leases(&found))
         }
+        Call::BundleKey => say(&format!("{}\n", ask::<String>(service, call, Vec::new())?)),
         Call::UrlHits { .. } => {
             let found: Vec<Hit> = ask(service, call, Vec::new())?;
             // The latest one last, as in the query log.
@@ -718,6 +720,19 @@ fn show_status(status: &Status) -> String {
                 "  {}: {devices} devices refused the certificate {connections} times; if they have it, and an app needs this host, add it to gateway.no_inspection\n",
                 printable(&host.host)
             );
+        }
+    }
+    if let Some(leader) = &status.follow {
+        text += &format!("follows {}: ", printable(&leader.url));
+        text += &match (leader.contact, leader.serial) {
+            (Some(contact), Some(serial)) => {
+                let used = if leader.applied { "" } else { ", not used yet" };
+                format!("last contact {}, policy {serial}{used}\n", time(contact))
+            }
+            _ => "no contact yet\n".into(),
+        };
+        if let Some(problem) = &leader.problem {
+            text += &format!("  the last attempt failed: {}\n", printable(problem));
         }
     }
     for list in &status.lists {

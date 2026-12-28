@@ -123,6 +123,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "backup"
 path = "fuzz_targets/backup.rs"
 test = false

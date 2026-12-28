@@ -196,6 +196,17 @@ interface = "lan0"
 range = ["10.79.0.200", "10.79.0.210"]'
 until_ok "new interface" grep -q 'lan1: addresses 10.78.0.100' /tmp/dhcp.log
 until_ok "wrong range" sh -c "pacod-gate status | grep -q 'attention: no addresses on lan0: the range is not in the network'"
-config ''
+# Whoever follows another instance gives no addresses: only one may do it. The running server stops.
+follow='[follow]
+url = "https://192.0.2.1"
+leader = "'$(printf '%064d' 7)'"
+token_file = "/etc/pacod-gate/leader-token"'
+printf '%s\n%s\n' "$(cat /root/config.toml)" "$follow" > /root/both.toml
+if pacod-gate apply /root/both.toml > /tmp/last 2>&1; then fail "a follower with a DHCP server"; fi
+grep -q 'only one may give addresses' /tmp/last || { cat /tmp/last; fail "another reason"; }
+python3 "$(dirname "$0")/dhcp-load.py" switch1 2 10 5000 || fail "no addresses before it follows"
+config "$follow"
 until_ok "no DHCP any more" sh -c "! pacod-gate status | grep -q ' addresses in use'"
+if python3 "$(dirname "$0")/dhcp-load.py" switch1 3 3 5000 > /tmp/last; then fail "an address from a follower"; fi
+grep -q '^0 of 3' /tmp/last || { cat /tmp/last; fail "an address from a follower"; }
 echo "dhcp: everything as expected"

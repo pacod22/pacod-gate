@@ -31,6 +31,8 @@ const MOST: usize = 100;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// Only for app passwords: another instance that fetches the policy, and may do nothing else.
+    Instance,
     /// Looks at everything except the configuration.
     Viewer,
     /// Also pauses blocking and loads lists.
@@ -42,12 +44,13 @@ pub enum Role {
 impl Role {
     /// Reads the word for a role.
     pub fn parse(text: &str) -> Option<Role> {
-        [Role::Viewer, Role::Operator, Role::Administrator].into_iter().find(|role| role.word() == text)
+        [Role::Instance, Role::Viewer, Role::Operator, Role::Administrator].into_iter().find(|role| role.word() == text)
     }
 
     /// The word for it.
     pub fn word(self) -> &'static str {
         match self {
+            Role::Instance => "instance",
             Role::Viewer => "viewer",
             Role::Operator => "operator",
             Role::Administrator => "administrator",
@@ -177,6 +180,9 @@ pub(crate) fn are_users(list: &[User]) -> Result<(), String> {
     names.dedup();
     if names.len() != list.len() || list.len() > MOST || !names.iter().all(|name| is_name(name)) {
         return Err("the users of the backup are not possible".into());
+    }
+    if list.iter().any(|user| user.role == Role::Instance) {
+        return Err("a user of the backup has a role that is only for app passwords".into());
     }
     Ok(())
 }

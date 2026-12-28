@@ -1,7 +1,7 @@
 <script>
 	import Dialog from './Dialog.svelte';
-	import { detach, kinds } from './kinds.js';
-	import { app, change, entries, groupNames, may, tell } from './state.svelte.js';
+	import { SHARED, detach, kinds } from './kinds.js';
+	import { app, change, entries, follows, groupNames, may, tell } from './state.svelte.js';
 	import { clean } from './text.js';
 
 	/** `table` is a kind of entry; `extra` shows more about one of them. */
@@ -9,6 +9,7 @@
 	const kind = $derived(kinds[table]);
 	const shown = $derived(kind.fields.filter((field) => !field.rare));
 	const all = $derived(entries(table));
+	const free = $derived(may('administrator') && !(follows() && SHARED.includes(table)));
 	let search = $state('');
 	const found = $derived(all.map((entry, at) => ({ entry, at })).filter(({ entry }) => JSON.stringify(entry).toLowerCase().includes(search.toLowerCase())));
 
@@ -87,8 +88,9 @@
 	<header class="bar">
 		<h2>{kind.title}</h2>
 		{#if all.length > 8}<input type="search" placeholder="Find" aria-label="Find in {kind.title}" bind:value={search} />{/if}
-		{#if may('administrator')}<button class="main" onclick={() => open()}>Add {kind.one}</button>{/if}
+		{#if free}<button class="main" onclick={() => open()}>Add {kind.one}</button>{/if}
 	</header>
+	{#if follows() && SHARED.includes(table)}<p><small>This comes from the leader, <span class="mono">{clean(app.config.settings.follow.url)}</span>. Change it there.</small></p>{/if}
 	{#if !all.length}
 		<p class="empty">{kind.empty}</p>
 	{:else}
@@ -109,8 +111,8 @@
 							{/each}
 							{#if extra}<td>{@render extra(entry)}</td>{/if}
 							<td class="actions">
-								<button onclick={() => open(at)}>Edit</button>
-								<button onclick={() => ask(at)}>Remove</button>
+								{#if free}<button onclick={() => open(at)}>Edit</button>
+								<button onclick={() => ask(at)}>Remove</button>{/if}
 							</td>
 						</tr>
 					{/each}

@@ -103,6 +103,9 @@ export const kinds = {
 	}
 };
 
+/** What a leader decides for all its followers. */
+export const SHARED = ['list', 'group', 'rule', 'zone', 'record', 'redirect', 'url_rule'];
+
 /** What must change too when an entry goes, so that nothing refers to it any more. */
 export function detach(table, name, config) {
 	const changes = [];

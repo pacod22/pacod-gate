@@ -49,6 +49,10 @@ pub struct Config {
     pub receiver: Vec<Receiver>,
     /// Single sign-on.
     pub oidc: Option<Oidc>,
+    /// Whether others may follow this instance.
+    pub bundle: crate::Bundle,
+    /// The instance that this one follows.
+    pub follow: Option<crate::Follow>,
 }
 
 /// `[server]`
@@ -449,6 +453,7 @@ impl Config {
         config.dhcp()?;
         config.url_rules()?;
         config.gateway()?;
+        config.instance()?;
         Ok(config)
     }
 }

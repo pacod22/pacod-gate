@@ -390,6 +390,29 @@ test('the page for web addresses has rules, the certificate, suggestions and the
 	assert.deepEqual(admin.problems, []);
 });
 
+test('an instance that follows another one shows the policy and changes nothing of it', async () => {
+	const settings = async () => await admin.run(`fetch('/v1/settings').then((answer) => answer.json())`);
+	const { text: before } = await settings();
+	const apply = (text) => admin.run(`fetch('/v1/config', { method: 'PUT', body: ${string(text)} }).then((answer) => answer.status)`);
+	assert.equal(await apply(`${before}\n[follow]\nurl = "https://leader.test:1"\nleader = "${'0a'.repeat(32)}"\ntoken_file = "/etc/hosts"\nprivate = true\n`), 200);
+	await admin.run('location.reload()');
+	await admin.open('rules', 'Rules');
+	await admin.shows('This comes from the leader, https://leader.test:1.');
+	assert.ok(!/Add rule|Edit|Remove/.test(await admin.text()));
+	await admin.open('log', 'Query log');
+	await admin.shows('ads.example');
+	assert.ok(!(await admin.run(`[...document.querySelectorAll('td button')].length`)), 'nobody allows or blocks names here');
+	await admin.open('', 'Overview');
+	await admin.shows('Follows https://leader.test:1');
+	await admin.shows('No contact yet.');
+	await admin.picture('follower');
+	assert.equal(await apply(before), 200);
+	await admin.run('location.reload()');
+	await admin.open('rules', 'Rules');
+	await admin.shows('Add rule');
+	assert.deepEqual(admin.problems, []);
+});
+
 test('the text of the configuration is checked and applied', async () => {
 	await admin.open('config', 'Configuration');
 	const area = `document.querySelector('.editor')`;

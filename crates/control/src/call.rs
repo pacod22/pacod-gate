@@ -78,6 +78,15 @@ pub enum Call {
     Devices,
     /// `GET /v1/dhcp/leases`: current and fixed addresses of devices.
     Leases,
+    /// `GET /v1/bundle`: the signed policy, for instances that follow this one.
+    Bundle,
+    /// `GET /v1/bundle/list`: a list of this policy.
+    BundleList {
+        /// Its SHA-256.
+        sha256: String,
+    },
+    /// `GET /v1/bundle/key`: the public key that followers need.
+    BundleKey,
     /// `GET /v1/url-hits`: for which requests a rule of the URL gateway has decided.
     UrlHits {
         /// The latest ones, up to this number.
@@ -238,6 +247,9 @@ impl Call {
             ("GET", "/v1/devices") => Call::Devices,
             ("GET", "/v1/dhcp/leases") => Call::Leases,
             ("POST", "/v1/dhcp/leases") => Call::ImportLeases,
+            ("GET", "/v1/bundle") => Call::Bundle,
+            ("GET", "/v1/bundle/list") => Call::BundleList { sha256: parameters.needed("sha256")? },
+            ("GET", "/v1/bundle/key") => Call::BundleKey,
             ("GET", "/v1/url-hits") => {
                 let limit = parameters.read("limit", |text| number(text).filter(|limit| *limit <= MAX_HITS))?;
                 Call::UrlHits { limit: limit.unwrap_or(100) }
@@ -286,6 +298,7 @@ impl Call {
             | (_, "/v1/config" | "/v1/config/check" | "/v1/config/rollback" | "/v1/lists/update" | "/v1/explain")
             | (_, "/v1/pause" | "/v1/queries" | "/v1/status" | "/v1/statistics" | "/v1/alerts/test" | "/v1/findings")
             | (_, "/v1/users" | "/v1/users/code" | "/v1/audit" | "/v1/audit/accept" | "/v1/firewall/note")
+            | (_, "/v1/url-hits" | "/v1/bundle" | "/v1/bundle/list" | "/v1/bundle/key")
             | (_, "/metrics" | "/v1/dhcp/leases" | "/v1/backup" | "/v1/restore" | "/v1/debug-report") => {
                 return Err(Failure::new(405, "this address has another method"));
             }
@@ -318,6 +331,13 @@ impl Call {
             Call::AddApp { .. } | Call::RemoveApp { .. } => (Role::Administrator, true),
             // With the users: hashes of passwords, and secrets of second factors.
             Call::Backup | Call::Restore => (Role::Administrator, true),
+            // Everything about names and devices, but only for whoever was invited to follow, and nobody who may
+            // only look.
+            Call::Bundle | Call::BundleList { .. } => {
+                let is_other = matches!(caller, Caller::App { role: Role::Instance, .. });
+                return if is_other { Ok(()) } else { Call::Config.permit(caller) };
+            }
+            Call::BundleKey => (Role::Viewer, false),
             Call::NoteFirewall(_) => {
                 let local = matches!(caller, Caller::Local { .. });
                 let what = "only the command line on the machine changes the firewall";
@@ -406,6 +426,13 @@ impl Call {
             Call::Devices => out.path("GET", "/v1/devices"),
             Call::Leases => out.path("GET", "/v1/dhcp/leases"),
             Call::ImportLeases => out.path("POST", "/v1/dhcp/leases"),
+            Call::Bundle => out.path("GET", "/v1/bundle"),
+            Call::BundleList { sha256 } => {
+                let method = out.path("GET", "/v1/bundle/list");
+                out.add("sha256", sha256);
+                method
+            }
+            Call::BundleKey => out.path("GET", "/v1/bundle/key"),
             Call::UrlHits { limit } => {
                 let method = out.path("GET", "/v1/url-hits");
                 out.add("limit", &limit.to_string());
@@ -626,6 +653,9 @@ mod tests {
             Call::Leases,
             Call::ImportLeases,
             Call::UrlHits { limit: 7 },
+            Call::Bundle,
+            Call::BundleList { sha256: "0a".repeat(32) },
+            Call::BundleKey,
             Call::NoteFirewall(Firewall::Activate),
             Call::NoteFirewall(Firewall::Failed),
             Call::Status,

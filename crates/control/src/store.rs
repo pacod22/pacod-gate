@@ -55,6 +55,8 @@ pub enum Error {
     Changed,
     /// The change could not be written down.
     Audit(AuditError),
+    /// The policy of the leader is not used.
+    Leader(String),
 }
 
 impl From<AuditError> for Error {
@@ -74,6 +76,7 @@ impl fmt::Display for Error {
             Error::NoVersion => f.write_str("there is no earlier version"),
             Error::Dns(error) => write!(f, "{error}; nothing was changed"),
             Error::Audit(error) => error.fmt(f),
+            Error::Leader(what) => write!(f, "the policy of the leader: {what}"),
         }
     }
 }
@@ -118,6 +121,8 @@ enum Why {
     Lists(String),
     /// Everything comes from this backup.
     Restore(String),
+    /// The policy with this number comes from the leader.
+    Bundle(i64),
 }
 
 impl Store {
@@ -237,12 +242,23 @@ impl Store {
 
     /// Replaces a small file in one step.
     pub(crate) fn write_json(&self, path: &Path, content: &impl serde::Serialize) -> Result<(), Error> {
+        self.write_json_in(&self.lists(), path, content)
+    }
+
+    /// The same for a file in another directory.
+    pub(crate) fn write_json_in(
+        &self,
+        directory: &Path,
+        path: &Path,
+        content: &impl serde::Serialize,
+    ) -> Result<(), Error> {
         let wrong = |error| Error::Io(path.into(), error);
-        let place = self.temporary()?;
+        create_dir(directory)?;
+        let place = Temporary::new(directory)?;
         let new = place.0.join("json");
         write_new(&new, &serde_json::to_vec(content).map_err(|error| wrong(error.into()))?)?;
         fs::rename(&new, path).map_err(wrong)?;
-        sync(&self.lists())
+        sync(directory)
     }
 
     /// Whether a list is newer than the active policy.
@@ -332,6 +348,11 @@ impl Store {
         self.replace(Some(text), None, by, Why::Restore(from))
     }
 
+    /// The same with the policy of the leader.
+    pub(crate) fn use_bundle(&self, text: &str, base: &str, by: &Actor, serial: i64) -> Result<Applied, Error> {
+        self.replace(Some(text), Some(base), by, Why::Bundle(serial))
+    }
+
     /// Without a text: the active one again.
     fn replace(&self, text: Option<&str>, base: Option<&str>, by: &Actor, why: Why) -> Result<Applied, Error> {
         let _lock = self.lock()?;
@@ -349,12 +370,19 @@ impl Store {
         {
             return Err(Error::Changed);
         }
+        if matches!(why, Why::Apply) {
+            self.may_change(text)?;
+        }
         let versions = self.root.join("versions");
         create_dir(&versions)?;
         let version = self.versions()?.last().map_or(1, |last| last + 1);
         let place = Temporary::new(&versions)?;
         let checked = self.compile(text, &place.0, false)?;
         write_new(&place.0.join("config.toml"), text.as_bytes())?;
+        let config = Config::parse(text).map_err(Error::Config)?;
+        if config.bundle.serve {
+            self.keep_lists(&config, &place.0)?;
+        }
         sync(&place.0)?;
         let active = self.active()?;
         let about = match active {
@@ -365,6 +393,11 @@ impl Store {
         let change = match why {
             Why::Lists(difference) => Change { action: Action::Lists, about, difference },
             Why::Apply => Change { action: Action::Apply, about, difference: difference() },
+            Why::Bundle(serial) => Change {
+                action: Action::Bundle,
+                about: format!("{about}, number {serial} of the leader"),
+                difference: difference(),
+            },
             Why::Restore(from) => {
                 Change { action: Action::Restore, about: format!("{about}, {from}"), difference: difference() }
             }

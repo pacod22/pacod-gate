@@ -24,7 +24,7 @@ const TOTAL: Duration = Duration::from_secs(900);
 /// Longest value that is kept to ask for changes only.
 const MAX_MARK: usize = 1024;
 /// What to load.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Order {
     /// The address, starting with `https://`.
     pub url: String,
@@ -32,12 +32,23 @@ pub struct Order {
     pub resolvers: Vec<pacod_gate_config::Upstream>,
     /// The certificate authorities; without it, those of the system.
     pub ca_file: Option<PathBuf>,
+    /// The certificate authorities as PEM text, instead of a file.
+    pub ca: Option<String>,
     /// The host may be in a private network.
     pub private: bool,
     /// From the last answer.
     pub marks: Marks,
     /// Most bytes.
     pub limit: u64,
+    /// An app password for the server. Then no redirect is followed, so that nobody else gets it.
+    pub token: Option<String>,
+}
+
+/// Without the app password.
+impl std::fmt::Debug for Order {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Order").field("url", &self.url).field("limit", &self.limit).finish_non_exhaustive()
+    }
 }
 
 /// What the server said about its version of the file.
@@ -67,11 +78,14 @@ pub fn fetch(order: &Order, out: &mut impl Write) -> Result<Fetched, String> {
 }
 
 async fn run(order: &Order, out: &mut impl Write) -> Result<Fetched, String> {
-    let roots = tls::roots(order.ca_file.as_deref()).map_err(|error| format!("{error}; see updates.ca_file"))?;
+    let roots = match &order.ca {
+        Some(ca) => tls::authorities(ca.as_bytes()).map_err(|error| format!("ca: {error}"))?,
+        None => tls::roots(order.ca_file.as_deref()).map_err(|error| format!("{error}; see updates.ca_file"))?,
+    };
     let tls = TlsConnector::from(tls::client(roots.clone(), &[])?);
     let resolvers = order.resolvers.iter().map(pacod_gate_config::Upstream::endpoint).collect::<Result<Vec<_>, _>>()?;
     // An own file is only for the providers of lists.
-    let system = if order.ca_file.is_some() { tls::roots(None).ok() } else { Some(roots) };
+    let system = if order.ca_file.is_some() || order.ca.is_some() { tls::roots(None).ok() } else { Some(roots) };
     let upstream = Upstream::new(&resolvers, system.as_ref())?;
     let mut uri: Uri = order.url.parse().map_err(|_| "the address is wrong")?;
     for _ in 0..=REDIRECTS {
@@ -92,6 +106,12 @@ async fn run(order: &Order, out: &mut impl Write) -> Result<Fetched, String> {
                 }
                 copy(response.body_mut(), order.limit, out).await?;
                 return Ok(Fetched::New(marks));
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if order.token.is_some() => {
+                return Err("the server does not accept the app password for this".into());
+            }
+            _ if status.is_redirection() && order.token.is_some() => {
+                return Err("the server redirects, which is not possible with an app password".into());
             }
             StatusCode::MOVED_PERMANENTLY
             | StatusCode::FOUND
@@ -134,6 +154,11 @@ async fn request(order: &Order, uri: &Uri, tls: &TlsConnector, upstream: &Upstre
         .header(header::HOST, authority)
         .header(header::USER_AGENT, "pacod-gate")
         .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(token) = &order.token {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "the app password is wrong")?;
+        value.set_sensitive(true);
+        request = request.header(header::AUTHORIZATION, value);
+    }
     for (name, value) in
         [(header::IF_NONE_MATCH, &order.marks.etag), (header::IF_MODIFIED_SINCE, &order.marks.modified)]
     {

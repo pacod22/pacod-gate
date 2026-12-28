@@ -1,6 +1,6 @@
 <script>
 	import Entries from '../lib/Entries.svelte';
-	import { assign, attempt, entries, get, groupNames, link } from '../lib/state.svelte.js';
+	import { assign, attempt, entries, follows, get, groupNames, link } from '../lib/state.svelte.js';
 	import { clean, moment, number } from '../lib/text.js';
 
 	let devices = $state(null);
@@ -41,7 +41,7 @@
 							{#each device.addresses as { address } (address)}
 								<div class="address">
 									<span class="mono">{clean(address)}</span>
-									<select aria-label="Group of {clean(address)}" value={own(address)} onchange={(event) => move(event, address)}>
+									<select disabled={follows()} aria-label="Group of {clean(address)}" value={own(address)} onchange={(event) => move(event, address)}>
 										<option value="">none</option>{#each groupNames().filter((name) => name !== 'default') as name (name)}<option value={name}>{clean(name)}</option>{/each}
 									</select>
 									<a class="button" href={link('log', { client: address })}>Queries</a>

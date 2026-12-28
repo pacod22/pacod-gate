@@ -11,6 +11,7 @@ mod protect;
 mod receiver;
 mod schedule;
 mod schema;
+mod shared;
 mod text;
 mod url;
 
@@ -26,6 +27,7 @@ pub use schema::Oidc;
 pub use schema::{
     Config, Detection, Devices, Group, List, Log, Receiver, Record, Redirect, Rule, Server, Updates, Upstream, Zone,
 };
+pub use shared::{Bundle, Follow, is_same_policy, merge, shared};
 pub use text::{Network, query_type, type_name};
 pub use url::{Gateway, MAX_HOSTS, Steer, UrlRule, origin};
 

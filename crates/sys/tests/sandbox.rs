@@ -211,6 +211,8 @@ fn control_starts_only_its_own_program() {
         fs::rename(versions.join("policy"), versions.join("other")).expect("allowed");
         fs::create_dir(versions.join("new")).expect("allowed");
         fs::rename(versions.join("other"), versions.join("new/policy")).expect("allowed, from kernel 5.19 on");
+        fs::hard_link(versions.join("new/policy"), versions.join("again")).expect("allowed, from kernel 5.19 on");
+        assert!(refused(fs::hard_link(versions.join("again"), place.0.join("secrets/again"))));
         assert!(refused(File::create(place.0.join("secrets/new"))));
     });
 }

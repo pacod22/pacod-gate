@@ -1,6 +1,6 @@
 <script>
 	import { untrack } from 'svelte';
-	import { app, attempt, decide, get, lines, link, may, place, tell } from '../lib/state.svelte.js';
+	import { app, attempt, decide, follows, get, lines, link, may, place, tell } from '../lib/state.svelte.js';
 	import { clean, moment, reason } from '../lib/text.js';
 
 	const LONGEST = 500;
@@ -87,7 +87,7 @@
 					<td class="actions">
 						{#if row.name}
 							{#if row.client}<a class="button" href={link('explain', { name: row.name, type: row.type, client: row.client })}>Explain</a>{/if}
-							{#if may('administrator') && app.config}
+							{#if may('administrator') && app.config && !follows()}
 								<!-- Private addresses from public servers stay out, also for allowed names. -->
 								{#if row.reason.kind === 'private-address'}{:else if row.status === 'blocked'}<button onclick={() => attempt(() => decide(row, 'allow'))}>Allow</button>
 								{:else}<button onclick={() => attempt(() => decide(row, 'block'))}>Block</button>{/if}

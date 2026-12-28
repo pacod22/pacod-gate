@@ -6,6 +6,7 @@ mod answers;
 mod api;
 mod audit;
 mod backup;
+mod bundle;
 mod call;
 mod detect;
 mod devices;
@@ -45,6 +46,9 @@ pub use backup::{
     ImportedLeases, MAX_BACKUP, MAX_LEASE_FILE, Origin, RESTORED_LEASES, Restored, Summary, backup_order,
     has_newer_lists, read_backup,
 };
+pub use bundle::FollowState;
+#[cfg(fuzzing)]
+pub use bundle::fuzz_bundle;
 pub use call::{Call, Firewall, MAX_LINES, Search};
 pub use detect::{Finding, Kind};
 pub use devices::{Device, DeviceAddress, Overview};

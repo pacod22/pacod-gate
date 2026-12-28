@@ -106,6 +106,8 @@ export async function provider(options) {
 }
 
 export const loadConfig = async () => (app.config = await get('/v1/settings'));
+/** Whether the policy comes from another instance, so that it can only be changed there. */
+export const follows = () => !!app.config?.settings.follow;
 export const entries = (table) => app.config?.settings[table] ?? [];
 export const groupNames = () => [...new Set(['default', ...entries('group').map((group) => group.name)])];
 

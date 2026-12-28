@@ -22,8 +22,8 @@ pub(crate) use apps::LONGEST_DAYS;
 pub use apps::{AppPassword, NewAppPassword};
 use limit::Limit;
 pub(crate) use limit::network;
-use secret::{Password, Totp, equal, hash_of, hex};
-pub(crate) use secret::{is_passphrase, key_of, random};
+use secret::{Password, Totp, equal, hash_of};
+pub(crate) use secret::{hex, is_passphrase, key_of, random, unhex};
 pub use users::Role;
 use users::{Link, Table, is_name};
 pub(crate) use users::{User, are_users};
@@ -236,6 +236,9 @@ impl Logins {
     pub(crate) fn invite(&self, by: &Actor, name: &str, role: Option<Role>) -> Result<String, String> {
         if !is_name(name) {
             return Err("a name consists of 1 to 64 of the characters a-z, 0-9, . - _ and @".into());
+        }
+        if role == Some(Role::Instance) {
+            return Err("this role is only for app passwords".into());
         }
         let clock = self.clock();
         let mut inner = self.lock();

@@ -330,6 +330,8 @@ mod system {
         // How much space is left on the disk.
         libc::SYS_statfs,
         libc::SYS_symlinkat,
+        // The lists of a version are further names of the same files. Landlock limits where.
+        libc::SYS_linkat,
         libc::SYS_umask,
         libc::SYS_wait4,
         libc::SYS_waitid,

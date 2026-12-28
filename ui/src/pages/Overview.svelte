@@ -75,6 +75,14 @@
 			<ul>{#each status.messages as message, at (at)}<li>{clean(message)}</li>{/each}</ul>
 		</section>
 	{/if}
+	{#if status.follow}
+		{@const { url, contact, serial, applied, problem } = status.follow}
+		<section class={['card', { attention: problem }]}>
+			<h2>Follows <span class="mono">{clean(url)}</span></h2>
+			<p>{contact ? `Last contact ${moment(contact * 1000)}.` : 'No contact yet.'}{#if serial}{' '}{applied ? 'The newest policy was used.' : 'The newest policy is not used yet.'}{/if}</p>
+			{#if problem}<p class="problem">{clean(problem)}</p>{/if}
+		</section>
+	{/if}
 	{#if status.dns}
 		<dl class="tiles">
 			<div><dt>Queries</dt><dd>{number(total)}</dd></div>

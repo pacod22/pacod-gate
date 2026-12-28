@@ -59,6 +59,7 @@ Commands:
   url-log [--limit <number>]
                 show for which requests a rule of the URL gateway has decided, without what follows
                 the ? in an address
+  bundle key    show the key that instances need to follow this one
   status        show processes, versions, lists, messages and the state of the machine
   debug-report  write a report for somebody who helps, without passwords, keys, names and
                 addresses; it is never sent anywhere
@@ -83,7 +84,7 @@ Commands:
                 a new user needs a role
   user list | remove <name>
                 show who can log in; or remove somebody and end the sessions
-  app add <name> --role viewer|operator|administrator [--days <number>]
+  app add <name> --role viewer|operator|administrator|instance [--days <number>]
                 make a password with which a program uses the API, for 90 days unless you say
                 otherwise, at most 366; it is shown only once
   app list | remove <name>

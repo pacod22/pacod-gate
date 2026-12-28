@@ -15,10 +15,15 @@ pub struct Role {
 
 impl Role {
     pub fn start(world: &World, args: &[&str]) -> Role {
+        Role::start_at(&world.place.join("state"), args)
+    }
+
+    /// With this directory for its state.
+    pub fn start_at(state: &std::path::Path, args: &[&str]) -> Role {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pacod-gate"))
             .args(args)
             .arg("--state")
-            .arg(world.place.join("state"))
+            .arg(state)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

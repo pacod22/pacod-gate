@@ -29,6 +29,7 @@ jobs:
         target:
           - api
           - backup
+          - bundle
           - config
           - dhcp
           - dhcp6

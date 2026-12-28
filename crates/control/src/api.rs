@@ -29,7 +29,7 @@ const CONNECTIONS: usize = 16;
 /// How long a client may take to send its request.
 const RECEIVE: Duration = Duration::from_secs(30);
 /// Size of the parts in which something large is sent.
-const PART: usize = 64 << 10;
+pub(crate) const PART: usize = 64 << 10;
 /// Longest error that the client reads.
 const MAX_ERROR: usize = 64 << 10;
 
@@ -101,7 +101,7 @@ pub(crate) async fn carry_out(
         Call::Config => "application/toml",
         Call::Metrics => "text/plain; version=0.0.4",
         Call::DebugReport => "text/plain; charset=utf-8",
-        Call::Backup => "application/octet-stream",
+        Call::Backup | Call::Bundle | Call::BundleList { .. } => "application/octet-stream",
         Call::Queries(_) | Call::Audit { .. } => "application/x-ndjson",
         _ => "application/json",
     };

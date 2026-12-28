@@ -6,6 +6,7 @@ use pacod_gate_config::Config;
 use pacod_gate_qlog::Cause;
 use serde::{Deserialize, Serialize};
 
+use crate::bundle::FollowState;
 use crate::host::Host;
 use crate::link::{DhcpState, GatewayState, State};
 use crate::update::{Attempts, Copy};
@@ -207,6 +208,9 @@ pub struct Status {
     /// How the URL gateway is doing, if it is running.
     #[serde(default)]
     pub gateway: Option<GatewayState>,
+    /// How it goes with the instance that this one follows.
+    #[serde(default)]
+    pub follow: Option<FollowState>,
     /// The copies of the lists.
     pub lists: Vec<ListStatus>,
     /// The last attempts to load lists.

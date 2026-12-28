@@ -55,6 +55,9 @@ fn calls() -> Vec<(Call, Right)> {
         (Call::DebugReport, Right::Administrator),
         (Call::ImportLeases, Right::Administrator),
         (Call::UrlHits { limit: 1 }, Right::Viewer),
+        (Call::BundleKey, Right::Viewer),
+        (Call::Bundle, Right::Administrator),
+        (Call::BundleList { sha256: "0a".repeat(32) }, Right::Administrator),
     ];
     let number = |call: &Call| match call {
         Call::Status => 0,
@@ -87,10 +90,13 @@ fn calls() -> Vec<(Call, Right)> {
         Call::DebugReport => 27,
         Call::ImportLeases => 28,
         Call::UrlHits { .. } => 29,
+        Call::BundleKey => 30,
+        Call::Bundle => 31,
+        Call::BundleList { .. } => 32,
         // Not even for administrators in the network; see below.
         Call::NoteFirewall(_) => unreachable!("not in the list"),
     };
-    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..30), "a call is missing");
+    assert!(calls.iter().map(|(call, _)| number(call)).eq(0..33), "a call is missing");
     calls
 }
 
@@ -539,10 +545,15 @@ fn every_call_with_app_passwords() {
     assert_eq!(with_app(&gate, &apply, admin, "", &hook).status, 403);
     // The same for whoever could read what devices send, or have it sent to somebody else.
     let gateway = "[gateway]\nlisten = [\"192.0.2.3:443\"]\n";
+    let bundle = "[bundle]\nserve = true\n";
+    let follow = format!(
+        "[follow]\nurl = \"https://other.example\"\nleader = \"{}\"\ntoken_file = \"/etc/hosts\"\n",
+        "0a".repeat(32)
+    );
     let inspected = "[[group]]\nname = \"managed\"\nclients = [\"192.0.2.64/27\"]\nurl_inspection = true\n";
     let rule = "[[url_rule]]\nhost = \"www.example.com\"\n";
     let reroute = format!("{rule}action = \"reroute\"\nto = \"https://other.example\"\n");
-    for part in [gateway, inspected, &reroute] {
+    for part in [gateway, inspected, &reroute, bundle, &follow] {
         let refused = with_app(&gate, &apply, admin, "", &format!("{config}{part}"));
         assert!(refused.status == 403 && refused.body.contains("URL inspection"), "{part}: {}", refused.body);
     }

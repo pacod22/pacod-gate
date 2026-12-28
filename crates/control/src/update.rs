@@ -105,7 +105,8 @@ impl<'a> Updater<'a> {
         let config = Config::parse(text).map_err(Error::Config)?;
         let missing = |list: &&List| self.store.copy(&list.name).is_none_or(|copy| copy.url != list.url);
         let missing: Vec<&List> = config.list.iter().filter(missing).collect();
-        if !missing.is_empty() {
+        // Those of a follower come from the leader.
+        if !missing.is_empty() && config.follow.is_none() {
             let _lock = self.lock()?;
             for list in missing {
                 match self.load(&config, list, false) {
@@ -122,6 +123,9 @@ impl<'a> Updater<'a> {
     pub fn update(&self, confirmed: bool, by: &Actor) -> Result<Updated, Error> {
         let _lock = self.lock()?;
         let (config, _) = self.store.load()?;
+        if let Some(follow) = &config.follow {
+            return Ok(Updated { lists: Vec::new(), applied: self.follow(&config, follow, by)? });
+        }
         let before = self.attempts();
         self.note(&Attempts { last: now(), failures: before.failures.saturating_add(1) })?;
         let mut updated = Updated { lists: Vec::new(), applied: None };
@@ -153,6 +157,9 @@ impl<'a> Updater<'a> {
     /// should stay the same for one process.
     pub fn next(&self, now: i64, random: u64) -> Result<Option<i64>, Error> {
         let (config, _) = self.store.load()?;
+        if let Some(follow) = &config.follow {
+            return Ok(Some(self.next_contact(follow, now)));
+        }
         let Some(schedule) = config.schedule().map_err(Error::Config)? else { return Ok(None) };
         if config.list.is_empty() {
             return Ok(None);
@@ -200,13 +207,14 @@ impl<'a> Updater<'a> {
             url: list.url.clone(),
             resolvers: config.upstream.clone(),
             ca_file: config.updates.ca_file.clone(),
+            ca: None,
+            token: None,
             private: list.private,
             marks: old.as_ref().map(|copy| copy.marks.clone()).unwrap_or_default(),
             limit: MAX_LIST,
         };
         let raw = place.path().join("raw");
-        let order = serde_json::to_vec(&order).map_err(|error| error.to_string())?;
-        let marks = match self.run("fetch-list", Input::Text(order), &raw)? {
+        let marks = match self.fetch(&order, &raw)? {
             Fetched::Unchanged => return Ok(Outcome::Unchanged),
             Fetched::New(marks) => marks,
         };
@@ -232,6 +240,17 @@ impl<'a> Updater<'a> {
         }
         self.store.replace_list(&list.name, &clean, &copy).map_err(text)?;
         Ok(Outcome::New(copy))
+    }
+
+    /// The store behind it.
+    pub(crate) fn store(&self) -> &Store {
+        self.store
+    }
+
+    /// Loads a file in a process of its own.
+    pub(crate) fn fetch(&self, order: &Order, output: &Path) -> Result<Fetched, String> {
+        let order = serde_json::to_vec(order).map_err(|error| error.to_string())?;
+        self.run("fetch-list", Input::Text(order), output)
     }
 
     fn run<T: DeserializeOwned>(&self, command: &str, input: Input, output: &Path) -> Result<T, String> {

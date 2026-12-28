@@ -14,7 +14,9 @@ use serde::Serialize;
 
 use crate::alert::Condition;
 use crate::answers::{Edited, Failure, Invited, Line, ListStatus, Reason, ReceiverState, Status};
+use crate::api::PART;
 use crate::audit::{Action, Actor, AuditError, Audited, Change, Mark};
+use crate::bundle::FollowState;
 use crate::call::{Call, Firewall, Search};
 use crate::detect::{Detector, Finding, Kind};
 use crate::devices::{Devices, Overview};
@@ -103,7 +105,7 @@ impl From<Error> for Failure {
         let status = match &error {
             Error::Config(_) => 422,
             Error::Busy | Error::NoVersion | Error::Changed => 409,
-            Error::List(..) | Error::Dns(_) => 502,
+            Error::List(..) | Error::Dns(_) | Error::Leader(_) => 502,
             Error::Io(..) | Error::Audit(_) => 500,
         };
         Failure::new(status, error)
@@ -203,7 +205,10 @@ impl Service {
                 old.len() == new.group.len() && old.iter().zip(&new.group).all(|(old, new)| same(old, new))
             };
             let led = |rule| now.as_ref().is_some_and(|now| now.url_rule.contains(rule));
-            new.oidc.as_ref() != now.as_ref().and_then(|now| now.oidc.as_ref())
+            // The leader decides the whole policy, and a follower gets all of it.
+            new.follow.as_ref() != now.as_ref().and_then(|now| now.follow.as_ref())
+                || new.bundle.serve && !now.as_ref().is_some_and(|now| now.bundle.serve)
+                || new.oidc.as_ref() != now.as_ref().and_then(|now| now.oidc.as_ref())
                 || inspects && !as_before()
                 || !new.url_rule.iter().filter(reroutes).all(led)
                 || new
@@ -224,11 +229,11 @@ impl Service {
             }
         };
         if refused && is_app {
-            let what = "an app password cannot change [oidc], [gateway], a receiver with a secret file, a group with URL inspection, or a reroute";
+            let what = "an app password cannot change [oidc], [follow], [bundle], [gateway], a receiver with a secret file, a group with URL inspection, or a reroute";
             return Err(Failure::new(403, what));
         }
         if refused {
-            let what = "a change of [oidc], of [gateway], of a receiver with a secret file, of a group with URL inspection, or of a reroute needs a new login, not older than five minutes";
+            let what = "a change of [oidc], of [follow], of [bundle], of [gateway], of a receiver with a secret file, of a group with URL inspection, or of a reroute needs a new login, not older than five minutes";
             return Err(Failure::needs_login(what));
         }
         Ok(())
@@ -399,6 +404,22 @@ impl Service {
                 let read = hits(&self.store.hits_directory(), limit);
                 json(&read.map_err(|error| Failure::new(500, format!("the log of the rules: {error}")))?, out)
             }
+            Call::Bundle => {
+                let bundle = self.store.bundle().map_err(|error| Failure::new(500, format!("the bundle: {error}")))?;
+                out(bundle.ok_or_else(|| Failure::new(404, "nobody may follow this instance; see bundle.serve"))?);
+                Ok(())
+            }
+            Call::BundleList { sha256 } => {
+                let mut file = self.store.bundle_list(&sha256).map_err(|error| Failure::new(404, error))?;
+                loop {
+                    let mut part = Vec::with_capacity(PART);
+                    let read = file.by_ref().take(PART as u64).read_to_end(&mut part);
+                    if read.map_err(|error| Failure::new(500, error))? == 0 || !out(part) {
+                        return Ok(());
+                    }
+                }
+            }
+            Call::BundleKey => json(&self.store.bundle_key().map_err(|error| Failure::new(500, error))?, out),
             Call::Backup => self.back_up(by, body, out),
             Call::Restore => json(&self.restore(by, &mut &*body)?, out),
             Call::Status => json(&self.status()?, out),
@@ -539,6 +560,9 @@ impl Service {
                 if let Some(text) = firewall(config) {
                     add("firewall", Severity::Warning, text);
                 }
+                if let Some((kind, level, text)) = self.store.follows(config, now()).as_ref().and_then(leader) {
+                    add(kind, level, text);
+                }
             }
             Some(Err(_)) => add("configuration", Severity::Error, "the configuration cannot be read".into()),
             None => add("no-configuration", Severity::Notice, "there is no configuration yet".into()),
@@ -558,6 +582,7 @@ impl Service {
     fn status(&self) -> Result<Status, Failure> {
         let now = self.present();
         let config = now.config.transpose()?;
+        let follow = config.as_ref().and_then(|config| self.store.follows(config, crate::update::now()));
         let list = |list: &List| ListStatus { name: list.name.clone(), copy: self.store.copy(&list.name) };
         Ok(Status {
             program: env!("CARGO_PKG_VERSION").into(),
@@ -568,6 +593,7 @@ impl Service {
             dns: now.dns,
             dhcp: now.dhcp,
             gateway: now.gateway,
+            follow,
             lists: config.iter().flat_map(|config| &config.list).map(list).collect(),
             updates: now.updates,
             receivers: now.receivers,
@@ -841,6 +867,16 @@ pub(crate) fn addresses(wanted: bool, dhcp: Option<&DhcpState>) -> Vec<Condition
 
 /// How many days before its end the certificate of the URL gateway is a reason for a message.
 const CERTIFICATE: i64 = 30;
+
+/// What is wrong with following. That the leader was away for a moment is only shown.
+fn leader(state: &FollowState) -> Option<(&'static str, Severity, String)> {
+    let problem = state.problem.as_deref().unwrap_or("no answer");
+    if state.refused {
+        return Some(("leader-refused", Severity::Error, format!("the policy of the leader is not used: {problem}")));
+    }
+    let silent = || format!("no contact with the leader for more than a day, so the policy may be old: {problem}");
+    state.silent.then(|| ("leader-silent", Severity::Warning, silent()))
+}
 
 /// What is wrong with the URL gateway. Nothing, if nobody has wanted one.
 pub(crate) fn pages(wanted: bool, gateway: Option<&GatewayState>, now: i64) -> Vec<Condition> {
