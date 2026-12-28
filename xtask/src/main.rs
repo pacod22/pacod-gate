@@ -1,6 +1,7 @@
 //! Development tasks: `cargo xtask <task>`.
 #![forbid(unsafe_code)]
 
+mod bench;
 mod elf;
 
 use std::ffi::OsString;
@@ -14,7 +15,7 @@ const USAGE: &str = "\
 Usage: cargo xtask <task>
 
   check                     format, clippy with -D warnings, tests, cargo deny
-  bench <phase>             measure the gate of a phase
+  bench <phase>             measure the gate of phase 4 (DNS) or 8 (gateway) in a container
   fuzz <target> <minutes>   fuzz one parser
   package <target>          static release program with its SHA-256 in dist/
 
@@ -26,7 +27,7 @@ fn main() -> ExitCode {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match words[..] {
         ["check"] => check(),
-        ["bench", _phase] => Err("bench: available from work package 0.2; nothing was measured".into()),
+        ["bench", phase] => bench::bench(&root(), phase),
         ["fuzz", target, minutes] => fuzz(target, minutes),
         ["package", target @ "x86_64-unknown-linux-musl"] => package(target, Machine::X86_64),
         ["package", target @ "aarch64-unknown-linux-musl"] => package(target, Machine::Aarch64),

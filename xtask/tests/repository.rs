@@ -1,4 +1,4 @@
-//! Rules of CLAUDE.md that can be read from the sources, and the tasks that do not exist yet.
+//! Rules of CLAUDE.md that can be read from the sources, and wrong use of the tasks.
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -73,12 +73,13 @@ fn nothing_can_be_published() {
 
 /// A task that measures nothing must not look like a passed gate.
 #[test]
-fn bench_fails_until_it_exists() {
-    let output = Command::new(env!("CARGO_BIN_EXE_xtask")).args(["bench", "1"]).output().expect("xtask starts");
-    assert_eq!(output.status.code(), Some(1));
-    let message = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(message.contains("available from work package 0.2"), "{message}");
-    assert!(!root().join("bench/results").exists(), "bench left a result behind");
+fn bench_refuses_a_phase_without_measurement() {
+    for phase in ["1", "9", "../4", ""] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xtask")).args(["bench", phase]).output().expect("xtask starts");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("there is no measurement"), "{phase}");
+        assert!(!root().join(format!("bench/results/{phase}.json")).exists(), "bench left a result behind");
+    }
 }
 
 #[test]
@@ -124,4 +125,29 @@ fn the_threat_model_is_complete() {
         }
     }
     assert!(count > 25, "only {count} tests are named");
+}
+
+#[test]
+fn ci_fuzzes_every_target() {
+    let targets = fs::read_dir(root().join("fuzz/fuzz_targets")).expect("the targets are there");
+    let mut targets: Vec<String> = targets
+        .map(|entry| entry.expect("readable").path().file_stem().expect("a name").to_string_lossy().into_owned())
+        .collect();
+    targets.sort();
+    let workflow = fs::read_to_string(root().join(".github/workflows/fuzz.yml")).expect("the workflow is there");
+    let list = workflow.split_once("        target:\n").expect("a list").1.lines();
+    let named: Vec<&str> = list.map_while(|line| line.strip_prefix("          - ")).collect();
+    assert_eq!(named, targets);
+    let manifest = fs::read_to_string(root().join("fuzz/Cargo.toml")).expect("the manifest is there");
+    for target in targets {
+        assert!(manifest.contains(&format!("name = \"{target}\"")), "{target}");
+    }
+}
+
+#[test]
+fn containers_are_built_with_the_same_compiler() {
+    let read = |path: &str| fs::read_to_string(root().join(path)).expect(path);
+    let toolchain = read("rust-toolchain.toml");
+    let version = toolchain.split("channel = \"").nth(1).and_then(|rest| rest.split('"').next()).expect("a version");
+    assert!(read("packaging/container/Dockerfile.program").contains(&format!("RUSTUP_TOOLCHAIN={version} ")));
 }

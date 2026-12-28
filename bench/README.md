@@ -1,6 +1,6 @@
 # bench
 
-Benchmark harness and `results/<phase>.json`. Filled by work package 0.2.
+`cargo xtask bench 4` measures all targets for DNS (`dns.py`), and `cargo xtask bench 8` delay and memory of the URL gateway (`gateway.py`). Both need Docker and a program in `dist/`, made with `cargo xtask package <target>` on Linux. The result is in `results/<phase>.json`. Nothing else should run on the machine meanwhile.
 
 ## Measured so far
 

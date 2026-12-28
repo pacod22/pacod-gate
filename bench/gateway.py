@@ -1,5 +1,5 @@
 """Delay and memory of the URL gateway. Runs in a container without a network.
-Usage: gwbench.py <program>"""
+Usage: gateway.py <program>"""
 import http.client, os, resource, socket, ssl, statistics, subprocess, sys, threading, time
 PROGRAM, HOST = sys.argv[1], "www.example.test"
 SERVER, GATEWAY = "127.0.0.5", "127.0.0.3"
@@ -79,6 +79,9 @@ def ask(stream, path="/a"):
     got = len(rest)
     while got < length: got += len(stream.recv(1 << 16))
     return head
+def result(name, value, unit, kind="-", limit="-"):
+    """One line for xtask: kind is "max", "min" or "-"."""
+    print("RESULT", name, f"{value:.6g}", unit, kind, limit, sep="\t", flush=True)
 print("idle", memory())
 direct, through = connect(SERVER, "ca.pem"), connect(GATEWAY, "/w/stick/root.pem")
 assert b" 200 " in ask(direct) and b" 200 " in ask(through) and b" 403 " in ask(connect(GATEWAY, "/w/stick/root.pem"), "/bad/a")
@@ -91,6 +94,7 @@ med = {n: statistics.median(t) for n, t in times.items()}
 p99 = {n: statistics.quantiles(t, n=100)[98] for n, t in times.items()}
 for n, v in (("median", med), ("p95", p95), ("p99", p99)):
     print(f"{n}: direct {v['direct']:.3f} ms, through {v['through']:.3f} ms, extra {v['through'] - v['direct']:.3f} ms")
+result("extra delay, 95th percentile", p95["through"] - p95["direct"], "ms", "max", 5)
 def fresh(address, ca):
     start = time.perf_counter(); ask(connect(address, ca)); return (time.perf_counter() - start) * 1000
 print("new connection, median of 200: direct %.2f ms, through %.2f ms" % tuple(statistics.median(fresh(*a) for _ in range(200)) for a in ((SERVER, "ca.pem"), (GATEWAY, "/w/stick/root.pem"))))
@@ -108,8 +112,10 @@ def many(part):
 workers = [threading.Thread(target=many, args=(streams[i::8],)) for i in range(8)]
 [w.start() for w in workers]; [w.join() for w in workers]
 print("200 connections, 10,000 more requests", memory())
-before = memory(); start = time.perf_counter(); ask(streams[0], "/big"); took = time.perf_counter() - start
+result("memory with 200 connections", memory()["VmRSS"], "kB RSS", "max", 40 * 1024)
+start = time.perf_counter(); ask(streams[0], "/big"); took = time.perf_counter() - start
 print(f"1 GB in {took:.1f} s", memory())
+result("memory after a download of 1 GB", memory()["VmRSS"], "kB RSS", "max", 40 * 1024)
 readers = [threading.Thread(target=ask, args=(s, "/big")) for s in streams[1:9]]
 [r.start() for r in readers]; time.sleep(5); print("8 downloads at once", memory()); 
 for s in streams: s.close()
