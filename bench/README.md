@@ -2,7 +2,34 @@
 
 `cargo xtask bench 4` measures all targets for DNS (`dns.py`), and `cargo xtask bench 8` delay and memory of the URL gateway (`gateway.py`). Both need Docker and a program in `dist/`, made with `cargo xtask package <target>` on Linux. The result is in `results/<phase>.json`. Nothing else should run on the machine meanwhile.
 
-## Measured so far
+## All targets, measured with xtask
+
+28 December 2026, aarch64, in a container with 2 processors on a Mac on which nothing else ran. **Not the target device, so no gate has been passed by this.** 867,805 made-up names. Two runs right after each other with the same program; `results/` has the second one.
+
+| DNS | First run | Second run | Limit |
+| --- | --- | --- | --- |
+| Load and compile the list | 0.75 s | 0.81 s | at most 3 s |
+| Peak while compiling | 25,376 kB | 25,568 kB | at most 65,536 kB |
+| Policy on disk | 7,204,810 bytes | 7,204,810 bytes | at most 10,000,000 bytes |
+| **Memory when idle** | **12,952 kB** | **14,956 kB** | at most 12,288 kB |
+| of which private | 1,656 kB | 3,660 kB | at most 5,120 kB |
+| Stored names per second | 372,780 | 366,025 | at least 120,000 |
+| Blocked names per second | 327,080 | 324,222 | at least 120,000 |
+| New names per second | 91,263 | 82,070 | at least 25,000 |
+| One new name at a time | 41 µs | 56 µs | at most 150 µs |
+| **Memory after 1.5 million new names** | 19,860 kB | **21,840 kB** | at most 20,480 kB |
+
+- Memory when idle misses its limit in both runs. Most of it is the mapped list and program, which the kernel can drop.
+- In the second run, 2 MB more private memory were in use from the start, and this puts the last value above its limit too. The cause is not known. Huge pages of the kernel were suspected, but in twelve starts with a small list there were none.
+
+| URL gateway | First run | Second run | Limit |
+| --- | --- | --- | --- |
+| Extra delay, 95th percentile | 0.041 ms | 0.045 ms | at most 5 ms |
+| Memory with 200 connections | 25,288 kB | 25,268 kB | at most 40,960 kB |
+| Memory after a download of 1 GB | 25,404 kB | 25,392 kB | at most 40,960 kB |
+
+## Measured before
+
 
 27 December 2026, version for aarch64, in a container on a Mac. **Not the target device, so no gate has been passed by this.** Two threads, 1.5 million queries: 500,000 new names, 500,000 blocked, 500,000 from the cache.
 

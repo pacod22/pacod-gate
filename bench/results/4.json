@@ -1,0 +1,17 @@
+{
+  "phase": "4",
+  "values": [
+    { "name": "load and compile the list", "value": 0.814449, "unit": "s", "max": 3, "ok": true },
+    { "name": "peak while compiling", "value": 25568, "unit": "kB", "max": 65536, "ok": true },
+    { "name": "policy on disk", "value": 7204810, "unit": "bytes", "max": 10000000, "ok": true },
+    { "name": "program", "value": 8459590, "unit": "bytes", "max": 10000000, "ok": true },
+    { "name": "memory when idle", "value": 14956, "unit": "kB RSS", "max": 12288, "ok": false },
+    { "name": "private memory when idle", "value": 3660, "unit": "kB", "max": 5120, "ok": true },
+    { "name": "stored names, median of 5", "value": 366025, "unit": "queries/s", "min": 120000, "ok": true },
+    { "name": "blocked names, median of 5", "value": 324222, "unit": "queries/s", "min": 120000, "ok": true },
+    { "name": "new names, median of 5", "value": 82070.1, "unit": "queries/s", "min": 25000, "ok": true },
+    { "name": "largest loss in one run", "value": 0, "unit": "%", "ok": true },
+    { "name": "one new name at a time, mean", "value": 55.5939, "unit": "µs", "max": 150, "ok": true },
+    { "name": "memory after 1.5 million new names", "value": 21840, "unit": "kB RSS", "max": 20480, "ok": false }
+  ]
+}

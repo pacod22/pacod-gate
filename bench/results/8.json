@@ -1,0 +1,8 @@
+{
+  "phase": "8",
+  "values": [
+    { "name": "extra delay, 95th percentile", "value": 0.0450819, "unit": "ms", "max": 5, "ok": true },
+    { "name": "memory with 200 connections", "value": 25268, "unit": "kB RSS", "max": 40960, "ok": true },
+    { "name": "memory after a download of 1 GB", "value": 25392, "unit": "kB RSS", "max": 40960, "ok": true }
+  ]
+}

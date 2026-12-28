@@ -116,7 +116,10 @@ result("memory with 200 connections", memory()["VmRSS"], "kB RSS", "max", 40 * 1
 start = time.perf_counter(); ask(streams[0], "/big"); took = time.perf_counter() - start
 print(f"1 GB in {took:.1f} s", memory())
 result("memory after a download of 1 GB", memory()["VmRSS"], "kB RSS", "max", 40 * 1024)
-readers = [threading.Thread(target=ask, args=(s, "/big")) for s in streams[1:9]]
+def part(stream):
+    try: ask(stream, "/big")
+    except (OSError, ValueError): pass  # it is closed below, in the middle of the download
+readers = [threading.Thread(target=part, args=(s,)) for s in streams[1:9]]
 [r.start() for r in readers]; time.sleep(5); print("8 downloads at once", memory()); 
 for s in streams: s.close()
 time.sleep(3); print("afterwards", memory())

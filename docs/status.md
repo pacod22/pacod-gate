@@ -11,7 +11,7 @@ The smallest supported device is not chosen yet. All values so far come from con
 | 0 | Values of Pi-hole on that device, and from them the final limits |
 | 4 | All targets for DNS; seven days of use without a restart |
 | 5 | At most 10 % less throughput with all functions of this phase. In a container it was borderline: medians up to −9.3 %, and more in one disturbed run |
-| 1, 4 | Memory when idle with the largest list: 12.4 MB, above the target of 12 MB |
+| 1, 4 | Memory of `dns`: when idle with the large list 12.6 to 14.6 MB, above the target of 12 MB. After 1.5 million queries 19.4 MB in one run and 21.3 MB in another, with a target of 20 MB |
 | 8, 9 | Delay and memory of the URL gateway, and all targets again |
 
 ## Needs people and devices
