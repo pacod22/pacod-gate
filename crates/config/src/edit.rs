@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
-use crate::text::name;
+use crate::text::{exactly, name};
 use crate::{Config, MAX_CONFIG, Problem};
 
 /// Most changes at once.
@@ -130,13 +130,13 @@ fn carry_out(document: &mut DocumentMut, change: &Change) -> Result<(), Problem>
         }
         Change::Name { name: text, action, groups } => {
             let wrong = |what| Problem::new("rule", what);
-            // Refuses every character with which another notation begins.
+            // Refuses every character with which another notation begins, unless it is escaped.
             let name: Name = name(text).map_err(wrong)?;
             if turn(document, &name, action, groups.as_deref())? {
                 return Ok(());
             }
             let mut entry = Map::new();
-            entry.insert("match".into(), name.to_string().into());
+            entry.insert("match".into(), exactly(&name).into());
             entry.insert("action".into(), action.as_str().into());
             if let Some(groups) = groups {
                 entry.insert("groups".into(), groups.clone().into());
@@ -395,6 +395,34 @@ lists = [\"ads\"]
             let read = |text: &str| pacod_gate_wire::Name::from_text(text).expect("a name");
             assert_eq!(read(&rule.matches), read(name), "{name}");
             assert_eq!(config.rule.len(), 3);
+        }
+    }
+
+    /// Escaped, a name may contain what begins another notation. The rule is then for this name alone.
+    #[test]
+    fn an_escaped_name_stays_one_name() {
+        for name in [
+            "\\047\\047",
+            "\\0470=(\\047",
+            "\\047.\\042\\047",
+            "\\124\\124com\\094",
+            "\\042.example",
+            "a\\058b.example",
+            "a\\032b.example",
+            "0\\04725.2.0.192.in-addr.arpa",
+            "\\092047.example",
+        ] {
+            let decide = |text: &str, action: &str| {
+                change(text, json!([{"do": "name", "name": name, "action": action}])).expect("possible")
+            };
+            let new = decide(TEXT, "allow");
+            let rules = Config::parse(&new).expect("correct").rule;
+            assert_eq!(rules.len(), 3, "{name}");
+            assert_eq!(crate::text::pattern(&rules[2].matches), crate::text::pattern(name), "{name}");
+            assert!(!rules[2].matches.starts_with(['/', '|', '*']), "{name}: {}", rules[2].matches);
+            // The next decision finds the rule again.
+            let rules = Config::parse(&decide(&new, "block")).expect("correct").rule;
+            assert_eq!((rules.len(), &*rules[2].action), (3, "block"), "{name}");
         }
     }
 

@@ -3,6 +3,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use pacod_gate_config::{Change, Config, edit, settings};
+use pacod_gate_wire::Name;
 
 const TEXT: &str =
     "# a\n[[upstream]]\nurl = \"udp://192.0.2.53\"\n[[rule]]\nmatch = \"a.example\" # b\naction = \"block\"\n";
@@ -22,6 +23,7 @@ fuzz_target!(|input: &str| {
         let config = Config::parse(&new).expect("correct");
         assert_eq!(config.rule.len(), 2);
         assert!(!config.rule[1].matches.starts_with(['/', '|', '*']));
+        assert_eq!(Name::from_text(&config.rule[1].matches), Name::from_text(input));
         assert_eq!(config.rule[1].action, "allow");
         assert!(new.starts_with(TEXT));
     }

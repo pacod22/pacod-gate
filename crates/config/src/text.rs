@@ -51,6 +51,9 @@ impl Network {
     }
 }
 
+/// Characters of the other notations. A name has them only as `\ddd`.
+const OTHER: [char; 6] = ['*', '/', '^', '|', ' ', ':'];
+
 /// A name, or a name with all names below it.
 pub(crate) fn pattern(text: &str) -> Result<(Name, bool), &'static str> {
     match text.strip_prefix("||") {
@@ -64,10 +67,24 @@ pub(crate) fn name(text: &str) -> Result<Name, &'static str> {
         return Err("a name with other letters must be written in its xn-- form");
     }
     // Most likely one of the other notations, which would never match.
-    if text.contains(['*', '/', '^', '|', ' ', ':']) || text.bytes().any(|byte| byte.is_ascii_control()) {
+    if text.contains(OTHER) || text.bytes().any(|byte| byte.is_ascii_control()) {
         return Err("the name contains a character that no name has");
     }
     Name::from_text(text).map_err(|_| "it is not a valid name")
+}
+
+/// The text from which [`name`] reads this name again. Not so with the name's own text form: there, a
+/// `\047` has become a slash, and the whole could be a pattern.
+pub(crate) fn exactly(name: &Name) -> String {
+    let mut text = String::new();
+    for c in name.to_string().chars() {
+        if OTHER.contains(&c) {
+            text.push_str(&format!("\\{:03}", u32::from(c)));
+        } else {
+            text.push(c);
+        }
+    }
+    text
 }
 
 /// An IPv4 address, an IPv6 address, or both.
