@@ -450,3 +450,44 @@ hosts = ["02:00:00:00:00:01,192.168.1.10,NAS.lan,24h", "id:printer,192.168.1.11"
     assert!(settings(&imported.text).expect("correct")["dhcp"].is_null());
     assert!(is_left(&imported, "switched off"));
 }
+
+/// Where the other program means one name, the notation of a pattern would count for many here.
+#[test]
+fn a_name_from_another_program_never_becomes_a_pattern() {
+    let adguard = "schema_version: 35
+dns:
+  upstream_dns: []
+user_rules:
+  - 0.0.0.0 /x/
+  - 0.0.0.0 ||com^
+  - 127.0.0.1 good.example
+  - 192.0.2.31 ||net^ also.example
+filtering:
+  rewrites:
+    - domain: '||org^'
+      answer: 192.0.2.32
+    - domain: one.example
+      answer: 192.0.2.32
+";
+    let imported = adguard::import(adguard, BASE, true).expect("possible");
+    let new = settings(&imported.text).expect("correct");
+    let all = |table: &str| -> Vec<&str> {
+        new[table].as_array().into_iter().flatten().filter_map(|entry| entry["match"].as_str()).collect()
+    };
+    assert_eq!(all("rule"), ["good.example"]);
+    assert_eq!(all("redirect"), ["also.example", "one.example"]);
+    for what in ["rule 0.0.0.0 /x/: ", "rule 0.0.0.0 ||com^: ", "rule 192.0.2.31 ||net^ ", "rewrite ||org^ to "] {
+        assert!(is_left(&imported, what), "{what} is not in {:#?}", imported.left);
+    }
+
+    for hostile in ["/ids.exampl/", "||ds.exampl^"] {
+        let (old, mut database) = (b"kids.example", DATABASE.to_vec());
+        let at = database.windows(old.len()).position(|part| part == old).expect("an exact name");
+        database[at..at + old.len()].copy_from_slice(hostile.as_bytes());
+        let export = Export { database: Some(&database), ..Export::default() };
+        let imported = pihole::import(export, BASE, true).expect("possible");
+        let new = settings(&imported.text).expect("correct");
+        assert!(!new["rule"].to_string().contains(hostile), "{hostile}: {}", new["rule"]);
+        assert!(is_left(&imported, &format!("rule {hostile}: ")), "{hostile} is not in {:#?}", imported.left);
+    }
+}

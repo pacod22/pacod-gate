@@ -9,6 +9,7 @@ use super::{
     Imported, Plan, PlannedGroup, PlannedList, PlannedRule, flatten, is_secret, plain_server, shown, title_of, yaml,
 };
 use crate::Problem;
+use crate::text::name;
 
 /// Settings with the value of a new installation; `*` for those that mean nothing to anybody else.
 const USUAL: &str = include_str!("adguard.txt");
@@ -69,9 +70,13 @@ pub fn import(text: &str, base: &str, fresh: bool) -> Result<Imported, Problem> 
                 plan.rules.push(PlannedRule { source: line, matches, allow, more, groups });
             }
             Ok(Some(Line::Address { names, address })) => {
-                addresses.extend(names.iter().cloned());
-                for name in names {
-                    plan.local.push(("redirect", json!({"match": name, "to": address}), format!("rule {line}")));
+                for one in names {
+                    if let Err(why) = name(&one) {
+                        plan.leave(format!("rule {line}"), why);
+                        continue;
+                    }
+                    plan.local.push(("redirect", json!({"match": one, "to": address}), format!("rule {line}")));
+                    addresses.push(one);
                 }
             }
             Err(why) => plan.leave(format!("rule {line}"), why),
@@ -266,7 +271,8 @@ fn rule(line: &str) -> Result<Option<Line>, &'static str> {
     {
         if address.is_unspecified() || address.is_loopback() {
             return match names {
-                [name] => Ok(Some(Line::Rule { matches: name.to_string(), allow, important: false })),
+                // Not a pattern, whatever it looks like.
+                [one] => name(one).map(|_| Some(Line::Rule { matches: one.to_string(), allow, important: false })),
                 _ => Err("several names in one line; write one rule for each"),
             };
         }
@@ -325,7 +331,13 @@ fn rewrites(plan: &mut Plan, all: Json, on: bool) {
                 }
                 format!("||{parent}^")
             }
-            None => domain,
+            None => {
+                if let Err(why) = name(&domain) {
+                    plan.leave(source, why);
+                    continue;
+                }
+                domain
+            }
         };
         plan.local.push(("redirect", json!({"match": matches, "to": to}), source));
     }
