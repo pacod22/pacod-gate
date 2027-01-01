@@ -33,7 +33,7 @@ answers() {
 	return 1
 }
 # As on a host: ports below 1024 need the right to open them.
-docker run -d --name "$name-net" --sysctl net.ipv4.ip_unprivileged_port_start=1024 alpine:3.22 sleep 600 > /dev/null
+docker run -d --name "$name-net" --sysctl net.ipv4.ip_unprivileged_port_start=1024 alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f sleep 600 > /dev/null
 docker run -i --rm --network "container:$name-net" -v "$name:/var/lib/pacod-gate" "$1" apply - <<'C' || fail "apply"
 [server]
 listen = ["127.0.0.1:53"]

@@ -5,7 +5,7 @@ FROM scratch AS program
 ARG TARGETARCH
 COPY dist/pacod-gate-${TARGETARCH} /pacod-gate
 
-FROM alpine:3.22 AS files
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS files
 RUN apk add --no-cache libcap-setcap
 COPY --from=program /pacod-gate /new/usr/bin/pacod-gate
 COPY systemd/pacod-gate.tmpfiles /tmpfiles

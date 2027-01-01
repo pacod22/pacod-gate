@@ -1,17 +1,22 @@
 # Builds the static program from source, for ../../compose.yaml. The context is the whole repository.
 # Releases are built by .github/workflows/release.yml.
-FROM alpine:3.22 AS build
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS build
 RUN apk add --no-cache gcc musl-dev rustup
 # The version of rust-toolchain.toml, without the other parts that it asks for.
 ENV RUSTUP_TOOLCHAIN=1.101.0 CARGO_INCREMENTAL=0 PATH=/root/.cargo/bin:/usr/bin:/bin
 RUN rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN"
+# Writes the list of crates into the program, for the SBOM of the image. Only here: a release is
+# built without it, by cargo xtask package alone. xtask takes its cargo from CARGO.
+RUN cargo install cargo-auditable --version 0.7.8 --locked && \
+    printf '#!/bin/sh\nexec cargo auditable "$@"\n' > /cargo-auditable && chmod 0755 /cargo-auditable
 WORKDIR /src
 COPY . .
 # 0: as many as there are processors.
 ARG JOBS=0
 RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=cache,target=/src/target set -e; \
     if [ "$JOBS" != 0 ]; then export CARGO_BUILD_JOBS="$JOBS"; fi; \
-    target="$(uname -m)-unknown-linux-musl"; cargo xtask package "$target"; cp "dist/pacod-gate-$target" /pacod-gate
+    target="$(uname -m)-unknown-linux-musl"; cargo build --quiet --locked --package xtask; \
+    CARGO=/cargo-auditable target/debug/xtask package "$target"; cp "dist/pacod-gate-$target" /pacod-gate
 
 FROM scratch
 COPY --from=build /pacod-gate /pacod-gate
