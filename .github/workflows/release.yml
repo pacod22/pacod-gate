@@ -84,7 +84,7 @@ jobs:
         run: |
           mkdir -p out/alpine
           docker run --rm -e APK_SIGNING_KEY -e SOURCE_DATE_EPOCH -e TARGET -v "$PWD:/src:ro" -v "$PWD/out/alpine:/out" \
-            alpine:3.22 sh /src/packaging/release-apk.sh "/src/dist/pacod-gate-$TARGET" /out
+            alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f sh /src/packaging/release-apk.sh "/src/dist/pacod-gate-$TARGET" /out
       - name: Container image
         if: github.event_name == 'push'
         run: |
