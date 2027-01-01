@@ -136,7 +136,9 @@ fn tables(plan: &mut Plan, bytes: &[u8]) -> Result<(), &'static str> {
             continue;
         }
         let allow = kind % 2 == 0;
-        let translated = if kind < 2 { Ok((text.to_string(), Map::new())) } else { expression(text, allow) };
+        // The first two kinds are names, and no patterns, whatever they look like.
+        let exact = || name(text).map(|_| (text.to_string(), Map::new())).map_err(String::from);
+        let translated = if kind < 2 { exact() } else { expression(text, allow) };
         match translated {
             Ok((matches, more)) => {
                 plan.rules.push(PlannedRule { source: text.into(), matches, allow, more, groups });
